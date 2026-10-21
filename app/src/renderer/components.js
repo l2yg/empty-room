@@ -9,6 +9,7 @@ window.RoomComponents = (() => {
   function agentCard(worker, index, labels) {
     const card = node('article', 'agent-card');
     card.dataset.worker = worker.id;
+    card.dataset.status = worker.status;
     const header = node('div', 'agent-top');
     const name = node('div', 'agent-name', worker.role);
     const coordinator = worker.id === 'coordinator';
@@ -76,7 +77,11 @@ window.RoomComponents = (() => {
 
     const statuses = section('04 · 상태', '실행 상태와 CLI 연결 표시.');
     const badges = node('div', 'catalog-row');
-    for (const text of Object.values(labels)) badges.append(node('span', 'badge', text));
+    for (const [status, text] of Object.entries(labels)) {
+      const badge = node('span', 'badge', text);
+      badge.dataset.status = status;
+      badges.append(badge);
+    }
     const connections = node('div', 'catalog-row');
     for (const connected of [false, true]) {
       const item = node('span', 'catalog-connection');

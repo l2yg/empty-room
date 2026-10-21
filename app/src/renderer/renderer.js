@@ -59,6 +59,7 @@ function render() {
   history();
   const run = state.runs.get(state.selected);
   if (!run) {
+    $('run-status').dataset.status = 'pending';
     $('run-title').textContent = '에이전트를 기다리고 있어요.';
     $('run-status').textContent = '대기'; $('stop').hidden = true; $('approval-panel').hidden = true;
     const empty = element('div', 'empty-room');
@@ -69,6 +70,7 @@ function render() {
     return;
   }
   const active = !['completed', 'failed', 'stopped'].includes(run.status);
+  $('run-status').dataset.status = run.status;
   $('run-title').textContent = run.demo ? '작업실을 둘러보는 중입니다.' : (run.status === 'planning' ? '코디네이터가 작업을 살펴보고 있어요.' : (active ? '각자의 자리에서 함께 일하는 중.' : '이번 작업의 기록입니다.'));
   $('run-status').textContent = (run.demo ? 'DEMO · ' : '') + (labels[run.status] || run.status);
   $('stop').hidden = !active;

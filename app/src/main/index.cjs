@@ -64,8 +64,9 @@ app.whenReady().then(async () => {
     await shell.openExternal(url.href);
   });
   window = new BrowserWindow({ width: 1440, height: 980, minWidth: 1080, minHeight: 720,
-    backgroundColor: '#181918', title: 'empty-room', autoHideMenuBar: true,
-    titleBarStyle: 'hidden', titleBarOverlay: { color: '#181918', symbolColor: '#e8e6e0', height: 36 },
+    backgroundColor: '#211F1C', title: 'empty-room', autoHideMenuBar: true,
+    icon: path.join(__dirname, '../../resources/app-icon.png'),
+    titleBarStyle: 'hidden', titleBarOverlay: { color: '#211F1C', symbolColor: '#EEE8DF', height: 36 },
     webPreferences: { preload: path.join(__dirname, '../preload/index.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true } });
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   window.removeMenu();
