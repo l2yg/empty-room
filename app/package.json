@@ -1,0 +1,24 @@
+{
+  "name": "empty-room",
+  "version": "0.1.0",
+  "description": "에이전트들이 모여 일하는 작은 작업실",
+  "author": "empty-room",
+  "private": true,
+  "main": "src/main/index.cjs",
+  "scripts": {
+    "start": "electron .",
+    "package": "electron-builder --dir"
+  },
+  "devDependencies": {
+    "electron": "44.9.2",
+    "electron-builder": "26.15.3"
+  },
+  "build": {
+    "appId": "dev.emptyroom.desktop",
+    "productName": "empty-room",
+    "directories": { "output": "../dist" },
+    "files": ["src/**/*", "resources/icons/**/*.svg", "package.json"],
+    "extraResources": [{ "from": "resources/backend", "to": "backend" }],
+    "win": { "target": "dir", "signAndEditExecutable": false }
+  }
+}

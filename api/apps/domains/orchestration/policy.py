@@ -1,0 +1,48 @@
+from pathlib import Path, PureWindowsPath
+
+
+TERMINAL = {"completed", "failed", "stopped", "blocked"}
+
+
+def canonical_file(root, value):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("빈 파일 경로는 사용할 수 없습니다.")
+    value = value.replace("\\", "/")
+    if Path(value).is_absolute() or PureWindowsPath(value).drive or ".." in value.split("/"):
+        raise ValueError("소유 파일은 프로젝트 내부 상대 경로여야 합니다.")
+    target = (Path(root) / value).resolve()
+    if not target.is_relative_to(Path(root).resolve()) or target == Path(root).resolve():
+        raise ValueError("프로젝트 밖의 경로를 사용할 수 없습니다.")
+    if target.is_dir():
+        raise ValueError("소유권은 폴더가 아닌 개별 파일로 지정합니다.")
+    return target.relative_to(Path(root).resolve()).as_posix()
+
+
+def validate_plan(root, plan, limit):
+    if not isinstance(plan, dict) or not isinstance(plan.get("workers"), list):
+        raise ValueError("코디네이터 계획 형식이 올바르지 않습니다.")
+    workers = plan["workers"]
+    if len(workers) > limit:
+        raise ValueError("워커 수가 설정 상한을 초과했습니다.")
+    owners, roles = set(), set()
+    for index, worker in enumerate(workers):
+        role = worker.get("role", "").strip()
+        if not role or role.casefold() in roles or not worker.get("spec", "").strip():
+            raise ValueError("워커 이름은 고유해야 하고 구체적인 작업이 필요합니다.")
+        roles.add(role.casefold())
+        files = [canonical_file(root, value) for value in worker.get("ownedFiles", [])]
+        for value in files:
+            if value.casefold() in owners:
+                raise ValueError("여러 워커가 같은 파일을 소유할 수 없습니다: " + value)
+            owners.add(value.casefold())
+        worker["ownedFiles"] = files
+        deps = worker.get("dependencies", [])
+        if any(not isinstance(dep, int) or isinstance(dep, bool) or dep < 0 or dep >= index for dep in deps):
+            raise ValueError("의존성은 앞서 정의된 워커만 참조할 수 있습니다.")
+        if worker.get("kind") not in {"implementation", "review"}:
+            raise ValueError("지원하지 않는 워커 역할입니다.")
+        if worker["kind"] == "review" and files:
+            raise ValueError("리뷰 워커는 소스 파일을 소유하지 않습니다.")
+    if sum(w["kind"] == "review" for w in workers) > 1:
+        raise ValueError("리뷰 워커는 최대 하나입니다.")
+    return workers

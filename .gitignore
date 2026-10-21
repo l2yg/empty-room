@@ -1,0 +1,13 @@
+node_modules/
+dist/
+app/resources/backend/
+api/build/
+api/dist/
+api/*.spec
+__pycache__/
+*.pyc
+.venv/
+.env
+.env.*
+!.env.example
+test-results/
