@@ -24,6 +24,16 @@ window.RoomShowcase = container => {
   function grid(...children) { return U.layout({ direction: 'grid', children, gap: 'lg' }); }
   function notify(title) { U.toast({ title, position: 'bottom-right' }); }
 
+  const chatInputs = section('chat-input', '공통 채팅 입력창', '이미지 붙여넣기·파일 드롭·첨부 제거·프리뷰·자동 높이·Ctrl+Enter 전송을 제공합니다. 5,000자 이상 텍스트는 전용 임시 파일로 저장합니다. 아래 입력은 모델을 호출하지 않습니다.', 'chatInput({ element?, textarea?, submit?, header?, controls?, status?, label, placeholder, maxLength, onSubmit }) → { element, snapshot, clearSubmitted, getDraft, setDraft, setBusy, setDisabled, destroy }');
+  const chatPreview = U.node('div', 'showcase-chat-preview');
+  const chatInput = U.chatInput({ placeholder: '이미지나 파일을 놓거나, 긴 텍스트를 붙여넣어 보세요.', onSubmit: async payload => {
+    const message = U.node('article', 'room-chat-message is-user');
+    message.append(U.node('div', 'room-chat-author', '나 · 미리보기'), U.node('div', 'room-chat-body', payload.text));
+    if (payload.attachments.length) message.append(U.attachmentList(payload.attachments));
+    chatPreview.append(message);
+  } });
+  chatInputs.append(chatPreview, chatInput.element);
+
   const buttons = section('buttons', '01 · 버튼', '호버·누름·포커스·비활성·로딩을 같은 규칙으로 표현합니다.', 'button({ text, variant: primary | secondary | outline | ghost | danger, size: sm | md | lg | icon, icon, disabled, loading, onClick })');
   buttons.append(row(...['primary', 'secondary', 'outline', 'ghost', 'danger'].map(variant => U.button({ text: variant, variant, onClick: () => notify(variant + ' 버튼을 눌렀습니다.') }))));
   buttons.append(U.node('h4', '', '크기와 상태'), row(U.button({ text: '작은 버튼', size: 'sm' }), U.button({ text: '기본 버튼', icon: 'add' }), U.button({ text: '큰 버튼', size: 'lg', variant: 'primary' }), U.button({ icon: 'settings', size: 'icon', label: '설정' }), U.button({ text: '비활성', disabled: true }), U.button({ text: '처리 중', loading: true })));
@@ -69,6 +79,31 @@ window.RoomShowcase = container => {
     modal.open();
   } });
   modals.append(open, closed);
+
+  const menus = section('dropdown', '드롭다운 메뉴', '값 선택용 Select와 별개로, 항목을 누르면 액션을 실행하는 메뉴입니다. 방향키·Home/End·문자 검색·Escape를 지원합니다.', 'dropdown({ text, label, items: [{ label, icon, shortcut, disabled, destructive, closeOnSelect, onSelect } | { type: separator }], align: start | end, side: top | bottom, disabled, variant, glass, onSelect }) → { element, trigger, open, close, destroy }');
+  const menuItems = () => [
+    { label: '새 작업', icon: 'add', onSelect: () => notify('새 작업을 선택했습니다.') },
+    { label: '경로 복사', icon: 'content_copy', onSelect: () => notify('복사 액션 미리보기입니다.') },
+    { type: 'separator' },
+    { label: '사용할 수 없는 항목', disabled: true },
+    { label: '작업 삭제', icon: 'close', destructive: true, onSelect: () => notify('삭제 액션 미리보기입니다.') }
+  ];
+  menus.append(row(U.dropdown({ text: '작업 메뉴', items: menuItems() }).element, U.dropdown({ text: '오른쪽 정렬', align: 'end', items: menuItems() }).element, U.dropdown({ text: '위로 열기', side: 'top', items: menuItems() }).element, U.dropdown({ text: '비활성', disabled: true, items: menuItems() }).element, U.dropdown({ text: '유리 메뉴', variant: 'glass', items: menuItems() }).element));
+
+  const sheets = section('sheets', '시트 / 드로어', '기본적으로 사이드바를 제외한 영역에 시트와 딤을 표시합니다. 모달 방식이므로 열린 동안 배경 조작은 잠깁니다.', 'sheet({ side: bottom | top | left | right, size: sm | md | lg, excludeSidebar = true, ...modalProps })\nbottomSheet({ size, excludeSidebar = true, ...modalProps }) → { element, open, close }');
+  let sheetDim = true, sheetCloseOnDim = true, sheetFixed = true, sheetLong = false;
+  let sheetExcludeSidebar = true;
+  sheets.append(row(U.choice({ label: '사이드바 영역 제외', checked: true, onChange: value => { sheetExcludeSidebar = value; } })));
+  let sheetSize = 'md';
+  sheets.append(row(U.choice({ label: '딤 표시', checked: true, onChange: value => { sheetDim = value; } }), U.choice({ label: '딤에서 닫기', checked: true, onChange: value => { sheetCloseOnDim = value; } }), U.choice({ label: '하단 버튼 고정', checked: true, onChange: value => { sheetFixed = value; } }), U.choice({ label: '긴 본문', onChange: value => { sheetLong = value; } })));
+  sheets.append(U.select({ label: '시트 크기', value: sheetSize, options: ['sm', 'md', 'lg'].map(value => ({ value, label: value })), onChange: value => { sheetSize = value; } }).element);
+  function openSheet(side, variant) {
+    const content = U.layout({ direction: 'column', children: [U.field({ label: '작업 이름', control: U.input({ placeholder: '새 작업' }) }), U.node('p', 'ui-hint', '본문에서 누른 채 딤으로 이동해 놓아도 닫히지 않습니다. 딤에서 누르고 놓을 때만 닫힙니다.')] });
+    if (sheetLong) for (let index = 1; index <= 15; index++) content.append(U.field({ label: '추가 항목 ' + index, control: U.input({ placeholder: '본문 스크롤 확인' }) }));
+    const sheet = U.sheet({ side, size: sheetSize, excludeSidebar: sheetExcludeSidebar, variant, title: '작업 상세', description: '시트 컴포넌트 미리보기', content, dim: sheetDim, closeOnDim: sheetCloseOnDim, footerFixed: sheetFixed, footer: row(U.button({ text: '취소', onClick: () => sheet.close() }), U.button({ text: '확인', variant: 'primary', onClick: () => sheet.close() })) });
+    sheet.open();
+  }
+  sheets.append(row(...['bottom', 'top', 'left', 'right'].map(side => U.button({ text: ({ bottom: '바텀시트', top: '상단 시트', left: '왼쪽 드로어', right: '오른쪽 드로어' })[side], variant: 'outline', onClick: () => openSheet(side) })), U.button({ text: '유리 바텀시트', onClick: () => openSheet('bottom', 'glass') })));
 
   const toasts = section('toasts', '06 · 토스트 / 스낵바', '6개 위치, 상태 아이콘, 설명·액션·닫기·노출 시간. 마우스와 포커스가 머물면 타이머를 멈춥니다.', 'toast({ title, description, variant: info | success | warning | error, position = bottom-right, duration = 4500, action: { label, onClick }, dismissible = true })\nposition: top-left | top-center | top-right | bottom-left | bottom-center | bottom-right (center-top 별칭 지원)');
   let position = 'top-center', variant = 'success', duration = 4500, dismissible = true;

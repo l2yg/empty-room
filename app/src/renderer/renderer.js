@@ -3,6 +3,17 @@ const state = { runs: new Map(), selected: null, root: '', connection: {}, defau
 const labels = { planning: '계획 중', pending: '대기', starting: '준비 중', running: '작업 중', waiting: '응답 대기', completed: '완료', failed: '실패', stopped: '중단', blocked: '차단' };
 let cliConnection;
 let agentManagement;
+let terminalWorkspace;
+let workspace;
+let workerSetup;
+let homeModelPicker, roomModelPicker;
+let coordinatorEffort = null;
+let coordinatorModel = '';
+let pageTransition = 0;
+let pageAnimation;
+let homeInput, roomInput;
+let sendingOpinion = false;
+let opinionOperation = null;
 
 function element(tag, className, text) {
   const node = document.createElement(tag);
@@ -29,7 +40,7 @@ function connection(raw) {
   const value = { ...raw, account: raw.connected ? raw.account : null,
     models: raw.connected && (raw.account || raw.requiresAuth === false) ? raw.models || [] : [] };
   state.connection = value;
-  const previous = $('model').value;
+  const previous = coordinatorModel || $('model').value;
   $('model').replaceChildren(element('option', '', 'CLI 기본 모델'));
   $('model').firstChild.value = '';
   for (const model of value.models || []) {
@@ -39,8 +50,12 @@ function connection(raw) {
   }
   $('model').value = [...$('model').options].some(option => option.value === previous) ? previous : '';
   $('model').disabled = !value.connected || !value.models?.length;
+  const selectedModel = value.models?.find(model => model.id === $('model').value) || value.models?.find(model => model.default) || value.models?.[0];
+  if (selectedModel && !(selectedModel.efforts || []).some(item => item.reasoningEffort === coordinatorEffort)) coordinatorEffort = selectedModel.defaultEffort || null;
   cliConnection?.update(value);
   agentManagement?.render();
+  workerSetup?.render();
+  homeModelPicker?.update();roomModelPicker?.update();
 }
 
 function history() {
@@ -50,48 +65,22 @@ function history() {
     const button = element('button', 'history-item' + (run.id === state.selected ? ' active' : ''));
     const time = new Date(run.createdAt * 1000).toLocaleTimeString('ko', { hour: '2-digit', minute: '2-digit' });
     button.append(element('span', '', run.prompt), element('small', '', (run.demo ? 'DEMO · ' : '') + (labels[run.status] || run.status) + ' · ' + time));
-    button.onclick = () => { showPage('workspace'); state.selected = run.id; render(); };
+    button.onclick = () => { state.selected = run.id; render(); showPage('workspace'); };
     return button;
   }));
 }
 
 function render() {
+  roomModelPicker?.update();
   history();
   cliConnection?.render();
   agentManagement?.render();
   const run = state.runs.get(state.selected);
   if (!run) {
-    $('run-status').dataset.status = 'pending';
-    $('run-title').textContent = '에이전트를 기다리고 있어요.';
-    $('run-status').textContent = '대기'; $('stop').hidden = true; $('approval-panel').hidden = true;
-    const empty = element('div', 'empty-room');
-    empty.append(element('span', 'empty-mark', '⌑'), element('h3', '', '비어 있는 방에 가능성이 모입니다.'), element('p', '', 'CLI를 연결하거나 데모를 켜고 첫 작업을 시작하세요.'));
-    $('agents').replaceChildren(empty);
-    $('messages').replaceChildren(element('p', 'muted', '에이전트들이 주고받는 메시지가 여기에 남습니다.'));
-    $('result').textContent = '아직 결과가 없습니다. 완료된 작업과 확인한 내용을 여기에 정리합니다.';
+    $('approval-panel').hidden = true;
+    workspace?.render(null);
     return;
   }
-  const active = !['completed', 'failed', 'stopped'].includes(run.status);
-  $('run-status').dataset.status = run.status;
-  $('run-title').textContent = run.demo ? '작업실을 둘러보는 중입니다.' : (run.status === 'planning' ? '코디네이터가 작업을 살펴보고 있어요.' : (active ? '각자의 자리에서 함께 일하는 중.' : '이번 작업의 기록입니다.'));
-  $('run-status').textContent = (run.demo ? 'DEMO · ' : '') + (labels[run.status] || run.status);
-  $('stop').hidden = !active;
-  $('agents').replaceChildren();
-  const workers = run.workers.length ? run.workers : [{ id: 'coordinator', role: '코디네이터', status: run.status, output: run.error || '요청과 프로젝트를 읽고 필요한 역할을 나누고 있습니다.' }];
-  for (const [index, worker] of workers.entries()) {
-    $('agents').append(window.RoomComponents.agentCard(worker, index, labels));
-  }
-  const target = $('message-target').value;
-  const options = [element('option', '', '코디네이터'), ...run.workers.map(w => { const o = element('option', '', w.role); o.value = w.id; return o; })];
-  options[0].value = 'coordinator'; $('message-target').replaceChildren(...options);
-  if (options.some(o => o.value === target)) $('message-target').value = target;
-  const scrolled = $('messages').scrollHeight - $('messages').scrollTop - $('messages').clientHeight < 50;
-  $('messages').replaceChildren(...run.messages.map(message => {
-    const node = element('div', 'message');
-    node.append(element('div', 'message-meta', message.from + ' → ' + message.to + ' · ' + message.kind), element('div', 'message-body', message.body));
-    return node;
-  }));
-  if (scrolled) $('messages').scrollTop = $('messages').scrollHeight;
   $('result').textContent = run.summary || run.error || '작업을 진행하고 있습니다. 최종 확인이 끝나면 결과를 정리합니다.';
   const pending = run.approvals.filter(a => a.status === 'pending');
   const key = run.id + ':' + pending.map(a => a.id).join(',');
@@ -100,26 +89,28 @@ function render() {
     for (const approval of pending) renderApproval(run, approval);
   }
   $('approval-panel').hidden = !pending.length;
+  workspace?.render(run);
+  if (sendingOpinion) $('message-send').disabled = true;
 }
 
 function renderApproval(run, approval) {
+  const U = window.RoomUI;
   const container = element('div');
   container.append(element('h3', '', approval.workerId + ' · 사용자 응답이 필요합니다'));
   if (approval.method === 'item/tool/requestUserInput') {
     const fields = [];
     for (const question of approval.params.questions || []) {
-      container.append(element('label', '', question.question));
-      const field = element('input', 'question-input');
+      const field = U.input();
       field.placeholder = (question.options || []).map(o => o.label).join(' / ') || '답변을 입력하세요';
-      field.dataset.question = question.id; fields.push(field); container.append(field);
+      field.dataset.question = question.id; fields.push(field); container.append(U.field({ label: question.question, control: field }));
     }
-    const button = element('button', 'primary', '답변 보내기');
+    const button = U.button({ text: '답변 보내기', variant: 'primary' });
     button.onclick = () => action(button, () => request('approval.resolve', { runId: run.id, approvalId: approval.id, answers: Object.fromEntries(fields.map(f => [f.dataset.question, f.value])) }));
     container.append(button);
   } else {
     container.append(element('pre', '', approval.params.command || approval.params.reason || JSON.stringify(approval.params, null, 2)));
     for (const [decision, text] of [['accept', '이번 한 번 허용'], ['decline', '거절']]) {
-      const button = element('button', decision === 'accept' ? 'primary' : 'secondary', text);
+      const button = U.button({ text, variant: decision === 'accept' ? 'primary' : 'outline' });
       button.onclick = () => action(button, () => request('approval.resolve', { runId: run.id, approvalId: approval.id, decision }));
       container.append(button);
     }
@@ -127,17 +118,41 @@ function renderApproval(run, approval) {
   $('approval-panel').append(container);
 }
 
-function showPage(page) {
+async function showPage(page, terminalOptions = {}) {
+  const transition = ++pageTransition;
+  pageAnimation?.cancel();
+  const previous = document.querySelector('main > section:not([hidden])');
+  const animate = previous?.id !== page + '-view' && (page === 'workers' || previous?.id === 'workers-view') && !matchMedia('(prefers-reduced-motion: reduce)').matches;
+  async function move(view, frames, duration) {
+    view.style.willChange = 'transform, opacity';
+    const animation = view.animate(frames, { duration, easing: 'ease-out', fill: 'forwards' });
+    pageAnimation = animation;
+    try { await animation.finished; } catch {}
+    animation.cancel(); view.style.willChange = '';
+    if (pageAnimation === animation) pageAnimation = null;
+  }
+  if (animate && previous) {
+    await move(previous, [{ opacity: 1, transform: 'translate3d(0,0,0)' }, { opacity: 0, transform: 'translate3d(0,-16px,0)' }], 120);
+    if (transition !== pageTransition) return;
+  }
   document.querySelectorAll('main [popover]:popover-open').forEach(popup => popup.hidePopover());
-  document.title = page === 'workspace' ? 'empty-room' : (page === 'settings' ? '설정' : '공통 컴포넌트') + ' · empty-room';
-  for (const name of ['workspace', 'components', 'settings']) {
-    const id = name + '-link', active = name === page;
-    $(name + '-view').hidden = !active;
+  const titles = { home: '메인', workers: '워커 설정', workspace: '작업실', components: '공통 컴포넌트', samples: '페이지 샘플', settings: '설정', terminal: 'CLI 터미널' };
+  document.title = titles[page] + ' · empty-room';
+  for (const name of ['home', 'workspace', 'components', 'samples', 'settings', 'terminal']) {
+    const id = name + '-link', active = name === page || name === 'home' && page === 'workers';
+    $(name + '-view').hidden = name !== page;
     $(id).classList.toggle('active', active);
     if (active) $(id).setAttribute('aria-current', 'page');
     else $(id).removeAttribute('aria-current');
   }
+  $('workers-view').hidden = page !== 'workers';
   window.scrollTo(0, 0);
+  if (page === 'terminal') terminalWorkspace?.show({ projectRoot: state.root, ...terminalOptions });
+  if (animate) await move($(page + '-view'), [{ opacity: 0, transform: 'translate3d(0,12px,0)' }, { opacity: 1, transform: 'translate3d(0,0,0)' }], 160);
+}
+
+function openTerminal(provider) {
+  showPage('terminal', { provider });
 }
 
 function showSettings(section = 'agents') {
@@ -188,6 +203,42 @@ document.querySelector('.glow').addEventListener('animationend', () => {
   document.documentElement.classList.add('lamp-lit');
 }, { once: true });
 window.RoomShowcase($('components-view'));
+const samplesLink = element('button', 'page-link');
+samplesLink.id = 'samples-link';
+const samplesIcon = element('span', 'ui-icon ui-icon-content_copy');
+samplesIcon.setAttribute('aria-hidden', 'true');
+samplesLink.append(samplesIcon, document.createTextNode('페이지 샘플'));
+$('settings-link').before(samplesLink);
+samplesLink.onclick = () => showPage('samples');
+const terminalLink = element('button', 'page-link'); terminalLink.id = 'terminal-link';
+const terminalIcon = element('span', 'ui-icon ui-icon-terminal'); terminalIcon.setAttribute('aria-hidden', 'true');
+terminalLink.append(terminalIcon, document.createTextNode('CLI 터미널')); $('settings-link').before(terminalLink);
+terminalLink.onclick = () => showPage('terminal');
+terminalWorkspace = window.RoomTerminalWorkspace({ container: $('terminal-view'), onError: toast });
+const homeComposer = document.querySelector('#home-view .composer');
+homeInput = window.RoomUI.chatInput({ textarea: $('prompt'), submit: $('start'), header: homeComposer.querySelector('.project-row'), controls: $('home-settings-trigger'), label: '에이전트에게 맡길 작업' });
+homeComposer.replaceWith(homeInput.element);
+roomInput = window.RoomUI.chatInput({ element: $('message-form'), textarea: $('message-body'), submit: $('message-send'), status: $('message-delivery'), label: '코디네이터에게 메시지', maxLength: 16000 });
+workspace = window.RoomWorkspace({ getRun: () => state.runs.get(state.selected), terminals: terminalWorkspace, labels, input: roomInput });
+workspace.render(null);
+workerSetup = window.RoomWorkerSetup({ getState: () => state, getCoordinator: () => ({model:$('model').value,effort:coordinatorEffort}), request, navigate: page => showPage(page), openTerminal, showSettings, onError: toast });
+$('model').closest('label').hidden = true;
+homeModelPicker = window.RoomModelPicker({title:'프로바이더 · 모델 선택',compact:true,getProviders:()=>state.agents.filter(agent=>agent.id==='codex'&&agent.installed&&agent.enabled&&agent.orchestration&&state.connection.connected&&state.connection.models?.length).map(agent=>({id:agent.id,name:agent.name,models:state.connection.models})),getProvider:()=>state.agents.find(agent=>agent.id===state.defaultProvider)?.name||state.defaultProvider,getModels:()=>state.defaultProvider==='codex'?state.connection.models||[]:[],getValue:()=>({model:$('model').value,effort:coordinatorEffort}),onError:toast,onChange:async value=>{
+  if(value.provider&&value.provider!==state.defaultProvider) {
+    const snapshot=await window.room.agents('save',{id:value.provider,setDefault:true});state.defaultProvider=snapshot.defaultProvider;state.agents=snapshot.agents;
+  }
+  $('model').value=value.model;coordinatorModel=value.model;coordinatorEffort=value.effort;workerSetup.render();
+}});
+$('home-settings-trigger').append(homeModelPicker.element);
+homeInput.element.querySelector('.ui-chat-footer').insertBefore($('home-settings-trigger'),$('start'));
+roomModelPicker = window.RoomModelPicker({title:'코디네이터 모델',getModels:()=>state.connection.models||[],getValue:()=>state.runs.get(state.selected)||{},onError:toast,onChange:async value=>{
+  const run=state.runs.get(state.selected);if(!run)throw new Error('작업실을 선택해주세요.');
+  const updated=await request('run.configure',{runId:run.id,...value});
+  const current=state.runs.get(updated.id);if(!current||current.sequence<=updated.sequence)state.runs.set(updated.id,updated);render();
+}});
+$('room-chat-actions').prepend(roomModelPicker.element);
+$('home-link').onclick = () => showPage('home');
+$('room-start-new').onclick = () => showPage('home');
 $('workspace-link').onclick = () => showPage('workspace');
 $('components-link').onclick = () => showPage('components');
 $('settings-link').onclick = () => showSettings();
@@ -215,11 +266,22 @@ function openConnectionSettings() {
 }
 agentManagement = window.RoomAgentManagement({ container: $('agent-management'), hasActiveRun: () => [...state.runs.values()].some(run => !['completed', 'failed', 'stopped'].includes(run.status)),
   getConnection: () => state.connection,
-  onChange: snapshot => { state.defaultProvider = snapshot.defaultProvider; state.agents = snapshot.agents; state.agentsReady = true; },
-  onConnect: openConnectionSettings
+  onChange: snapshot => { state.defaultProvider = snapshot.defaultProvider; state.agents = snapshot.agents; state.agentsReady = true; workerSetup.render(); homeModelPicker.update(); },
+  onConnect: openConnectionSettings,
+  onTerminal: openTerminal
 });
-$('choose-project').onclick = () => action($('choose-project'), async () => { const root = await window.room.chooseProject(); if (root) { state.root = root; $('project-path').textContent = root; } });
-$('start').onclick = () => action($('start'), async () => {
+function renderProject() {
+  const root=state.root;
+  $('project-path').textContent=root||'작업할 폴더를 선택해주세요';
+  $('choose-project').title=root||'작업할 프로젝트 폴더 선택';
+  $('choose-project').setAttribute('aria-label',root?'프로젝트 폴더 변경: '+root:'작업할 프로젝트 폴더 선택');
+}
+$('choose-project').onclick = () => action($('choose-project'), async () => { const root = await window.room.chooseProject(); if (root) { state.root = root; renderProject(); } });
+$('start').onclick = async () => {
+  homeInput.setBusy(true);
+  try { await action($('start'), async () => {
+  if (!state.root) { toast('프로젝트 폴더를 먼저 선택해주세요.'); return; }
+  if (!$('prompt').value.trim() && !homeInput.getDraft().attachments.length) { $('prompt').focus(); toast('작업 목표 또는 첨부를 입력해주세요.'); return; }
   if (!$('demo').checked && !state.agentsReady) {
     showSettings();
     toast('에이전트 설정을 먼저 불러와주세요. 연결 설정에서 새로고침할 수 있습니다.');
@@ -239,21 +301,44 @@ $('start').onclick = () => action($('start'), async () => {
     toast('CLI 연결과 계정·모델 확인을 먼저 완료해주세요.');
     return;
   }
-  const run = await request('run.start', { projectRoot: state.root, prompt: $('prompt').value, demo: $('demo').checked,
-    allowWrite: $('allow-write').checked, maxWorkers: Number($('max-workers').value), model: $('model').value,
+  if (!$('demo').checked) workerSetup.validate();
+  const payload = await homeInput.snapshot();
+  const run = await request('run.start', { projectRoot: state.root, prompt: payload.text, attachments: payload.attachments.map(item => item.id), demo: $('demo').checked,
+    maxWorkers: Number($('max-workers').value), model: $('model').value, effort: coordinatorEffort, workerConfigs: workerSetup.snapshot(),
     clientOperationId: crypto.randomUUID() });
   const current = state.runs.get(run.id);
   if (!current || current.sequence <= run.sequence) state.runs.set(run.id, run);
-  state.selected = run.id; render();
-});
+  homeInput.clearSubmitted(payload);
+  state.selected = run.id; render(); showPage('workspace');
+  }); } finally { homeInput.setBusy(false); }
+};
 $('stop').onclick = () => action($('stop'), () => request('run.stop', { runId: state.selected }));
-$('new-run').onclick = () => { showPage('workspace'); state.selected = null; $('prompt').value = ''; $('prompt').focus(); render(); };
-$('message-form').onsubmit = event => {
+$('message-form').onsubmit = async event => {
   event.preventDefault();
-  action(event.submitter, async () => { await request('run.message', { runId: state.selected, target: $('message-target').value, body: $('message-body').value }); $('message-body').value = ''; });
+  if (sendingOpinion) return;
+  const runId = state.selected;
+  if (!$('message-body').value.trim() && !roomInput.getDraft().attachments.length) return;
+  sendingOpinion = true; roomInput.setBusy(true); $('message-delivery').textContent = '코디네이터에게 전달 중…';
+  let payload;
+  try { payload = await roomInput.snapshot(); } catch (error) { sendingOpinion = false; roomInput.setBusy(false); toast(error); return; }
+  const body = payload.text.trim(), attachmentIds = payload.attachments.map(item => item.id);
+  const fingerprint = JSON.stringify([body, attachmentIds]);
+  if (!opinionOperation || opinionOperation.runId !== runId || opinionOperation.fingerprint !== fingerprint) opinionOperation = { runId, fingerprint, id: crypto.randomUUID() };
+  request('run.message', { runId, target: 'coordinator', body, attachments: attachmentIds, clientOperationId: opinionOperation.id }).then(message => {
+    roomInput.clearSubmitted(payload);
+    opinionOperation = null;
+    if (state.selected === runId) $('message-delivery').textContent = message.delivery === 'continued' ? '같은 작업실에서 대화를 이어갑니다.' : message.delivery === 'steered' ? '진행 중인 턴에 의견을 전달했습니다.' : '접수했습니다. 코디네이터 수신함에서 확인합니다.';
+  }).catch(error => { if (state.selected === runId) $('message-delivery').textContent = '전달하지 못했습니다. 입력은 유지됩니다.'; toast(error); }).finally(() => { sendingOpinion = false; roomInput.setBusy(false); render(); });
 };
 
 window.room.subscribe(event => {
+  if (event.type === 'attachment.error') {toast(new Error(event.message));return;}
+  if (event.type === 'attachment.add') {
+    const target=[...document.querySelectorAll('.ui-chat-input')].find(input=>input.getClientRects().length&&!input.querySelector('textarea')?.disabled);
+    if(target)target.dispatchEvent(new CustomEvent('room:add-attachment',{detail:event.item}));
+    else toast('첨부할 채팅 입력창을 먼저 열어주세요.');
+    return;
+  }
   if (event.type === 'run.updated') {
     const current = state.runs.get(event.run.id);
     if (!current || current.sequence <= event.run.sequence) state.runs.set(event.run.id, event.run);
@@ -266,8 +351,6 @@ window.room.subscribe(event => {
     const worker = run?.workers.find(w => w.id === event.workerId);
     if (worker) {
       worker.output = (worker.output + event.delta).slice(-80000);
-      const card = [...$('agents').children].find(node => node.dataset.worker === worker.id);
-      if (card) { const output = card.querySelector('.agent-output'); output.textContent = worker.output; output.scrollTop = output.scrollHeight; }
     }
   }
 });
@@ -275,12 +358,13 @@ window.room.subscribe(event => {
 window.room.bootstrap().then(value => {
   $('backend-dot').classList.add('online'); $('backend-state').textContent = '작업실 준비됨';
   state.root = value.settings.projectRoot || '';
-  if (state.root) $('project-path').textContent = state.root;
-  $('max-workers').value = value.settings.maxWorkers || 2;
+  renderProject();
   for (const run of value.runs) state.runs.set(run.id, run);
+  coordinatorModel = value.settings.model || '';
+  coordinatorEffort = value.settings.effort || null;
   connection(value.connection);
   cliConnection.bootstrap(value.settings.executable, value.detectedCli, value.connection);
   agentManagement.load();
-  if (value.settings.model) $('model').value = value.settings.model;
+  homeModelPicker.update();workerSetup.render();
   render();
 }).catch(error => { $('backend-state').textContent = '준비 실패'; cliConnection.disconnected(error.message); });

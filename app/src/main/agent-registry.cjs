@@ -105,5 +105,12 @@ class AgentRegistry {
     fs.writeFileSync(temporary, JSON.stringify(this.settings, null, 2), 'utf8'); fs.renameSync(temporary, this.file);
   }
   get(id) { return this.list().agents.find(agent => agent.id === id); }
+  terminal(id) {
+    const agent = this.get(id);
+    if (!agent) return null;
+    const executable = this.settings.agents[id]?.executable || this.detect(agent.command) || agent.executable;
+    const extensionCodex = id === 'codex' && /[\\/]extensions[\\/]openai\.chatgpt-[^\\/]+[\\/]/i.test(executable);
+    return { ...agent, executable, installed: !!executable && this.isFile(executable), args: extensionCodex ? ['--no-daemon'] : [] };
+  }
 }
 module.exports = { AgentRegistry };

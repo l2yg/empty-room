@@ -1,4 +1,4 @@
-window.RoomAgentManagement = ({ container, hasActiveRun, onChange, onConnect, getConnection }) => {
+window.RoomAgentManagement = ({ container, hasActiveRun, onChange, onConnect, onTerminal, getConnection }) => {
   const U = window.RoomUI;
   const logos = { claude: 'claude-color', codex: 'openai', gemini: 'gemini-color', copilot: 'copilot-color', opencode: 'opencode', grok: 'grok', cursor: 'cursor', goose: 'goose', amp: 'amp-color', qwen: 'qwen-color', kimi: 'kimi-color', cline: 'cline', kiro: 'kiro-color', trae: 'trae-color', antigravity: 'antigravity-color', vibe: 'mistral-color', devin: 'devin-color', openclaw: 'openclaw-color' };
   let snapshot = { agents: [], defaultProvider: 'codex' }, busy = false, query = '', error = '';
@@ -24,7 +24,8 @@ window.RoomAgentManagement = ({ container, hasActiveRun, onChange, onConnect, ge
     const result = U.node('article', 'agent-manager-row');
     result.classList.toggle('is-default', snapshot.defaultProvider === agent.id);
     const emblem = U.node('span', 'agent-manager-icon'); emblem.setAttribute('aria-hidden', 'true');
-    if (logos[agent.id]) {
+    if (agent.id === 'codex') emblem.append(U.icon('openai'));
+    else if (logos[agent.id]) {
       const logo = U.node('img'); logo.src = '../../resources/icons/providers/' + logos[agent.id] + '.svg'; logo.alt = ''; logo.width = 26; logo.height = 26;
       logo.onerror = () => emblem.replaceChildren(U.icon('terminal'));
       emblem.append(logo);
@@ -56,6 +57,7 @@ window.RoomAgentManagement = ({ container, hasActiveRun, onChange, onConnect, ge
     actions.append(toggle);
     if (snapshot.defaultProvider !== agent.id) actions.append(defaultButton);
     if (agent.docs) actions.append(U.button({ text: '설치 안내', icon: 'arrow_forward', size: 'sm', variant: 'ghost', disabled: busy, onClick: () => perform(() => window.room.agents('docs', { id: agent.id })) }));
+    actions.append(U.button({ text: 'CLI 열기', icon: 'terminal', size: 'sm', variant: 'outline', disabled: busy || !agent.installed || !agent.enabled, onClick: () => onTerminal(agent.id) }));
     actions.append(settings); result.append(emblem, identity, actions); return result;
   }
   function render() {

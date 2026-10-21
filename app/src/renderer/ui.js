@@ -1,6 +1,6 @@
 window.RoomUI = (() => {
   let sequence = 0;
-  const icons = ['add', 'close', 'check', 'expand_more', 'search', 'info', 'error', 'warning', 'terminal', 'folder', 'content_copy', 'settings', 'arrow_forward', 'refresh', 'dark_mode', 'light_mode'];
+  const icons = ['add', 'close', 'check', 'expand_more', 'search', 'info', 'error', 'warning', 'terminal', 'folder', 'content_copy', 'settings', 'arrow_forward', 'refresh', 'dark_mode', 'light_mode', 'groups', 'openai'];
   const positions = ['top-left', 'top-center', 'top-right', 'bottom-left', 'bottom-center', 'bottom-right'];
   function motion(element, keyframes, speed = 'normal') {
     if (!element.isConnected || matchMedia('(prefers-reduced-motion: reduce)').matches) return Promise.resolve();
@@ -182,7 +182,9 @@ window.RoomUI = (() => {
     async function close() {
       if (!dialog.open || closing) return;
       closing = true; down = null; dialog.dataset.closing = 'true';
-      await motion(dialog, [{ opacity: 1, transform: 'translateY(0) scale(1)' }, { opacity: 0, transform: 'translateY(8px) scale(.98)' }], 'fast');
+      const styles = getComputedStyle(dialog);
+      const exit = dialog.classList.contains('ui-sheet') ? 'translate(' + styles.getPropertyValue('--sheet-x').trim() + ', ' + styles.getPropertyValue('--sheet-y').trim() + ')' : 'translateY(8px) scale(.98)';
+      await motion(dialog, [{ opacity: 1, transform: 'translate(0, 0) scale(1)' }, { opacity: 0, transform: exit }], 'fast');
       dialog.close();
     }
     const closeButton = button({ icon: 'close', variant: 'ghost', size: 'icon', label: '닫기', onClick: close });

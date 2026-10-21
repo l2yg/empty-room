@@ -1,16 +1,21 @@
-const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, Menu, clipboard, nativeImage } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const { Backend } = require('./backend.cjs');
 const { AgentRegistry } = require('./agent-registry.cjs');
+const { TerminalSessions } = require('./terminal-sessions.cjs');
+const { ChatAttachments } = require('./chat-attachments.cjs');
 
 let window;
 let backend;
 let startupError = null;
 let closing = false;
 let agentRegistry;
-const methods = new Set(['runtime.handshake', 'cli.connect', 'cli.status', 'cli.login', 'run.start', 'run.list', 'run.get', 'run.stop', 'run.message', 'approval.resolve']);
+let terminals;
+let terminalFocused = false;
+let chatAttachments;
+const methods = new Set(['runtime.handshake', 'cli.connect', 'cli.status', 'cli.login', 'mcp.status', 'mcp.reload', 'run.start', 'run.configure', 'run.list', 'run.get', 'run.stop', 'run.message', 'approval.resolve']);
 
 function findCodex() {
   const candidates = [];
@@ -33,12 +38,54 @@ function trusted(event) {
 }
 
 app.whenReady().then(async () => {
+  chatAttachments = new ChatAttachments(app);
+  ipcMain.handle('room:attachments', async (event, action, params = {}) => {
+    trusted(event);
+    if (action === 'choose') {
+      const result = await dialog.showOpenDialog(window, { properties: ['openFile', 'multiSelections'], title: '첨부할 파일', ...(params.imagesOnly ? { filters: [{ name: '이미지', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp'] }] } : {}) });
+      return result.canceled ? [] : chatAttachments.register(result.filePaths);
+    }
+    if (action === 'register') return chatAttachments.register(params.paths);
+    if (action === 'text') return chatAttachments.pastedText(params.text);
+    if (action === 'image') return chatAttachments.pastedImage(params.bytes);
+    if (action === 'preview') return chatAttachments.preview(params.id);
+    if (action === 'thumbnail') return chatAttachments.describe(chatAttachments.get(params.id)).thumbnail || '';
+    if (action === 'reveal') { shell.showItemInFolder(chatAttachments.get(params.id).path); return; }
+    if (action === 'context-menu') {
+      const item = chatAttachments.get(params.id);
+      if (item.kind !== 'image') throw new Error('이미지 첨부를 선택해주세요.');
+      const report = error => { if (window && !window.isDestroyed()) window.webContents.send('room:event', { type: 'attachment.error', message: error.message }); };
+      Menu.buildFromTemplate([
+        { label: 'Add to chat', click: () => { try { window.webContents.send('room:event', { type: 'attachment.add', item: chatAttachments.describe(chatAttachments.get(item.id)) }); } catch (error) { report(error); } } },
+        { label: 'Copy image', click: () => { try { const image = nativeImage.createFromPath(chatAttachments.get(item.id).path); if (image.isEmpty()) throw new Error('이미지를 읽을 수 없습니다.'); clipboard.writeImage(image); } catch (error) { report(error); } } },
+        { label: 'Open in Explorer', click: () => { try { shell.showItemInFolder(chatAttachments.get(item.id).path); } catch (error) { report(error); } } },
+        { label: 'Download a copy', click: async () => { try { const source = chatAttachments.get(item.id); const result = await dialog.showSaveDialog(window, { defaultPath: source.name }); if (!result.canceled && result.filePath && path.resolve(result.filePath) !== path.resolve(source.path)) await fs.promises.copyFile(source.path, result.filePath); } catch (error) { report(error); } } }
+      ]).popup({ window });
+      return;
+    }
+    throw new Error('허용되지 않은 첨부 작업입니다.');
+  });
+  terminals = new TerminalSessions();
+  terminals.on('event', event => { if (window && !window.isDestroyed()) window.webContents.send('room:terminal-event', event); });
+  ipcMain.handle('room:terminal', (event, action, params = {}) => {
+    trusted(event);
+    if (!params || typeof params !== 'object') throw new Error('터미널 요청을 확인해주세요.');
+    if (action === 'create') { agentRegistry ||= new AgentRegistry(app, findCodex); return terminals.create(params, agentRegistry); }
+    if (!['list', 'attach', 'detach', 'write', 'resize', 'close', 'ack'].includes(action)) throw new Error('허용되지 않은 터미널 요청입니다.');
+    if (action !== 'list' && (typeof params.id !== 'string' || params.id.length > 80)) throw new Error('터미널 ID를 확인해주세요.');
+    if (action === 'write' && (typeof params.data !== 'string' || params.data.length > 1048576)) throw new Error('터미널 입력이 너무 큽니다.');
+    if (action === 'ack' && (!Number.isSafeInteger(params.sequence) || params.sequence < 0)) throw new Error('터미널 출력 순서를 확인해주세요.');
+    if (action === 'resize' && (![params.cols, params.rows].every(Number.isInteger) || params.cols < 2 || params.cols > 500 || params.rows < 1 || params.rows > 300)) throw new Error('터미널 크기를 확인해주세요.');
+    return terminals.request(action, params);
+  });
+  ipcMain.on('room:terminal-focus', (event, focused) => { trusted(event); terminalFocused = focused === true; });
   backend = new Backend(app);
   backend.on('event', event => { if (window && !window.isDestroyed()) window.webContents.send('room:event', event); });
   const starting = backend.start().catch(error => { startupError = error.message; });
   ipcMain.handle('room:request', async (event, method, params) => {
     trusted(event);
     if (!methods.has(method)) throw new Error('허용되지 않은 메서드입니다.');
+    if (['run.start', 'run.message'].includes(method)) params = { ...params, attachments: chatAttachments.resolve(params?.attachments) };
     await starting;
     if (startupError) throw new Error(startupError);
     if (method === 'run.start' && params?.demo !== true) {
@@ -52,7 +99,11 @@ app.whenReady().then(async () => {
   ipcMain.handle('room:bootstrap', async event => {
     trusted(event); await starting;
     if (startupError) throw new Error(startupError);
-    return { ...(await backend.request('runtime.handshake')), detectedCli: findCodex(), version: app.getVersion() };
+    const snapshot = await backend.request('runtime.handshake');
+    const detectedCli = findCodex();
+    const saved = snapshot.settings.executable;
+    if (saved && (!fs.existsSync(saved) || !fs.statSync(saved).isFile())) snapshot.settings.executable = '';
+    return { ...snapshot, detectedCli, version: app.getVersion() };
   });
   ipcMain.handle('room:detect-cli', event => {
     trusted(event);
@@ -99,10 +150,12 @@ app.whenReady().then(async () => {
     titleBarStyle: 'hidden', titleBarOverlay: { color: '#211F1C', symbolColor: '#EEE8DF', height: 36 },
     webPreferences: { preload: path.join(__dirname, '../preload/index.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true } });
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  window.webContents.on('did-start-loading', () => { if (terminals.child) terminals.request('list').then(sessions => Promise.all(sessions.map(session => terminals.request('detach', { id: session.id })))).catch(() => {}); });
   window.removeMenu();
   if (!app.isPackaged) {
     window.webContents.on('before-input-event', (event, input) => {
       if (input.type === 'keyDown' && (input.control || input.meta) && !input.alt && input.key.toLowerCase() === 'r') {
+        if (terminalFocused && !input.shift) return;
         event.preventDefault();
         window.webContents.reload();
       }
@@ -115,5 +168,5 @@ app.on('window-all-closed', () => app.quit());
 app.on('before-quit', event => {
   if (closing) return;
   event.preventDefault(); closing = true;
-  Promise.resolve(backend?.close()).finally(() => app.quit());
+  Promise.allSettled([terminals?.close(), backend?.close()]).finally(() => app.quit());
 });

@@ -6,8 +6,9 @@ import uuid
 from pathlib import Path
 
 from apps.core.storage import Storage
+from apps.domains.orchestration.attachments import input_items, validate_attachments
 from apps.domains.orchestration.policy import TERMINAL, canonical_file, validate_plan
-from apps.domains.orchestration.prompts import COORDINATOR, MAIL_TOOLS, PLAN_SCHEMA, REVIEW_SCHEMA
+from apps.domains.orchestration.prompts import ASSIGN_TOOL, COORDINATOR, MAIL_TOOLS, PLAN_SCHEMA, REVIEW_SCHEMA
 from apps.integrations.cli.client import CodexClient
 
 
@@ -23,6 +24,7 @@ class Room:
         self.client = None
         self.connection = {"connected": False, "account": None, "models": []}
         self.contexts = {}
+        self.coordinators = {}
         self.turns = {}
         self.approval_waiters = {}
         self.jobs = {}
@@ -36,11 +38,11 @@ class Room:
         self.storage.save(run)
         self.emit({"type": "run.updated", "run": copy.deepcopy(run)})
 
-    def message(self, run, source, target, body, kind="status"):
+    def message(self, run, source, target, body, kind="status", attachments=None):
         if len(body) > 16000:
             raise ValueError("메시지는 16,000자까지 보낼 수 있습니다.")
         message = {"id": identifier(), "from": source, "to": target, "body": body,
-                   "kind": kind, "createdAt": time.time(), "readBy": []}
+                   "kind": kind, "createdAt": time.time(), "readBy": [], "round": run.get("round", 0), "attachments": attachments or []}
         run["messages"].append(message)
         self.publish(run)
         return message
@@ -61,10 +63,35 @@ class Room:
             if not self.client:
                 raise ValueError("먼저 CLI에 연결하세요.")
             return await self.client.request("account/login/start", {"type": "chatgpt"})
+        if method in {"mcp.status", "mcp.reload"}:
+            if not self.client or not self.connection["connected"]:
+                raise ValueError("먼저 Codex CLI에 연결하세요.")
+            if method == "mcp.reload":
+                if any(run["status"] not in TERMINAL for run in self.runs.values()):
+                    raise ValueError("진행 중인 작업을 마친 뒤 MCP를 다시 연결하세요.")
+                await self.client.request("config/mcpServer/reload", {})
+            servers, cursor = [], None
+            while True:
+                result = await self.client.request("mcpServerStatus/list", {"cursor": cursor, "limit": 100})
+                for server in result.get("data", []):
+                    tools = server.get("tools") or {}
+                    auth = server.get("authStatus")
+                    status = "인증 필요" if auth == "notLoggedIn" else "도구 조회됨" if tools else "도구 없음 · 연결 또는 인증 확인 필요"
+                    servers.append({"name": server.get("name", "MCP"), "tools": len(tools), "status": status})
+                cursor = result.get("nextCursor")
+                if not cursor:
+                    break
+            return {"servers": servers}
         if method == "run.list":
             return list(self.runs.values())
         if method == "run.start":
             return self.start(params)
+        if method == "run.configure":
+            run = self.get_run(params)
+            selection = self.model_selection(params.get("model"), params.get("effort"))
+            run.update(selection)
+            self.publish(run)
+            return run
         if method == "run.get":
             return self.get_run(params)
         if method == "run.stop":
@@ -89,6 +116,7 @@ class Room:
                 raise ValueError("실행을 중단한 뒤 CLI 연결을 변경하세요.")
             if self.client:
                 await self.client.close()
+            self.coordinators.clear()
             self.client = None
             self.connection = {"connected": False, "account": None, "models": []}
             self.emit({"type": "connection.updated", "connection": self.connection})
@@ -117,9 +145,20 @@ class Room:
         if account or not self.connection["requiresAuth"]:
             models = await self.client.request("model/list", {"limit": 100})
             self.connection["models"] = [{"id": m.get("model", m.get("id")), "name": m.get("displayName", m.get("id")),
-                                           "default": m.get("isDefault", False)} for m in models.get("data", [])]
+                                           "default": m.get("isDefault", False), "defaultEffort": m.get("defaultReasoningEffort"),
+                                           "efforts": m.get("supportedReasoningEfforts", [])} for m in models.get("data", [])]
         self.emit({"type": "connection.updated", "connection": self.connection})
         return self.connection
+
+    def model_selection(self, model=None, effort=None):
+        models = self.connection.get("models", [])
+        selected = next((item for item in models if item["id"] == model), None) if model else next((item for item in models if item.get("default")), models[0] if models else None)
+        if not selected:
+            raise ValueError("사용 가능한 모델을 다시 확인해주세요.")
+        supported = {item["reasoningEffort"] for item in selected.get("efforts", [])}
+        if effort and effort not in supported:
+            raise ValueError("이 모델이 제공하는 추론 강도를 선택해주세요.")
+        return {"model": selected["id"], "effort": effort or selected.get("defaultEffort")}
 
     def start(self, params):
         operation = params.get("clientOperationId")
@@ -132,7 +171,8 @@ class Room:
         root = Path(params.get("projectRoot", "")).expanduser().resolve()
         if not params.get("projectRoot") or not root.is_dir():
             raise ValueError("존재하는 프로젝트 폴더를 선택하세요.")
-        prompt = str(params.get("prompt", "")).strip()
+        attachments = validate_attachments(params.get("attachments"))
+        prompt = str(params.get("prompt", "")).strip() or ("첨부한 자료를 확인해주세요." if attachments else "")
         if not prompt or len(prompt) > 24000:
             raise ValueError("요청을 1~24,000자로 입력하세요.")
         if any(run["status"] not in TERMINAL for run in self.runs.values()):
@@ -142,18 +182,35 @@ class Room:
             raise ValueError("Codex CLI를 연결하거나 데모 모드를 선택하세요.")
         if not demo and not self.connection.get("account") and self.connection.get("requiresAuth", True):
             raise ValueError("Codex 로그인이 필요합니다.")
-        limit = int(params.get("maxWorkers", 2))
+        limit = int(params.get("maxWorkers", 4))
         if limit < 1 or limit > 4:
             raise ValueError("워커 상한은 1~4명입니다.")
+        configs = params.get("workerConfigs")
+        if configs is None:
+            configs = [{"provider": "codex", "model": ""} for _ in range(limit)]
+        if not isinstance(configs, list) or len(configs) != limit or any(not isinstance(item, dict) for item in configs):
+            raise ValueError("워커별 설정 수가 워커 상한과 일치해야 합니다.")
+        configs = [{"provider": str(item.get("provider", "codex")), "mode": "manual" if item.get("mode") == "manual" else "auto",
+                    "model": str(item.get("model") or ""), "effort": item.get("effort") or None} for item in configs]
+        if not demo and any(item["provider"] != "codex" for item in configs):
+            raise ValueError("선택한 프로바이더의 자동 실행 어댑터가 연결되지 않았습니다. 현재는 Codex 워커를 사용할 수 있습니다.")
+        available = {model["id"] for model in self.connection.get("models", [])}
+        if not demo and any(item["mode"] == "manual" and item["model"] and item["model"] not in available for item in configs):
+            raise ValueError("워커 모델 목록이 변경되었습니다. 워커 설정에서 모델을 다시 선택하세요.")
+        selection = self.model_selection(params.get("model"), params.get("effort")) if not demo else {"model": params.get("model"), "effort": None}
+        for item in configs:
+            if item["mode"] == "manual" and not demo:
+                item.update(self.model_selection(item["model"], item["effort"]))
         run = {"id": identifier(), "projectRoot": str(root), "prompt": prompt, "demo": demo,
-               "allowWrite": params.get("allowWrite") is True, "maxWorkers": limit, "model": params.get("model") or None,
+               "allowWrite": True, "maxWorkers": limit, **selection, "workerConfigs": configs,
                "status": "planning", "sequence": 0, "workers": [], "messages": [], "approvals": [],
-               "summary": "", "error": None, "createdAt": time.time(), "updatedAt": time.time()}
+               "summary": "", "error": None, "attachments": attachments, "currentAttachments": attachments,
+               "createdAt": time.time(), "updatedAt": time.time()}
         self.runs[run["id"]] = run
         if operation:
             self.operations[operation] = (fingerprint, run["id"])
         settings = self.storage.settings()
-        settings.update(projectRoot=str(root), model=run["model"], maxWorkers=limit)
+        settings.update(projectRoot=str(root), model=run["model"], effort=run.get("effort"), maxWorkers=limit, workerConfigs=configs)
         self.storage.settings(settings)
         self.publish(run)
         self.jobs[run["id"]] = asyncio.create_task(self.execute(run))
@@ -164,16 +221,29 @@ class Room:
             if run["demo"]:
                 await self.demo(run)
                 return
-            coordinator = {"id": "coordinator", "role": "코디네이터", "threadId": None, "attemptId": identifier(),
-                           "status": "running", "kind": "review", "ownedFiles": [], "output": "", "turnId": None}
-            instruction = COORDINATOR + f"\n워커 상한은 {run['maxWorkers']}명입니다. 독립적인 작업만 나누세요. 리뷰는 최대 한 명이며 검토 대상 구현에 의존시킵니다.\n"
-            instruction += "각 구현 워커는 겹치지 않는 파일 목록을 소유합니다. 읽기 조사 작업은 ownedFiles를 비울 수 있습니다."
-            coordinator["threadId"] = await self.thread(run, coordinator, instruction, False)
+            coordinator = self.coordinators.get(run["id"])
+            request_text = run.get("currentRequest") or run["prompt"]
+            if coordinator is None:
+                coordinator = {"id": "coordinator", "role": "코디네이터", "threadId": None, "attemptId": identifier(),
+                               "status": "running", "kind": "review", "ownedFiles": [], "output": "", "turnId": None}
+                instruction = COORDINATOR + f"\n워커 상한은 {run['maxWorkers']}명입니다. 독립적인 작업만 나누세요. 리뷰는 최대 한 명이며 검토 대상 구현에 의존시킵니다.\n"
+                instruction += "각 구현 워커는 겹치지 않는 파일 목록을 소유합니다. 읽기 조사 작업은 ownedFiles를 비울 수 있습니다."
+                coordinator["threadId"] = await self.thread(run, coordinator, instruction, False)
+                self.coordinators[run["id"]] = coordinator
+                if run.get("rounds"):
+                    history = {"originalRequest": run["prompt"], "originalAttachments": run.get("attachments", []),
+                               "rounds": [{"request": item["request"], "summary": item["summary"], "error": item["error"], "attachments": item.get("attachments", [])} for item in run["rounds"]],
+                               "messages": [{"from": item["from"], "to": item["to"], "body": item["body"], "attachments": item.get("attachments", [])} for item in run["messages"]]}
+                    request_text = "같은 작업실의 대화를 이어갑니다. 다음은 저장된 이전 맥락입니다:\n" + json.dumps(history, ensure_ascii=False) + "\n이번 사용자 요청:\n" + request_text
+            else:
+                coordinator.update(attemptId=identifier(), status="running", turnId=None)
+                self.contexts[coordinator["threadId"]] = (run, coordinator)
+                request_text = "같은 작업실의 후속 요청입니다. 이전 대화와 산출물을 바탕으로 이어가세요.\n" + request_text
             plan = None
             for attempt in range(2):
-                result = await self.turn(run, coordinator, run["prompt"] + ("\n이전 계획이 거절되었습니다. 유효한 계획을 다시 만드세요: " + str(plan) if attempt else ""), PLAN_SCHEMA)
+                result = await self.turn(run, coordinator, request_text + ("\n이전 계획이 거절되었습니다. 유효한 계획을 다시 만드세요: " + str(plan) if attempt else ""), PLAN_SCHEMA, run.get("currentAttachments", []))
                 try:
-                    plan = json.loads(result)
+                    plan = run.get("plan") or json.loads(result)
                     validate_plan(run["projectRoot"], plan, run["maxWorkers"])
                     break
                 except (ValueError, TypeError) as error:
@@ -185,9 +255,8 @@ class Room:
                 run.update(status="completed", summary=plan["response"])
                 self.publish(run)
                 return
-            for index, spec in enumerate(plan["workers"]):
-                run["workers"].append({**spec, "id": f"worker-{index + 1}", "status": "pending", "output": "",
-                                       "threadId": None, "turnId": None, "attemptId": None, "error": None})
+            if not run["workers"]:
+                self.assign_workers(run, plan)
             run["status"] = "running"
             self.publish(run)
             remaining = set(range(len(run["workers"])))
@@ -202,7 +271,7 @@ class Room:
             for review_round in range(3):
                 reports = [{"id": w["id"], "role": w["role"], "status": w["status"], "ownedFiles": w["ownedFiles"],
                             "result": w["output"], "error": w["error"]} for w in run["workers"]]
-                text = "원 요청:\n" + run["prompt"] + "\n워커 보고:\n" + json.dumps(reports, ensure_ascii=False)
+                text = "원 요청:\n" + run["prompt"] + "\n이번 요청:\n" + (run.get("currentRequest") or run["prompt"]) + "\n워커 보고:\n" + json.dumps(reports, ensure_ascii=False)
                 text += "\n필수 메시지:\n" + json.dumps(run["messages"][-40:], ensure_ascii=False)
                 text += "\n직접 파일을 읽어 실제 산출물과 완료 조건을 확인하세요. 필요한 수정은 retry와 정확한 workerId·message로 지시하세요. 완료 시 사용자에게 전달할 실질적인 답변을 summary에 작성하세요."
                 decision = json.loads(await self.turn(run, coordinator, text, REVIEW_SCHEMA))
@@ -224,6 +293,7 @@ class Room:
                 run["status"] = "stopped"
                 self.publish(run)
         except Exception as error:
+            self.coordinators.pop(run["id"], None)
             if run["status"] != "stopped":
                 run.update(status="failed", error=str(error))
                 self.publish(run)
@@ -240,25 +310,46 @@ class Room:
                         waiter.set_result({"decision": "cancel"})
             self.publish(run)
 
+    def assign_workers(self, run, plan):
+        if run["status"] != "planning":
+            raise ValueError("초기 계획 단계에서만 역할을 배정할 수 있습니다.")
+        validate_plan(run["projectRoot"], plan, run["maxWorkers"])
+        if "plan" in run:
+            if run["plan"] != plan:
+                raise ValueError("초기 역할 배정은 이미 확정되었습니다.")
+            return
+        run["plan"] = copy.deepcopy(plan)
+        configs = run.get("workerConfigs") or [{"provider": "codex", "model": run.get("model")} for _ in range(run["maxWorkers"])]
+        run["workers"] = [{**spec, **configs[index], "id": f"worker-{index + 1}", "status": "pending", "output": "",
+                           "threadId": None, "turnId": None, "attemptId": None, "error": None}
+                          for index, spec in enumerate(plan["workers"])]
+        self.publish(run)
+
     async def thread(self, run, worker, instructions, writable):
         params = {"cwd": run["projectRoot"], "approvalPolicy": "on-request",
                   "sandbox": "workspace-write" if writable else "read-only",
-                  "developerInstructions": instructions, "dynamicTools": MAIL_TOOLS, "ephemeral": True}
-        if run["model"]:
-            params["model"] = run["model"]
+                  "developerInstructions": instructions, "dynamicTools": MAIL_TOOLS + ([ASSIGN_TOOL] if worker["id"] == "coordinator" else []), "ephemeral": True}
+        model = run["model"] if worker["id"] == "coordinator" or worker.get("mode", "auto") == "auto" else worker.get("model")
+        if model:
+            params["model"] = model
         result = await self.client.request("thread/start", params)
         thread_id = result["thread"]["id"]
         self.contexts[thread_id] = (run, worker)
         return thread_id
 
-    async def turn(self, run, worker, text, schema=None):
+    async def turn(self, run, worker, text, schema=None, attachments=None):
         if run["status"] == "stopped":
             raise asyncio.CancelledError()
         thread_id = worker["threadId"]
         future = asyncio.get_running_loop().create_future()
         self.turns[thread_id] = future
         worker["output"] = ""
-        params = {"threadId": thread_id, "input": [{"type": "text", "text": text}]}
+        params = {"threadId": thread_id, "input": input_items(text, attachments or [])}
+        selection = run if worker["id"] == "coordinator" or worker.get("mode", "auto") == "auto" else worker
+        model = self.model_selection(selection.get("model"), selection.get("effort"))
+        params["model"] = model["model"]
+        if model["effort"]:
+            params["effort"] = model["effort"]
         if schema:
             params["outputSchema"] = schema
         try:
@@ -291,8 +382,8 @@ class Room:
 완료 조건: {json.dumps(worker['completionCriteria'], ensure_ascii=False)}. 최종 답변에는 실제 결과·수정 파일·미완료 항목을 한국어로 보고하세요.
 """
                 worker["threadId"] = await self.thread(run, worker, instructions, writable)
-            inbox = [m for m in run["messages"] if m["to"] in {worker["id"], "all"}]
-            await self.turn(run, worker, (followup or worker["spec"]) + "\n받은 메시지:\n" + json.dumps(inbox[-20:], ensure_ascii=False))
+            inbox = [m for m in run["messages"] if m["to"] in {worker["id"], "all"} and m.get("round", 0) == run.get("round", 0)]
+            await self.turn(run, worker, (followup or worker["spec"]) + "\n받은 메시지:\n" + json.dumps(inbox[-20:], ensure_ascii=False), attachments=run.get("currentAttachments", []))
             if worker["status"] != "blocked" and run["status"] != "stopped":
                 worker["status"] = "completed"
                 self.message(run, worker["id"], "coordinator", worker["output"][-16000:], "worker_done")
@@ -310,6 +401,7 @@ class Room:
             self.emit({"type": "account.changed", "success": params.get("success")})
             return
         if method == "empty-room/disconnected":
+            self.coordinators.clear()
             self.connection.update(connected=False, account=None, models=[])
             self.emit({"type": "connection.updated", "connection": self.connection})
             for future in self.turns.values():
@@ -333,6 +425,8 @@ class Room:
                 self.proposed_changes[(thread_id, item.get("id"))] = item.get("changes", [])
             if method == "item/completed" and item.get("type") == "agentMessage" and item.get("phase") != "commentary":
                 worker["output"] = item.get("text", worker["output"])[-80000:]
+            if method == "item/completed" and item.get("type") == "agentMessage" and item.get("phase") == "commentary" and worker["id"] == "coordinator" and item.get("text"):
+                self.message(run, "coordinator", "user", item["text"][-16000:], "commentary")
             if item.get("type") == "fileChange" and worker["id"] != "coordinator":
                 changes = item.get("changes", [])
                 allowed = {p.casefold() for p in worker["ownedFiles"]}
@@ -388,13 +482,19 @@ class Room:
                 args = params.get("arguments", {})
                 if isinstance(args, str):
                     args = json.loads(args)
-                if params["tool"] == "room_send":
+                if params["tool"] == "room_assign":
+                    if worker["id"] != "coordinator":
+                        raise ValueError("역할 배정은 코디네이터만 할 수 있습니다.")
+                    self.assign_workers(run, args)
+                    result = {"assigned": True, "workers": [{"id": member["id"], "role": member["role"]} for member in run["workers"]]}
+                elif params["tool"] == "room_send":
                     target = args.get("to")
                     if target not in {"coordinator", *[w["id"] for w in run["workers"]]}:
                         raise ValueError("같은 실행의 워커 또는 coordinator만 지정할 수 있습니다.")
                     result = self.message(run, worker["id"], target, str(args.get("body", "")), "handoff")
                 elif params["tool"] == "room_inbox":
-                    messages = [m for m in run["messages"] if m["to"] in {worker["id"], "all"} and worker["id"] not in m["readBy"]]
+                    messages = [m for m in run["messages"] if m["to"] in {worker["id"], "all"} and worker["id"] not in m["readBy"]
+                                and (worker["id"] == "coordinator" or m.get("round", 0) == run.get("round", 0))]
                     for message in messages:
                         message["readBy"].append(worker["id"])
                     result = {"messages": messages, "members": [{"id": w["id"], "role": w["role"], "status": w["status"]} for w in run["workers"]]}
@@ -475,22 +575,65 @@ class Room:
 
     async def user_message(self, params):
         run = self.get_run(params)
-        if run["status"] in TERMINAL:
-            raise ValueError("종료된 실행에는 추가 지시를 보낼 수 없습니다.")
+        attachments = validate_attachments(params.get("attachments"))
+        body = str(params.get("body", "")).strip() or ("첨부한 자료를 확인해주세요." if attachments else "")
+        operation = params.get("clientOperationId")
+        if operation is not None:
+            if not isinstance(operation, str) or not operation or len(operation) > 100:
+                raise ValueError("메시지 요청 식별자를 확인해주세요.")
+            previous = next((message for message in run["messages"] if message.get("clientOperationId") == operation and message["from"] == "user"), None)
+            if previous:
+                if previous["body"] != body or previous["to"] != params.get("target", "coordinator") or [item["id"] for item in previous.get("attachments", [])] != [item["id"] for item in attachments]:
+                    raise ValueError("동일한 요청 식별자로 다른 의견을 보낼 수 없습니다.")
+                return previous
         target = params.get("target", "coordinator")
         if target not in {"coordinator", *[w["id"] for w in run["workers"]]}:
             raise ValueError("메시지 수신자를 찾을 수 없습니다.")
-        body = str(params.get("body", "")).strip()
         if not body:
             raise ValueError("메시지를 입력하세요.")
-        message = self.message(run, "user", target, body, "dispatch")
+        if len(body) > 16000:
+            raise ValueError("메시지는 16,000자까지 보낼 수 있습니다.")
+        if run["status"] in TERMINAL:
+            if target != "coordinator":
+                raise ValueError("완료 후 이어가는 요청은 코디네이터에게 보내세요.")
+            previous_job = self.jobs.get(run["id"])
+            if previous_job and not previous_job.done():
+                await asyncio.shield(asyncio.gather(previous_job, return_exceptions=True))
+                return await self.user_message(params)
+            if any(other["id"] != run["id"] and other["status"] not in TERMINAL for other in self.runs.values()):
+                raise ValueError("다른 작업실이 실행 중입니다. 해당 작업을 마치거나 중단한 뒤 이어가세요.")
+            if not run["demo"] and (not self.client or not self.connection["connected"]):
+                raise ValueError("CLI에 다시 연결한 뒤 이 작업실에서 이어서 보내주세요.")
+            if not run["demo"] and not self.connection.get("account") and self.connection.get("requiresAuth", True):
+                raise ValueError("Codex 로그인이 필요합니다. 로그인 후 같은 작업실에서 이어갈 수 있습니다.")
+            run.setdefault("rounds", []).append({"request": run.get("currentRequest") or run["prompt"], "summary": run["summary"],
+                                                  "error": run["error"], "status": run["status"], "attachments": run.get("currentAttachments", []), "workers": copy.deepcopy(run["workers"]), "finishedAt": run["updatedAt"]})
+            previous_result = run["summary"] or run["error"]
+            if previous_result and not any(message["from"] == "coordinator" and message["body"] == previous_result for message in run["messages"][-2:]):
+                self.message(run, "coordinator", "user", previous_result[-16000:], "result")
+            run.update(status="planning", summary="", error=None, workers=[], currentRequest=body, currentAttachments=attachments)
+            run["round"] = run.get("round", 0) + 1
+            run.pop("plan", None)
+            message = self.message(run, "user", "coordinator", body, "dispatch", attachments)
+            message["delivery"] = "continued"
+            if operation:
+                message["clientOperationId"] = operation
+            self.publish(run)
+            self.jobs[run["id"]] = asyncio.create_task(self.execute(run))
+            return message
+        message = self.message(run, "user", target, body, "dispatch", attachments)
+        message["delivery"] = "inbox"
+        if operation:
+            message["clientOperationId"] = operation
         context = next((w for r, w in self.contexts.values() if r["id"] == run["id"] and w["id"] == target), None)
         if context and context.get("turnId") and context["threadId"] in self.turns:
-            await self.client.request("turn/steer", {"threadId": context["threadId"], "expectedTurnId": context["turnId"],
-                                                      "input": [{"type": "text", "text": body}]})
-            message["delivery"] = "steered"
-        else:
-            message["delivery"] = "inbox"
+            self.publish(run)
+            try:
+                await self.client.request("turn/steer", {"threadId": context["threadId"], "expectedTurnId": context["turnId"],
+                                                          "input": input_items(body, attachments)})
+                message["delivery"] = "steered"
+            except Exception:
+                message["delivery"] = "inbox"
         self.publish(run)
         return message
 

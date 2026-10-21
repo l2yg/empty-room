@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'">
   <title>empty-room</title>
   <link rel="stylesheet" href="../../node_modules/pretendard/dist/web/variable/pretendardvariable.css">
   <link rel="stylesheet" href="styles.css">
@@ -13,17 +13,25 @@
   <link rel="stylesheet" href="connection.css">
   <link rel="stylesheet" href="settings.css">
   <link rel="stylesheet" href="disclosure.css">
+  <link rel="stylesheet" href="shell.css">
+  <link rel="stylesheet" href="workspace.css">
+  <link rel="stylesheet" href="worker-setup.css">
+  <link rel="stylesheet" href="page-samples.css">
+  <link rel="stylesheet" href="overlays.css">
+  <link rel="stylesheet" href="../../resources/terminal/xterm.css">
+  <link rel="stylesheet" href="terminal.css">
+  <link rel="stylesheet" href="chat-input.css">
   <script src="appearance.js"></script>
 </head>
 <body>
   <div class="window-drag" aria-hidden="true"></div>
   <aside class="sidebar">
     <div class="brand"><span>empty-room<small>YOUR AGENT WORKSHOP</small></span></div>
-    <div class="page-navigation" role="navigation" aria-label="화면 선택"><button id="workspace-link" class="page-link active" aria-current="page">나의 작업실</button><button id="components-link" class="page-link">공통 컴포넌트</button><button id="settings-link" class="page-link">설정</button></div>
-    <div class="sidebar-heading"><span>작업 기록</span><button id="new-run" class="icon-button" title="새 작업" aria-label="새 작업">＋</button></div>
-    <nav id="history" aria-label="작업 기록"><p class="empty-history">아직 조용한 방입니다.<br>첫 작업을 시작해보세요.</p></nav>
+    <div class="page-navigation" role="navigation" aria-label="화면 선택"><button id="home-link" class="page-link active" aria-current="page"><span class="ui-icon ui-icon-add" aria-hidden="true"></span>메인 · 새 작업</button><button id="workspace-link" class="page-link"><span class="ui-icon ui-icon-folder" aria-hidden="true"></span>작업실</button><button id="components-link" class="page-link"><span class="ui-icon ui-icon-content_copy" aria-hidden="true"></span>공통 컴포넌트</button><button id="settings-link" class="page-link"><span class="ui-icon ui-icon-settings" aria-hidden="true"></span>설정</button></div>
+    <div class="sidebar-heading"><span>최근 작업</span></div>
+    <nav id="history" aria-label="작업 기록"><p class="empty-history">아직 작업이 없어요.<br>새로운 아이디어를 남겨보세요.</p></nav>
     <div class="sidebar-settings">
-      <button id="connection-toggle" class="connection-pill"><span class="status-dot" id="cli-dot"></span><span id="cli-state">CLI 연결하기</span><span>↗</span></button>
+      <button id="connection-toggle" class="connection-pill"><span class="ui-icon ui-icon-terminal" aria-hidden="true"></span><span id="cli-state">CLI 연결하기</span><span class="status-dot" id="cli-dot"></span></button>
       <div class="theme-picker"><span id="theme-label">다크 모드</span><button id="theme-toggle" class="secondary theme-toggle" type="button" aria-label="라이트 모드로 전환" title="라이트 모드로 전환"><span id="theme-dark-mode" class="ui-icon ui-icon-dark_mode" aria-hidden="true"></span><span id="theme-light-mode" class="ui-icon ui-icon-light_mode" aria-hidden="true" hidden></span></button></div>
     </div>
     <footer class="sidebar-footer"><span class="status-dot" id="backend-dot"></span><span id="backend-state">작업실 준비 중</span><small>MVP · 0.1</small></footer>
@@ -32,7 +40,7 @@
     <section id="settings-view" aria-labelledby="settings-title" hidden>
       <header class="settings-heading"><span class="eyebrow">MAKE ROOM FOR YOUR TOOLS</span><h1 id="settings-title">설정</h1><p>함께 일할 도구와 작업실의 모습을 정합니다.</p></header>
       <div class="settings-layout">
-        <nav class="settings-navigation" aria-label="설정 항목"><button id="settings-agents-link" class="page-link active" aria-current="page">에이전트 연결</button><button id="settings-appearance-link" class="page-link">화면</button></nav>
+        <nav class="settings-navigation" aria-label="설정 항목"><button id="settings-agents-link" class="page-link active" aria-current="page"><span class="ui-icon ui-icon-terminal" aria-hidden="true"></span>에이전트 연결</button><button id="settings-appearance-link" class="page-link"><span class="ui-icon ui-icon-light_mode" aria-hidden="true"></span>화면</button></nav>
         <div class="settings-content">
     <section id="connection-panel" class="connection-panel">
       <header class="cli-panel-header"><div><span class="eyebrow">YOUR TOOLKIT</span><h2>함께 일할 도구</h2><p>설치된 CLI를 찾아 작업실에 등록하세요.</p></div></header>
@@ -51,28 +59,75 @@
         </div>
       </div>
     </section>
-    <div id="workspace-view">
-    <section class="intro"><div><span class="eyebrow">A LITTLE ROOM. A SHARED PURPOSE.</span><h1>혼자 시작해도,<br>함께 완성하는 작업.</h1><p>해야 할 일을 남겨주세요. 에이전트들이 모여 계획하고, 소통하고, 작업합니다.</p></div><div class="lamp" aria-hidden="true"><div class="wire"></div><div class="socket"></div><div class="bulb"></div><div class="glow"></div><div class="table-line"></div></div></section>
+    <section id="home-view" class="workspace-main" aria-labelledby="home-title">
+    <header class="main-intro"><div class="lamp" aria-hidden="true"><div class="wire"></div><div class="socket"></div><div class="bulb"></div><div class="glow"></div></div><h1 id="home-title">어떤 일을 함께 해볼까요?</h1><p>목표를 알려주면 코디네이터가 역할을 나누고 작업을 이끕니다.</p></header>
     <section class="composer" aria-label="새 작업">
-      <div class="project-row"><span class="folder-symbol">▱</span><button id="choose-project" class="text-button">프로젝트 폴더 선택</button><span id="project-path">작업할 공간을 골라주세요</span></div>
-      <label class="sr-only" for="prompt">에이전트에게 맡길 작업</label><textarea id="prompt" rows="3" placeholder="무엇을 함께 만들어볼까요?&#10;예: 이 프로젝트의 구조와 실행 방법을 각각 조사하고, 서로 결과를 공유해줘."></textarea>
-      <div class="composer-bottom"><div class="settings"><label>모델 <select id="model"><option value="">CLI 기본 모델</option></select></label><label>최대 <select id="max-workers"><option>1</option><option selected>2</option><option>3</option><option>4</option></select>명</label><label class="check"><input id="allow-write" type="checkbox">파일 수정 허용</label><label class="check"><input id="demo" type="checkbox">데모</label></div><button id="start" class="primary start-button">작업실 열기 <span>↗</span></button></div>
+      <div class="project-row"><button id="choose-project" class="text-button" type="button"><span class="ui-icon ui-icon-folder" aria-hidden="true"></span><span>프로젝트 선택</span></button><span id="project-path">작업할 폴더를 골라주세요</span></div>
+      <label class="sr-only" for="prompt">에이전트에게 맡길 작업</label><textarea id="prompt" rows="3" placeholder="무엇을 함께 만들어볼까요?"></textarea>
+      <div class="composer-bottom"><div id="home-settings-trigger"></div><button id="start" class="ui-button ui-button-primary start-button" title="작업 시작" aria-label="작업 시작"><span class="ui-icon ui-icon-arrow_forward" aria-hidden="true"></span></button></div>
     </section>
-    <div class="workspace-heading"><div><span class="eyebrow">IN THE ROOM</span><h2 id="run-title">에이전트를 기다리고 있어요.</h2></div><div class="run-actions"><span id="run-status" class="badge">대기</span><button id="stop" class="danger" hidden>전체 중단</button></div></div>
-    <section id="agents" class="agents"><div class="empty-room"><span class="empty-mark">⌑</span><h3>비어 있는 방에 가능성이 모입니다.</h3><p>CLI를 연결하거나 데모를 켜고 첫 작업을 시작하세요.</p></div></section>
-    <section id="approval-panel" class="approval-panel" hidden></section>
-    <section class="bottom-grid"><div class="message-panel"><div class="panel-heading"><h3>작업실 대화</h3><span>AGENT CHANNEL</span></div><div id="messages" class="messages"><p class="muted">에이전트들이 주고받는 메시지가 여기에 남습니다.</p></div><form id="message-form" class="message-form"><select id="message-target" aria-label="추가 지시 대상"><option value="coordinator">코디네이터</option></select><input id="message-body" aria-label="추가 지시" placeholder="진행 중인 작업에 한마디 남기기"><button type="submit" class="secondary">보내기</button></form></div><div class="result-panel"><div class="panel-heading"><h3>작업 결과</h3><span>OUTCOME</span></div><pre id="result" class="result">아직 결과가 없습니다. 완료된 작업과 확인한 내용을 여기에 정리합니다.</pre></div></section>
-    <p class="bottom-note">같은 프로젝트에서, 각자의 역할로. · 데모는 모델을 호출하거나 파일을 수정하지 않습니다.</p>
-    </div>
+    <div id="home-settings-home" hidden><div id="run-settings" class="run-settings"><label>코디네이터 모델<select id="model" class="ui-input"><option value="">CLI 기본 모델</option></select></label><label hidden>워커 상한<select id="max-workers"><option>1</option><option>2</option><option>3</option><option selected>4</option></select></label><label class="check"><input id="demo" type="checkbox">데모 모드</label><p class="ui-hint">역할은 코디네이터가 배정합니다. 현재 자동 실행은 Codex를 지원합니다.</p></div></div>
+    <p id="home-run-note" class="ui-hint"></p>
+    </section>
+    <section id="workspace-view" class="conversation-workspace" aria-labelledby="run-title" hidden>
+      <header class="room-header"><div><span class="eyebrow">WORKSPACE</span><h1 id="run-title">작업실</h1><p id="room-project" class="ui-hint"></p></div><div class="room-header-actions"><span id="run-status" class="badge">대기</span><button id="stop" class="ui-button ui-button-danger ui-size-sm" hidden>전체 중단</button></div></header>
+      <div id="room-empty" class="room-empty"><h2>아직 선택한 작업이 없어요</h2><p>메인에서 새 작업을 시작하거나 최근 작업을 선택하세요.</p><button id="room-start-new" class="ui-button ui-button-primary">새 작업 시작</button></div>
+      <div id="room-layout" class="room-layout" hidden>
+        <section class="coordinator-conversation" aria-label="코디네이터와 대화">
+          <header class="coordinator-heading"><span class="coordinator-avatar">C</span><div><h2>코디네이터</h2><span id="coordinator-status">작업을 살펴보고 있어요</span></div><div id="room-chat-actions"></div></header>
+          <div id="conversation-scroll" class="conversation-scroll"><div id="coordinator-chat" class="coordinator-chat" role="log" aria-label="코디네이터 대화"></div><section id="approval-panel" class="approval-panel" aria-label="확인 요청" hidden></section></div>
+          <form id="message-form" class="room-message-form"><label class="sr-only" for="message-body">코디네이터에게 의견 보내기</label><textarea id="message-body" class="ui-input" rows="2" maxlength="16000" placeholder="진행 중에도 의견이나 방향을 알려주세요. 기존 작업에 이어 전달됩니다."></textarea><div><span id="message-delivery" role="status">Ctrl+Enter로 보내기</span><button id="message-send" type="submit" class="ui-button ui-button-primary ui-size-sm">의견 보내기</button></div></form>
+        </section>
+        <aside class="room-team" aria-label="워커 목록"><header><h2>함께하는 워커 <span id="worker-count">0 / 8</span></h2><p>워커를 선택하면 원본 CLI를 확인합니다.</p></header><div id="agents" class="room-worker-list"></div></aside>
+      </div>
+      <div hidden><pre id="result"></pre></div>
+    </section>
     <section id="components-view" aria-labelledby="components-title" hidden></section>
+    <section id="terminal-view" aria-label="CLI 터미널" hidden></section>
+    <section id="samples-view" class="page-samples" aria-labelledby="samples-title" hidden>
+      <header class="samples-heading"><span class="eyebrow">PAGE PREVIEW</span><h1 id="samples-title">작업실</h1><p>실행 중인 작업실 샘플 · 조작은 이 화면 안에서만 반영됩니다.</p></header>
+      <article class="sample-workspace" aria-labelledby="sample-workspace-title">
+        <header class="sample-workspace-heading"><div><span class="eyebrow">EMPTY-ROOM / APP</span><h2 id="sample-workspace-title">첫 작업을 시작하는 흐름 만들기</h2><p>프로젝트 선택부터 에이전트 실행까지, 처음 사용하는 사람도 쉽게.</p></div><div class="sample-run-controls"><span id="sample-run-state" class="badge" role="status">진행 중</span><button id="sample-pause" class="ui-button ui-button-outline" type="button">일시 정지</button></div></header>
+        <div class="sample-run-meta"><span>코디네이터 1 · 워커 3</span><span>완료 1 / 전체 4단계</span><span>파일 수정은 승인 후 실행</span></div>
+        <div class="sample-room-grid">
+          <div class="sample-room-main">
+            <section class="sample-panel sample-coordinator"><header><div><span class="eyebrow">COORDINATOR</span><h3>전체 흐름을 맞추고 있어요</h3></div><span class="badge">Codex</span></header><p>화면과 API를 병렬로 구성하고 있습니다. 연결 규격은 워커끼리 공유했으며, 파일 수정 승인을 기다리고 있습니다.</p><details class="sample-cli"><summary>모델 상세 · CLI 보기</summary><pre aria-label="코디네이터 CLI 샘플">[10:42] 역할 배정 완료: 화면 / API / 검토
+[10:43] 화면 ↔ API: 요청 형식 공유 완료
+[10:44] 수정 승인 대기 · 독립 작업 계속 진행</pre></details></section>
+            <section class="sample-workers-section"><header><h3>함께하는 워커</h3><span>각자의 도구, 하나의 작업</span></header><div class="sample-workers">
+              <article class="sample-worker"><header><span class="sample-worker-number">01</span><span class="badge">작업 중</span></header><h4>화면 구성</h4><span class="sample-provider">Claude Code</span><p>프로젝트 선택 화면과 입력 흐름을 정리하고 있습니다.</p><label class="sample-worker-toggle"><input type="checkbox" checked>워커 켜짐</label><details class="sample-cli"><summary>모델 상세 · CLI 보기</summary><pre>[10:43] API 워커에 입력 규격 질의
+[10:44] 선택 화면 구성 중</pre></details></article>
+              <article class="sample-worker"><header><span class="sample-worker-number">02</span><span class="badge">승인 대기</span></header><h4>실행 연결</h4><span class="sample-provider">Codex</span><p>실행 요청 경로를 구성했습니다. 변경 전 승인이 필요합니다.</p><label class="sample-worker-toggle"><input type="checkbox" checked>워커 켜짐</label><details class="sample-cli"><summary>모델 상세 · CLI 보기</summary><pre>[10:43] 화면 워커에 요청 규격 응답
+[10:44] api 실행 경로 수정 승인 요청</pre></details></article>
+              <article class="sample-worker"><header><span class="sample-worker-number">03</span><span class="badge">대기</span></header><h4>결과 검토</h4><span class="sample-provider">Gemini CLI</span><p>검토 기준을 정리했습니다. 구현 결과를 기다리고 있습니다.</p><label class="sample-worker-toggle"><input type="checkbox" checked>워커 켜짐</label><details class="sample-cli"><summary>모델 상세 · CLI 보기</summary><pre>[10:42] 검토 기준 정리 완료
+[10:44] 구현 결과 대기</pre></details></article>
+            </div></section>
+            <section class="sample-panel"><header><h3>결과가 모이는 곳</h3><span>1 / 4 완료</span></header><ol class="sample-deliverables"><li><span class="ui-icon ui-icon-check" aria-hidden="true"></span><div><strong>현재 실행 흐름 조사</strong><p>화면과 백엔드 사이의 연결 지점을 확인했습니다.</p></div><span class="badge">완료</span></li><li><span class="sample-pending-dot" aria-hidden="true"></span><div><strong>화면 구성 · 실행 연결 · 결과 검토</strong><p>완료한 산출물과 확인 결과가 여기에 모입니다.</p></div></li></ol></section>
+          </div>
+          <aside class="sample-room-aside">
+            <section class="sample-panel sample-approval"><header><h3>내 확인이 필요해요</h3><span class="badge">1건</span></header><p>실행 연결 워커가 파일 수정을 요청했습니다.</p><code>api/core/execution.py</code><p class="sample-approval-reason">작업 시작 요청에 입력 검증을 추가합니다.</p><div class="sample-approval-actions"><button class="ui-button ui-button-primary" data-sample-decision="허용" type="button">이번만 허용</button><button class="ui-button ui-button-outline" data-sample-decision="거절" type="button">거절</button></div><p id="sample-approval-status" role="status"></p></section>
+            <section class="sample-panel sample-conversation"><header><h3>작업실 대화</h3><span>MCP</span></header><ol id="sample-chat" class="sample-chat"><li><span>화면 → 실행 연결 <time>10:43</time></span><p>프로젝트 경로는 어떤 필드로 전달하나요?</p></li><li><span>실행 연결 → 화면 <time>10:43</time></span><p>projectRoot로 보내주세요. 입력 검증도 함께 처리할게요.</p></li><li><span>코디네이터 → 전체 <time>10:44</time></span><p>규격을 반영해 진행해주세요. 검토는 구현이 끝난 뒤 시작합니다.</p></li></ol><form id="sample-message-form" class="sample-message-form"><label for="sample-message">코디네이터에게 한마디</label><textarea id="sample-message" class="ui-textarea" rows="2" placeholder="방향을 바꾸거나 추가 요청을 남기세요" required></textarea><button class="ui-button ui-button-primary" type="submit">전달하기</button></form></section>
+          </aside>
+        </div>
+      </article>
+    </section>
   </main>
   <script src="ui.js"></script>
+  <script src="overlays.js"></script>
+  <script src="chat-input.js"></script>
   <script src="pickers.js"></script>
   <script src="components.js"></script>
   <script src="glass-showcase.js"></script>
   <script src="showcase.js"></script>
   <script src="cli-connection.js"></script>
   <script src="agent-management.js"></script>
+  <script src="../../resources/terminal/xterm.js"></script>
+  <script src="../../resources/terminal/addon-fit.js"></script>
+  <script src="terminal.js"></script>
+  <script src="workspace.js"></script>
+  <script src="worker-setup.js"></script>
+  <script src="model-picker.js"></script>
   <script src="renderer.js"></script>
+  <script src="page-samples.js"></script>
 </body>
 </html>

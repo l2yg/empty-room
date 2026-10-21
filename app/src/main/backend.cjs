@@ -17,7 +17,7 @@ class Backend extends EventEmitter {
   async start() {
     const directory = this.app.isPackaged ? process.resourcesPath : path.resolve(__dirname, '../../resources');
     const executable = path.join(directory, 'backend/empty-room-api', process.platform === 'win32' ? 'empty-room-api.exe' : 'empty-room-api');
-    const bundled = fs.existsSync(executable);
+    const bundled = this.app.isPackaged && fs.existsSync(executable);
     if (this.app.isPackaged && !bundled) throw new Error('동봉된 Python 백엔드를 찾을 수 없습니다.');
     const api = path.resolve(__dirname, '../../..', 'api');
     const command = bundled ? executable : (process.env.EMPTY_ROOM_PYTHON || 'python');

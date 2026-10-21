@@ -70,7 +70,9 @@ window.RoomCliConnection = ({ request, onConnection, hasActiveRun }) => {
     if (detected.executable) { $('cli-path').value = detected.executable; }
     else { error = '자동 감지에서 실행 파일을 찾지 못했습니다. 파일을 직접 선택해주세요.'; $('cli-advanced').open = true; }
   });
-  $('connect').onclick = () => operation('connect', async () => {
+  async function connect() {
+    if (hasActiveRun()) return;
+    await operation('connect', async () => {
     stopLogin(); const path = $('cli-path').value.trim();
     try {
       const result = await request('cli.connect', { executable: path });
@@ -79,7 +81,9 @@ window.RoomCliConnection = ({ request, onConnection, hasActiveRun }) => {
       try { onConnection(await request('cli.status')); } catch { onConnection({ connected: false, account: null, models: [] }); }
       throw failure;
     }
-  });
+    });
+  }
+  $('connect').onclick = connect;
   $('refresh-account').onclick = refresh;
   $('login').onclick = () => operation('login', async () => {
     const result = await request('cli.login');
@@ -100,5 +104,7 @@ window.RoomCliConnection = ({ request, onConnection, hasActiveRun }) => {
     activePath = connection.connected ? executable || detected || '' : '';
     update(connection);
     if (!$('cli-path').value) $('cli-advanced').open = true;
+    if (connection.connected) return refresh();
+    if ($('cli-path').value) return connect();
   }, disconnected(message) { stopLogin(); ready = false; value = {}; error = message || '실행 엔진과 연결이 끊겼습니다.'; render(); } };
 };
