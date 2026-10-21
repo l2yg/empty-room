@@ -33,7 +33,7 @@ class TerminalSessions extends EventEmitter {
       this.child.postMessage({ requestId, action, params });
     });
   }
-  create(params, registry) {
+  create(params, registry, launch = null) {
     const cwd = params.cwd;
     if (typeof cwd !== 'string' || !path.isAbsolute(cwd) || !fs.statSync(cwd).isDirectory()) throw new Error('작업할 프로젝트 폴더를 먼저 선택해주세요.');
     let executable, args = [], name, provider = params.provider;
@@ -47,13 +47,22 @@ class TerminalSessions extends EventEmitter {
       const agent = registry.terminal(provider);
       if (!agent?.installed || !agent.enabled) throw new Error('설치된 활성 CLI를 선택해주세요.');
       executable = agent.executable; name = agent.name; args = agent.args;
+      if (launch) { args = [...args, ...launch.args]; name = launch.name || name; }
       if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(executable)) {
+        if (launch) {
+          const scripts = { codex: '@openai/codex/bin/codex.js', claude: '@anthropic-ai/claude-code/cli.js', gemini: '@google/gemini-cli/dist/index.js' };
+          const script = scripts[provider] && path.join(path.dirname(executable), 'node_modules', scripts[provider]);
+          if (!script || !fs.existsSync(script)) throw new Error('이 CLI의 배치 진입점을 찾지 못했습니다. 네이티브 실행 파일 경로를 지정해주세요.');
+          args = [script, ...args]; executable = process.execPath;
+          launch.env = { ...launch.env, ELECTRON_RUN_AS_NODE: '1' };
+        } else {
         if (/["%\r\n]/.test(executable)) throw new Error('이 경로의 배치 파일은 직접 실행할 수 없습니다. 실행 파일 경로를 지정해주세요.');
         args = '/d /s /c ""' + executable + '""';
         executable = process.env.ComSpec || 'C:\\Windows\\System32\\cmd.exe';
+        }
       }
     }
-    return this.request('create', { provider, name, executable, args, cwd, cols: 100, rows: 30 });
+    return this.request('create', { provider, name, executable, args, cwd, cols: 100, rows: 30, env: launch?.env, managed: !!launch });
   }
   async close() {
     if (!this.child) return;

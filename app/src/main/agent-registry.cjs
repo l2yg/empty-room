@@ -66,7 +66,7 @@ class AgentRegistry {
       const config = this.settings.agents[agent.id] || {};
       const detected = agent.id === 'codex' ? this.findCodex() || this.detect(agent.command) : this.detect(agent.command);
       const executable = config.executable || detected;
-      return { ...agent, executable, detected, installed: !!executable && this.isFile(executable), enabled: config.enabled !== false, custom: !catalog.some(item => item.id === agent.id), orchestration: agent.orchestration === true };
+      return { ...agent, executable, detected, installed: !!executable && this.isFile(executable), enabled: config.enabled !== false, custom: !catalog.some(item => item.id === agent.id), orchestration: ['codex', 'claude', 'gemini'].includes(agent.id), transport: 'pty' };
     }) };
   }
   save(input) {

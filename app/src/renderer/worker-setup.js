@@ -48,7 +48,7 @@ window.RoomWorkerSetup = ({ getState, getCoordinator, request, navigate, openTer
     try {
       const result = await request(reload?'mcp.reload':'mcp.status');
       status.replaceChildren();
-      if(!result.servers.length) status.append(U.node('p','ui-hint','등록된 외부 MCP 서버가 없습니다. MCP 설정에서 서버를 추가하세요.'));
+      if(!result.servers.length) status.append(U.node('p','ui-hint','작업을 시작하면 CLI마다 작업실 MCP를 연결합니다. 외부 MCP는 각 CLI의 설정을 사용합니다.'));
       for(const server of result.servers) {
         const row=U.node('div','worker-mcp-row');
         row.append(U.node('strong','',server.name),U.node('span','',`${server.tools}개 도구 · ${server.status}`)); status.append(row);
@@ -61,12 +61,12 @@ window.RoomWorkerSetup = ({ getState, getCoordinator, request, navigate, openTer
   }
   function help() {
     const content=U.node('div');
-    content.append(U.node('p','','등록한 MCP는 Codex 설정을 통해 각 실행 스레드에 적용됩니다. 서버를 추가하거나 인증한 뒤 다시 연결하세요.'),U.node('pre','ui-code','codex mcp list\ncodex mcp add <이름> --url <서버 URL>\ncodex mcp login <이름>'),U.node('p','ui-hint','다른 프로바이더의 MCP 설정과 자동 실행 연결은 아직 지원하지 않습니다. 인증 정보는 해당 CLI에서 입력하세요.'));
-    content.append(U.button({text:'Codex CLI에서 설정',icon:'terminal',variant:'primary',onClick:()=>{dialog.close();openTerminal('codex');}}));
+    content.append(U.node('p','','작업실 통신 MCP는 각 CLI에 자동 연결합니다. 외부 MCP 추가·로그인은 해당 프로바이더 CLI에서 설정하세요. 외부 서버 목록은 이 화면에서 통합 조회하지 않습니다.'));
+    content.append(U.button({text:'기본 CLI에서 설정',icon:'terminal',variant:'primary',onClick:()=>{dialog.close();openTerminal(getState().defaultProvider);}}));
     const dialog=U.modal({title:'MCP 설정 도움',content});dialog.open();
   }
   const mcpActions=U.node('div','worker-setup-actions');
-  mcpActions.append(U.button({text:'연결 확인',icon:'refresh',variant:'ghost',onClick:()=>refresh()}),U.button({text:'다시 연결',icon:'refresh',variant:'outline',onClick:()=>refresh(true)}),U.button({text:'MCP 설정',icon:'settings',variant:'outline',onClick:help}));
+  mcpActions.append(U.button({text:'연결 확인',icon:'refresh',variant:'ghost',onClick:()=>refresh()}),U.button({text:'상태 새로고침',icon:'refresh',variant:'outline',onClick:()=>refresh(true)}),U.button({text:'MCP 설정',icon:'settings',variant:'outline',onClick:help}));
   mcp.append(status,mcpActions);
   const toolDetails=U.disclosure({title:'도구 연결 · MCP',icon:'terminal',content:mcp});
   const demo=$('demo'),demoChoice=U.choice({type:'checkbox',label:'데모 모드',checked:demo.checked});
@@ -78,13 +78,14 @@ window.RoomWorkerSetup = ({ getState, getCoordinator, request, navigate, openTer
   $('home-settings-trigger').append(trigger);
   function connectedProviders() {
     const state=getState(), connection=state.connection;
-    return state.agents.filter(agent=>agent.installed&&agent.enabled&&agent.orchestration&&agent.id==='codex'&&connection.connected&&(connection.account||connection.requiresAuth===false)&&connection.models?.length);
+    return state.agents.filter(agent=>agent.installed&&agent.enabled&&agent.orchestration&&connection.providers?.some(provider=>provider.id===agent.id));
   }
   function config(index) {
     const available=connectedProviders();
     const provider=available.find(agent=>agent.id===slots[index]?.provider)||available.find(agent=>agent.id===getState().defaultProvider)||available[0];
     const saved=slots[index];
-    return {provider:provider?.id||'',mode:saved?.mode==='manual'?'manual':'auto',model:saved?.model||'',effort:saved?.effort||null};
+    const model=(getState().connection.models||[]).find(item=>item.provider===provider?.id&&item.id===saved?.model);
+    return {provider:provider?.id||'',mode:saved?.mode==='manual'?'manual':'auto',model:model?.id||'',effort:model?saved?.effort||null:null};
   }
   function persist() {
     $('max-workers').value=String(count);
@@ -121,15 +122,17 @@ window.RoomWorkerSetup = ({ getState, getCoordinator, request, navigate, openTer
       const change=U.button({text:'변경',icon:'expand_more',iconPosition:'end',variant:'outline',size:'sm',label:`워커 ${index+1} 프로바이더 변경`,onClick:changeProvider});
       providerRow.append(name,change);card.append(top,providerRow);
       const modeControl=U.segmentedControl({label:`워커 ${index+1} 모델 설정`,value:setting.mode,items:[{value:'auto',label:'자동',icon:'refresh'},{value:'manual',label:'수동',icon:'settings'}],onChange:mode=>{
-          const coordinator=getCoordinator(),models=state.connection.models||[],defaultModel=models.find(item=>item.id===coordinator.model)||models.find(item=>item.default)||models[0];
-          slots[index]={...config(index),mode,...(mode==='manual'&&!setting.model?{model:defaultModel?.id||'',effort:coordinator.effort||defaultModel?.defaultEffort||null}:{})};persist();render();
+          const coordinator=getCoordinator(),models=(state.connection.models||[]).filter(item=>item.provider===setting.provider),defaultModel=models.find(item=>item.id===coordinator.model)||models.find(item=>item.default)||models[0];
+          const effort=(defaultModel?.efforts||[]).some(item=>item.reasoningEffort===coordinator.effort)?coordinator.effort:defaultModel?.defaultEffort||null;
+          slots[index]={...config(index),mode,...(mode==='manual'&&!setting.model?{model:defaultModel?.id||'',effort}:{})};persist();render();
       }});modeControl.element.classList.add('worker-model-mode');card.append(modeControl.element);
       if(setting.mode==='manual') {
-        const picker=window.RoomModelPicker({title:`워커 ${index+1} 모델`,getModels:()=>getState().connection.models||[],getValue:()=>config(index),onError,onChange:value=>{slots[index]={...config(index),mode:'manual',...value};persist();render();}});modelPickers.push(picker);card.append(picker.element);
+        const picker=window.RoomModelPicker({title:`워커 ${index+1} 모델`,getModels:()=>(getState().connection.models||[]).filter(item=>item.provider===config(index).provider),getValue:()=>config(index),onError,onChange:value=>{slots[index]={...config(index),mode:'manual',...value};persist();render();}});modelPickers.push(picker);card.append(picker.element);
       } else {
-        const coordinator=getCoordinator(),models=state.connection.models||[],model=models.find(item=>item.id===coordinator.model)||models.find(item=>item.default)||models[0];
+        const coordinator=getCoordinator(),models=(state.connection.models||[]).filter(item=>item.provider===setting.provider),model=models.find(item=>item.id===coordinator.model)||models.find(item=>item.default)||models[0];
         const note=U.node('p','worker-auto-model');note.append(U.icon('refresh'),U.node('span','',model?`${model.name||model.id} · 코디네이터 따라가기`:'코디네이터 모델 따라가기'));card.append(note);
-        card.append(U.node('p','worker-auto-effort','추론 강도 · '+(coordinator.effort||model?.defaultEffort||'정보 미확인')+' · 자동'));
+        const effort=model?.provider===state.defaultProvider?coordinator.effort||model?.defaultEffort:model?.defaultEffort;
+        card.append(U.node('p','worker-auto-effort','추론 강도 · '+(effort||'CLI 기본값')+' · 자동'));
       }
       if(!agent) card.append(U.node('p','worker-warning','연결된 프로바이더가 없습니다. 설치 · 연결 관리에서 연결해주세요.'));
       return card;

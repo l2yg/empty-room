@@ -100,6 +100,7 @@ window.RoomTerminalWorkspace = ({ container, onError }) => {
     finally { creating = false; start.disabled = false; }
   }
   window.room.subscribeTerminal(event => {
+    if (event.type === 'created') { attach(event).catch(onError); return; }
     if (event.type === 'disconnected') { for (const entry of sessions.values()) entry.info.exited = true; status.textContent = '터미널 호스트가 종료되었습니다. 앱을 다시 실행해주세요.'; document.dispatchEvent(new Event('room:terminal-list')); return; }
     const entry = sessions.get(event.id); if (!entry) return;
     if (event.type === 'data') data(entry, event);
@@ -117,7 +118,11 @@ window.RoomTerminalWorkspace = ({ container, onError }) => {
     } catch (error) { onError(error); }
   }
   window.room.terminal('list').then(async list => { for (const info of list) await attach(info); }).catch(onError);
-  function openSheet(id) {
+  async function openSheet(id) {
+    if (!sessions.has(id)) {
+      const list=await window.room.terminal('list');const info=list.find(session=>session.id===id);
+      if(!info)throw new Error('워커 원본 터미널 세션을 찾을 수 없습니다.');await attach(info);
+    }
     const entry = sessions.get(id); if (!entry || entry.inSheet) return;
     entry.inSheet = true; entry.panel.hidden = false;
     const content = U.node('div', 'terminal-sheet-content'); content.append(entry.panel);

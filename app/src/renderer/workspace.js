@@ -15,10 +15,9 @@ window.RoomWorkspace = ({ getRun, labels, terminals, input }) => {
     else content.append(U.node('p', 'ui-hint', '현재 요청의 최종 결과는 아직 없습니다.'));
     U.bottomSheet({ title: '작업 결과', content, size: 'lg' }).open();
   }
-  $('room-chat-actions').append(U.dropdown({ text: '작업 메뉴', items: [{ label: '결과 보기', icon: 'check', onSelect: showResult }] }).element);
+  $('room-chat-actions').append(U.dropdown({ text: '작업 메뉴', items: [{ label: '결과 보기', icon: 'check', onSelect: showResult }, { label: '코디네이터 CLI', icon: 'terminal', onSelect: () => openWorkerCli({ role: '코디네이터', terminalSessionId: getRun()?.coordinatorTerminalSessionId }) }] }).element);
   function openWorkerCli(worker) {
-    const attached = terminals.sessions().find(session => session.id === worker.terminalSessionId);
-    if (attached) { terminals.openSheet(attached.id); return; }
+    if (worker.terminalSessionId) { terminals.openSheet(worker.terminalSessionId).catch(error=>U.toast({title:'CLI 조회 실패',description:error.message,variant:'info'})); return; }
     U.toast({ title: '워커 CLI 미연결', description: (worker.role || '이 워커') + '의 원본 CLI 세션이 연결되지 않았습니다.', variant: 'info' });
   }
   function bubble(author, body, own = false, delivery, attachments = []) {
@@ -66,7 +65,7 @@ window.RoomWorkspace = ({ getRun, labels, terminals, input }) => {
     const queue=run.mailbox||{};
     queueStatus.textContent=`수신 대기 ${queue.queued||0} · 미해결 질문 ${queue.openQuestions||0}`+((queue.queued||0)>0?` · 최장 ${Math.round(queue.oldestSeconds||0)}초`:'');
     const messages = run.messages.filter(message => message.to === 'coordinator' || message.from === 'coordinator' && ['user', 'all'].includes(message.to));
-    const signature = JSON.stringify([run.id, run.prompt, run.attachments, messages, run.workers.map(worker => [worker.id, worker.role]), run.summary, run.error, run.status]);
+    const signature = JSON.stringify([run.id, run.prompt, run.attachments, messages, run.workers.map(worker => [worker.id, worker.role]), run.summary, run.error, run.status, run.coordinatorTerminalState, run.coordinatorTerminalSessionId]);
     if (signature !== transcriptKey) {
       const scroll = $('conversation-scroll'), nearBottom = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 80;
       const changedRun = $('coordinator-chat').dataset.run !== run.id;
@@ -74,7 +73,13 @@ window.RoomWorkspace = ({ getRun, labels, terminals, input }) => {
       for (const message of messages) nodes.push(!['user', 'coordinator'].includes(message.from) ? agentMessage(run, message) : bubble(message.from === 'user' ? '나' : '코디네이터', message.body, message.from === 'user', message.from === 'user' ? message.delivery || 'pending' : undefined, message.attachments || []));
       if (run.summary && !messages.some(message => message.from === 'coordinator' && message.body === run.summary)) nodes.push(bubble('코디네이터', run.summary));
       if (run.error) nodes.push(bubble('작업실 알림', run.error));
-      if (running) nodes.push(U.node('p', 'room-chat-progress', run.status === 'planning' ? '코디네이터가 작업을 계획하고 있습니다…' : '작업을 진행하고 있습니다. 중간에 의견을 남겨도 괜찮아요.'));
+      if (running) {
+        const waiting = run.coordinatorTerminalState === 'connecting';
+        const progress = U.node('div', 'room-chat-progress');
+        progress.append(U.node('p', '', waiting ? '코디네이터 CLI 실행됨 · 작업실 MCP 연결 대기 중입니다. 로그인·신뢰·권한 안내가 있는지 CLI에서 확인해주세요.' : run.status === 'planning' ? '코디네이터가 작업을 계획하고 있습니다…' : '작업을 진행하고 있습니다. 중간에 의견을 남겨도 괜찮아요.'));
+        if (run.coordinatorTerminalSessionId) progress.append(U.button({text:'코디네이터 CLI 열기',icon:'terminal',variant:'ghost',size:'sm',onClick:()=>openWorkerCli({role:'코디네이터',terminalSessionId:run.coordinatorTerminalSessionId})}));
+        nodes.push(progress);
+      }
       $('coordinator-chat').replaceChildren(...nodes); $('coordinator-chat').dataset.run = run.id;
       transcriptKey = signature;
       if (changedRun || nearBottom) requestAnimationFrame(() => { scroll.scrollTop = scroll.scrollHeight; });

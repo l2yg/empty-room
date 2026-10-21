@@ -40,6 +40,7 @@ function connection(raw) {
   const value = { ...raw, account: raw.connected ? raw.account : null,
     models: raw.connected && (raw.account || raw.requiresAuth === false) ? raw.models || [] : [] };
   state.connection = value;
+  if (value.defaultProvider) state.defaultProvider = value.defaultProvider;
   const previous = coordinatorModel || $('model').value;
   $('model').replaceChildren(element('option', '', 'CLI 기본 모델'));
   $('model').firstChild.value = '';
@@ -49,6 +50,7 @@ function connection(raw) {
     $('model').append(option);
   }
   $('model').value = [...$('model').options].some(option => option.value === previous) ? previous : '';
+  if (!$('model').value) $('model').value = value.models?.find(model=>model.provider===state.defaultProvider&&model.default)?.id || value.models?.find(model=>model.provider===state.defaultProvider)?.id || '';
   $('model').disabled = !value.connected || !value.models?.length;
   const selectedModel = value.models?.find(model => model.id === $('model').value) || value.models?.find(model => model.default) || value.models?.[0];
   if (selectedModel && !(selectedModel.efforts || []).some(item => item.reasoningEffort === coordinatorEffort)) coordinatorEffort = selectedModel.defaultEffort || null;
@@ -230,15 +232,16 @@ messageQueue = window.RoomMessageQueue({ input: roomInput, getRun: () => state.r
 workspace.render(null);
 workerSetup = window.RoomWorkerSetup({ getState: () => state, getCoordinator: () => ({model:$('model').value,effort:coordinatorEffort}), request, navigate: page => showPage(page), openTerminal, showSettings, onError: toast });
 $('model').closest('label').hidden = true;
-homeModelPicker = window.RoomModelPicker({title:'프로바이더 · 모델 선택',compact:true,getProviders:()=>state.agents.filter(agent=>agent.id==='codex'&&agent.installed&&agent.enabled&&agent.orchestration&&state.connection.connected&&state.connection.models?.length).map(agent=>({id:agent.id,name:agent.name,models:state.connection.models})),getProvider:()=>state.agents.find(agent=>agent.id===state.defaultProvider)?.name||state.defaultProvider,getModels:()=>state.defaultProvider==='codex'?state.connection.models||[]:[],getValue:()=>({model:$('model').value,effort:coordinatorEffort}),onError:toast,onChange:async value=>{
+homeModelPicker = window.RoomModelPicker({title:'프로바이더 · 모델 선택',compact:true,getProviders:()=>state.agents.filter(agent=>agent.installed&&agent.enabled&&agent.orchestration&&state.connection.providers?.some(provider=>provider.id===agent.id)).map(agent=>({id:agent.id,name:agent.name,models:(state.connection.models||[]).filter(model=>model.provider===agent.id)})),getProvider:()=>state.agents.find(agent=>agent.id===state.defaultProvider)?.name||state.defaultProvider,getModels:()=>(state.connection.models||[]).filter(model=>model.provider===state.defaultProvider),getValue:()=>({model:$('model').value,effort:coordinatorEffort}),onError:toast,onChange:async value=>{
   if(value.provider&&value.provider!==state.defaultProvider) {
     const snapshot=await window.room.agents('save',{id:value.provider,setDefault:true});state.defaultProvider=snapshot.defaultProvider;state.agents=snapshot.agents;
   }
+  localStorage.setItem('empty-room.coordinator-model',JSON.stringify({model:value.model,effort:value.effort}));
   $('model').value=value.model;coordinatorModel=value.model;coordinatorEffort=value.effort;workerSetup.render();
 }});
 $('home-settings-trigger').append(homeModelPicker.element);
 homeInput.element.querySelector('.ui-chat-footer').insertBefore($('home-settings-trigger'),$('start'));
-roomModelPicker = window.RoomModelPicker({title:'코디네이터 모델',compact:true,getModels:()=>state.connection.models||[],getValue:()=>state.runs.get(state.selected)||{},onError:toast,onChange:async value=>{
+roomModelPicker = window.RoomModelPicker({title:'코디네이터 모델',compact:true,getModels:()=>(state.connection.models||[]).filter(model=>model.provider===state.runs.get(state.selected)?.provider),getValue:()=>state.runs.get(state.selected)||{},onError:toast,onChange:async value=>{
   const run=state.runs.get(state.selected);if(!run)throw new Error('작업실을 선택해주세요.');
   const updated=await request('run.configure',{runId:run.id,...value});
   const current=state.runs.get(updated.id);if(!current||current.sequence<=updated.sequence)state.runs.set(updated.id,updated);render();
@@ -294,7 +297,7 @@ $('start').onclick = async () => {
     toast('에이전트 설정을 먼저 불러와주세요. 연결 설정에서 새로고침할 수 있습니다.');
     return;
   }
-  if (!$('demo').checked && state.defaultProvider !== 'codex') {
+  if (!$('demo').checked && !state.agents.some(agent=>agent.id===state.defaultProvider&&agent.installed&&agent.enabled&&agent.orchestration)) {
     const agent = state.agents.find(agent => agent.id === state.defaultProvider);
     showSettings();
     $('agent-management').scrollIntoView({ block: 'start' });
@@ -369,6 +372,10 @@ window.room.bootstrap().then(value => {
   for (const run of value.runs) state.runs.set(run.id, run);
   coordinatorModel = value.settings.model || '';
   coordinatorEffort = value.settings.effort || null;
+  try {
+    const saved=JSON.parse(localStorage.getItem('empty-room.coordinator-model')||'null');
+    if(saved&&typeof saved.model==='string') {coordinatorModel=saved.model;coordinatorEffort=typeof saved.effort==='string'?saved.effort:null;}
+  } catch(error) {toast(new Error('저장된 모델 설정을 읽지 못했습니다. CLI 기본값을 사용합니다.'));}
   connection(value.connection);
   cliConnection.bootstrap(value.settings.executable, value.detectedCli, value.connection);
   agentManagement.load();

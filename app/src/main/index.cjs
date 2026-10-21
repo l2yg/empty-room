@@ -6,6 +6,7 @@ const { Backend } = require('./backend.cjs');
 const { AgentRegistry } = require('./agent-registry.cjs');
 const { TerminalSessions } = require('./terminal-sessions.cjs');
 const { ChatAttachments } = require('./chat-attachments.cjs');
+const { TerminalOrchestrator } = require('./terminal-orchestrator.cjs');
 
 let window;
 let backend;
@@ -15,6 +16,7 @@ let agentRegistry;
 let terminals;
 let terminalFocused = false;
 let chatAttachments;
+let orchestrator;
 const methods = new Set(['runtime.handshake', 'cli.connect', 'cli.status', 'cli.login', 'mcp.status', 'mcp.reload', 'run.start', 'run.configure', 'run.list', 'run.get', 'run.stop', 'run.message', 'approval.resolve']);
 
 function findCodex() {
@@ -80,7 +82,12 @@ app.whenReady().then(async () => {
   });
   ipcMain.on('room:terminal-focus', (event, focused) => { trusted(event); terminalFocused = focused === true; });
   backend = new Backend(app);
-  backend.on('event', event => { if (window && !window.isDestroyed()) window.webContents.send('room:event', event); });
+  agentRegistry ||= new AgentRegistry(app, findCodex);
+  orchestrator = new TerminalOrchestrator({ app, terminals, registry: agentRegistry, backend });
+  backend.on('event', event => {
+    if (event.type === 'terminal.command') { orchestrator.handle(event).catch(() => {}); return; }
+    if (window && !window.isDestroyed()) window.webContents.send('room:event', event);
+  });
   const starting = backend.start().catch(error => { startupError = error.message; });
   ipcMain.handle('room:request', async (event, method, params) => {
     trusted(event);
@@ -88,17 +95,33 @@ app.whenReady().then(async () => {
     if (['run.start', 'run.message'].includes(method)) params = { ...params, attachments: chatAttachments.resolve(params?.attachments) };
     await starting;
     if (startupError) throw new Error(startupError);
+    if (['cli.connect', 'cli.status'].includes(method)) {
+      if (method === 'cli.connect' && params?.executable) {
+        const runs = await backend.request('run.list');
+        if (runs.some(run => !['completed', 'failed', 'stopped'].includes(run.status))) throw new Error('작업을 마친 뒤 CLI 경로를 변경하세요.');
+        agentRegistry.save({ id: 'codex', executable: params.executable });
+      }
+      return backend.request('terminal.configure', await orchestrator.capabilities(params?.refreshModels === true));
+    }
+    if (method === 'cli.login') {
+      await terminals.create({ provider: agentRegistry.list().defaultProvider, cwd: app.getPath('home') }, agentRegistry);
+      return {};
+    }
+    if (['mcp.status', 'mcp.reload'].includes(method)) return orchestrator.status();
     if (method === 'run.start' && params?.demo !== true) {
       agentRegistry ||= new AgentRegistry(app, findCodex);
       const registry = agentRegistry.list();
       const selected = registry.agents.find(agent => agent.id === registry.defaultProvider);
       if (!selected?.enabled || !selected.orchestration) throw new Error('기본 에이전트의 구조화 실행 어댑터를 사용할 수 없습니다. 실행 가능한 활성 에이전트를 선택하세요.');
+      await backend.request('terminal.configure', await orchestrator.capabilities());
+      params = { ...params, provider: registry.defaultProvider };
     }
     return backend.request(method, params);
   });
   ipcMain.handle('room:bootstrap', async event => {
     trusted(event); await starting;
     if (startupError) throw new Error(startupError);
+    await backend.request('terminal.configure', await orchestrator.capabilities());
     const snapshot = await backend.request('runtime.handshake');
     const detectedCli = findCodex();
     const saved = snapshot.settings.executable;
@@ -125,7 +148,9 @@ app.whenReady().then(async () => {
     if (startupError) throw new Error(startupError);
     const runs = await backend.request('run.list');
     if (runs.some(run => !['completed', 'failed', 'stopped'].includes(run.status))) throw new Error('작업을 마친 뒤 에이전트 설정을 변경하세요.');
-    return action === 'save' ? agentRegistry.save(params) : agentRegistry.add(params);
+    const result = action === 'save' ? agentRegistry.save(params) : agentRegistry.add(params);
+    await backend.request('terminal.configure', await orchestrator.capabilities());
+    return result;
   });
   ipcMain.handle('room:choose', async (event, kind) => {
     trusted(event);
@@ -168,5 +193,5 @@ app.on('window-all-closed', () => app.quit());
 app.on('before-quit', event => {
   if (closing) return;
   event.preventDefault(); closing = true;
-  Promise.allSettled([terminals?.close(), backend?.close()]).finally(() => app.quit());
+  (async () => { try { await orchestrator?.close(); } finally { try { await backend?.close(); } finally { await terminals?.close(); } } })().finally(() => app.quit());
 });

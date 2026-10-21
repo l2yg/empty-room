@@ -25,16 +25,23 @@ async function handle(action, params) {
   }
   if (action === 'list') return [...sessions.values()].map(info);
   if (action === 'create') {
+    if (params.managed && sessions.size >= 9) {
+      const previous = [...sessions.values()].find(session => session.managed && session.exited);
+      if (previous) { previous.terminal.dispose(); sessions.delete(previous.id); }
+    }
     if (sessions.size >= 9) throw new Error('터미널은 최대 9개까지 열 수 있습니다. 종료한 탭을 닫아주세요.');
     const terminal = new Terminal({ cols: params.cols, rows: params.rows, scrollback: 5000, allowProposedApi: true });
     const serialize = new SerializeAddon(); terminal.loadAddon(serialize);
     const env = { ...process.env, TERM: 'xterm-256color', COLORTERM: 'truecolor' };
     delete env.ELECTRON_RUN_AS_NODE; delete env.EMPTY_ROOM_PTY_MODULE;
+    if (params.env) Object.assign(env, params.env);
     let child;
     try { child = pty.spawn(params.executable, params.args, { name: 'xterm-256color', cwd: params.cwd, cols: params.cols, rows: params.rows, env, useConpty: true }); }
     catch (error) { terminal.dispose(); throw error; }
     const session = { ...params, id: crypto.randomUUID(), terminal, serialize, child, sequence: 0, parsed: 0, pending: 0, pendingDisplay: 0, outstanding: new Map(), attached: false, exited: false, exitCode: null };
+    delete session.env;
     sessions.set(session.id, session);
+    send({ type: 'created', ...info(session) });
     child.onData(data => {
       const sequence = ++session.sequence;
       session.pending += data.length;
@@ -51,10 +58,21 @@ async function handle(action, params) {
     child.onExit(({ exitCode }) => {
       session.exited = true; session.exitCode = exitCode;
       send({ type: 'exit', id: session.id, exitCode });
+      session.resolveExit?.();
     });
     return info(session);
   }
   const session = find(params.id);
+  if (action === 'terminate') {
+    if (session.exited) return;
+    if (!session.termination) session.termination = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { session.termination = null; reject(new Error('CLI 종료를 확인하지 못했습니다. 터미널 상태를 확인해주세요.')); }, 8000);
+      session.resolveExit = () => { clearTimeout(timer); resolve(); };
+      try { session.child.kill(); } catch (error) { clearTimeout(timer); session.termination = null; reject(error); }
+    });
+    await session.termination;
+    return;
+  }
   if (action === 'attach') {
     session.attached = true;
     return new Promise(resolve => session.terminal.write('', () => resolve({ ...info(session), sequence: session.parsed, snapshot: session.serialize.serialize() })));

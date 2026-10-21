@@ -9,8 +9,8 @@ from apps.core.storage import Storage
 from apps.domains.orchestration.attachments import input_items, validate_attachments
 from apps.domains.orchestration import mailbox
 from apps.domains.orchestration.policy import TERMINAL, canonical_file, validate_plan
-from apps.domains.orchestration.prompts import ASSIGN_TOOL, CONTROL_TOOL, COORDINATION_SCHEMA, COORDINATOR, MAIL_TOOLS, PLAN_SCHEMA, REVIEW_SCHEMA
-from apps.integrations.cli.client import CodexClient
+from apps.domains.orchestration.prompts import ASSIGN_TOOL, CONTROL_TOOL, COORDINATION_SCHEMA, COORDINATOR, MAIL_TOOLS, PLAN_SCHEMA, REVIEW_SCHEMA, SAY_TOOL
+from apps.integrations.cli.terminal import TerminalClient
 
 
 def identifier():
@@ -22,7 +22,7 @@ class Room:
         self.storage = Storage(directory)
         self.runs = {run["id"]: run for run in self.storage.list()}
         self.emit = emit
-        self.client = None
+        self.client = TerminalClient(emit, self.on_event)
         self.connection = {"connected": False, "account": None, "models": []}
         self.contexts = {}
         self.coordinators = {}
@@ -30,7 +30,6 @@ class Room:
         self.approval_waiters = {}
         self.jobs = {}
         self.operations = {}
-        self.connect_lock = asyncio.Lock()
         self.proposed_changes = {}
         self.mail_events = {}
 
@@ -65,42 +64,60 @@ class Room:
         if method == "runtime.handshake":
             return {"protocolVersion": 1, "ready": True, "connection": self.connection,
                     "settings": self.storage.settings(), "runs": list(self.runs.values())}
+        if method == "terminal.configure":
+            self.connection = params
+            self.emit({"type": "connection.updated", "connection": self.connection})
+            return self.connection
+        if method == "terminal.resolve":
+            return self.client.resolve(params)
+        if method == "terminal.state":
+            context = self.contexts.get(params.get("threadId"))
+            if context and context[0]["status"] not in TERMINAL:
+                run, worker = context
+                worker["terminalState"] = params.get("state")
+                if params.get("terminalSessionId"):
+                    worker["terminalSessionId"] = params["terminalSessionId"]
+                if worker["id"] == "coordinator":
+                    run["coordinatorTerminalState"] = params.get("state")
+                    run["coordinatorTerminalSessionId"] = worker.get("terminalSessionId")
+                self.publish(run)
+            return {}
+        if method == "terminal.exited":
+            future = self.turns.get(params.get("threadId"))
+            context = self.contexts.get(params.get("threadId"))
+            if future and not future.done() and context and context[1].get("turnId") == params.get("turnId"):
+                future.set_exception(RuntimeError("실행 중인 CLI 터미널이 종료되었습니다."))
+            return {}
+        if method == "terminal.tool":
+            thread_id = params.get("threadId")
+            context = self.contexts.get(thread_id)
+            session = self.client.sessions.get(thread_id)
+            if not context or not session or session.get("turnId") != params.get("turnId") or context[0]["status"] in TERMINAL:
+                raise ValueError("현재 실행의 터미널 요청이 아닙니다.")
+            args = params.get("arguments", {})
+            if params.get("tool") == "room_turn_complete":
+                if args.get("turnId") != params["turnId"]:
+                    raise ValueError("완료 보고의 턴 ID가 일치하지 않습니다.")
+                return await self.client.complete(thread_id, params["turnId"], args.get("output"))
+            if not session.get("active"):
+                raise ValueError("완료된 턴에서는 작업 도구를 호출할 수 없습니다.")
+            value = await self.on_request("item/tool/call", {"threadId": thread_id, "turnId": params["turnId"], "tool": params.get("tool"), "arguments": args}, identifier())
+            return {"isError": not value.get("success", False), "content": [{"type": "text", "text": item.get("text", "")} for item in value.get("contentItems", [])]}
         if method == "cli.connect":
-            return await self.connect(params.get("executable", ""))
+            raise ValueError("터미널 호스트에서 CLI 연결 정보를 등록하세요.")
         if method == "cli.status":
-            if self.client:
-                return await self.refresh_account()
             return self.connection
         if method == "cli.login":
-            if not self.client:
-                raise ValueError("먼저 CLI에 연결하세요.")
-            return await self.client.request("account/login/start", {"type": "chatgpt"})
+            raise ValueError("해당 프로바이더 CLI 터미널에서 로그인하세요.")
         if method in {"mcp.status", "mcp.reload"}:
-            if not self.client or not self.connection["connected"]:
-                raise ValueError("먼저 Codex CLI에 연결하세요.")
-            if method == "mcp.reload":
-                if any(run["status"] not in TERMINAL for run in self.runs.values()):
-                    raise ValueError("진행 중인 작업을 마친 뒤 MCP를 다시 연결하세요.")
-                await self.client.request("config/mcpServer/reload", {})
-            servers, cursor = [], None
-            while True:
-                result = await self.client.request("mcpServerStatus/list", {"cursor": cursor, "limit": 100})
-                for server in result.get("data", []):
-                    tools = server.get("tools") or {}
-                    auth = server.get("authStatus")
-                    status = "인증 필요" if auth == "notLoggedIn" else "도구 조회됨" if tools else "도구 없음 · 연결 또는 인증 확인 필요"
-                    servers.append({"name": server.get("name", "MCP"), "tools": len(tools), "status": status})
-                cursor = result.get("nextCursor")
-                if not cursor:
-                    break
-            return {"servers": servers}
+            raise ValueError("터미널 호스트에서 MCP 연결 상태를 확인하세요.")
         if method == "run.list":
             return list(self.runs.values())
         if method == "run.start":
             return self.start(params)
         if method == "run.configure":
             run = self.get_run(params)
-            selection = self.model_selection(params.get("model"), params.get("effort"))
+            selection = self.model_selection(params.get("model"), params.get("effort"), run.get("provider"))
             run.update(selection)
             self.publish(run)
             return run
@@ -122,48 +139,9 @@ class Room:
             raise ValueError("실행을 찾을 수 없습니다.")
         return run
 
-    async def connect(self, executable):
-        async with self.connect_lock:
-            if any(run["status"] not in TERMINAL for run in self.runs.values()):
-                raise ValueError("실행을 중단한 뒤 CLI 연결을 변경하세요.")
-            if self.client:
-                await self.client.close()
-            self.coordinators.clear()
-            self.client = None
-            self.connection = {"connected": False, "account": None, "models": []}
-            self.emit({"type": "connection.updated", "connection": self.connection})
-            candidate = CodexClient(executable, self.on_event, self.on_request)
-            await candidate.start()
-            self.client = candidate
-            self.connection["connected"] = True
-            try:
-                await self.refresh_account()
-            except Exception:
-                await candidate.close()
-                self.client = None
-                self.connection["connected"] = False
-                raise
-            settings = self.storage.settings()
-            settings["executable"] = executable
-            self.storage.settings(settings)
-            return self.connection
-
-    async def refresh_account(self):
-        result = await self.client.request("account/read", {"refreshToken": False})
-        account = result.get("account")
-        self.connection["account"] = {"type": account.get("type"), "plan": account.get("planType")} if account else None
-        self.connection["requiresAuth"] = result.get("requiresOpenaiAuth", True)
-        self.connection["models"] = []
-        if account or not self.connection["requiresAuth"]:
-            models = await self.client.request("model/list", {"limit": 100})
-            self.connection["models"] = [{"id": m.get("model", m.get("id")), "name": m.get("displayName", m.get("id")),
-                                           "default": m.get("isDefault", False), "defaultEffort": m.get("defaultReasoningEffort"),
-                                           "efforts": m.get("supportedReasoningEfforts", [])} for m in models.get("data", [])]
-        self.emit({"type": "connection.updated", "connection": self.connection})
-        return self.connection
-
-    def model_selection(self, model=None, effort=None):
-        models = self.connection.get("models", [])
+    def model_selection(self, model=None, effort=None, provider=None):
+        provider = provider or self.connection.get("defaultProvider")
+        models = [item for item in self.connection.get("models", []) if not provider or item.get("provider") == provider]
         selected = next((item for item in models if item["id"] == model), None) if model else next((item for item in models if item.get("default")), models[0] if models else None)
         if not selected:
             raise ValueError("사용 가능한 모델을 다시 확인해주세요.")
@@ -190,30 +168,30 @@ class Room:
         if any(run["status"] not in TERMINAL for run in self.runs.values()):
             raise ValueError("MVP에서는 작업실 하나만 동시에 실행합니다. 현재 실행을 마치거나 중단하세요.")
         demo = params.get("demo") is True
+        provider = params.get("provider") or self.connection.get("defaultProvider", "codex")
         if not demo and (not self.client or not self.connection["connected"]):
-            raise ValueError("Codex CLI를 연결하거나 데모 모드를 선택하세요.")
-        if not demo and not self.connection.get("account") and self.connection.get("requiresAuth", True):
-            raise ValueError("Codex 로그인이 필요합니다.")
+            raise ValueError("설치된 활성 CLI를 연결하거나 데모 모드를 선택하세요.")
         limit = int(params.get("maxWorkers", 4))
         if limit < 1 or limit > 4:
             raise ValueError("워커 상한은 1~4명입니다.")
         configs = params.get("workerConfigs")
         if configs is None:
-            configs = [{"provider": "codex", "model": ""} for _ in range(limit)]
+            configs = [{"provider": provider, "model": ""} for _ in range(limit)]
         if not isinstance(configs, list) or len(configs) != limit or any(not isinstance(item, dict) for item in configs):
             raise ValueError("워커별 설정 수가 워커 상한과 일치해야 합니다.")
         configs = [{"provider": str(item.get("provider", "codex")), "mode": "manual" if item.get("mode") == "manual" else "auto",
                     "model": str(item.get("model") or ""), "effort": item.get("effort") or None} for item in configs]
-        if not demo and any(item["provider"] != "codex" for item in configs):
-            raise ValueError("선택한 프로바이더의 자동 실행 어댑터가 연결되지 않았습니다. 현재는 Codex 워커를 사용할 수 있습니다.")
+        providers = {item["id"] for item in self.connection.get("providers", [])}
+        if not demo and (provider not in providers or any(item["provider"] not in providers for item in configs)):
+            raise ValueError("설치된 활성 CLI와 MCP 연결 어댑터를 선택하세요.")
         available = {model["id"] for model in self.connection.get("models", [])}
         if not demo and any(item["mode"] == "manual" and item["model"] and item["model"] not in available for item in configs):
             raise ValueError("워커 모델 목록이 변경되었습니다. 워커 설정에서 모델을 다시 선택하세요.")
-        selection = self.model_selection(params.get("model"), params.get("effort")) if not demo else {"model": params.get("model"), "effort": None}
+        selection = self.model_selection(params.get("model"), params.get("effort"), provider) if not demo else {"model": params.get("model"), "effort": None}
         for item in configs:
             if item["mode"] == "manual" and not demo:
-                item.update(self.model_selection(item["model"], item["effort"]))
-        run = {"id": identifier(), "projectRoot": str(root), "prompt": prompt, "demo": demo,
+                item.update(self.model_selection(item["model"], item["effort"], item["provider"]))
+        run = {"id": identifier(), "projectRoot": str(root), "prompt": prompt, "demo": demo, "provider": provider,
                "allowWrite": True, "maxWorkers": limit, **selection, "workerConfigs": configs,
                "status": "planning", "sequence": 0, "workers": [], "messages": [], "approvals": [],
                "summary": "", "error": None, "attachments": attachments, "currentAttachments": attachments,
@@ -230,6 +208,10 @@ class Room:
 
     async def execute(self, run):
         try:
+            if run["status"] == "stopped":
+                return
+            if not run["demo"]:
+                await self.client.command("resume-run", {"runId": run["id"]})
             if run["demo"]:
                 await self.demo(run)
                 return
@@ -477,8 +459,10 @@ class Room:
 
     async def thread(self, run, worker, instructions, writable):
         params = {"cwd": run["projectRoot"], "approvalPolicy": "on-request",
+                  "provider": run.get("provider", "codex") if worker["id"] == "coordinator" else worker.get("provider", run.get("provider", "codex")),
+                  "runId": run["id"], "role": worker.get("role", "코디네이터"),
                   "sandbox": "workspace-write" if writable else "read-only",
-                  "developerInstructions": instructions, "dynamicTools": MAIL_TOOLS + ([ASSIGN_TOOL, CONTROL_TOOL] if worker["id"] == "coordinator" else []), "ephemeral": True}
+                  "developerInstructions": instructions, "dynamicTools": MAIL_TOOLS + ([ASSIGN_TOOL, CONTROL_TOOL, SAY_TOOL] if worker["id"] == "coordinator" else []), "ephemeral": True}
         model = run["model"] if worker["id"] == "coordinator" or worker.get("mode", "auto") == "auto" else worker.get("model")
         if model:
             params["model"] = model
@@ -496,7 +480,9 @@ class Room:
         worker["output"] = ""
         params = {"threadId": thread_id, "input": input_items(text, attachments or [])}
         selection = run if worker["id"] == "coordinator" or worker.get("mode", "auto") == "auto" else worker
-        model = self.model_selection(selection.get("model"), selection.get("effort"))
+        provider = run.get("provider", "codex") if worker["id"] == "coordinator" else worker.get("provider", run.get("provider", "codex"))
+        follows = selection is run and provider != run.get("provider", "codex")
+        model = self.model_selection(None if follows else selection.get("model"), None if follows else selection.get("effort"), provider)
         params["model"] = model["model"]
         if model["effort"]:
             params["effort"] = model["effort"]
@@ -505,6 +491,9 @@ class Room:
         try:
             result = await self.client.request("turn/start", params)
             worker["turnId"] = result["turn"]["id"]
+            worker["terminalSessionId"] = result.get("terminalSessionId")
+            if worker["id"] == "coordinator":
+                run["coordinatorTerminalSessionId"] = result.get("terminalSessionId")
             self.publish(run)
             await asyncio.wait_for(future, 1800)
             return worker["output"]
@@ -642,7 +631,14 @@ class Room:
                 args = params.get("arguments", {})
                 if isinstance(args, str):
                     args = json.loads(args)
-                if params["tool"] == "room_assign":
+                if params["tool"] == "room_say":
+                    if worker["id"] != "coordinator":
+                        raise ValueError("사용자 채팅 전달은 코디네이터만 할 수 있습니다.")
+                    body = args.get("body")
+                    if not isinstance(body, str) or not body.strip():
+                        raise ValueError("전달할 설명을 입력하세요.")
+                    result = {"messageId": self.message(run, "coordinator", "user", body, "commentary")["id"]}
+                elif params["tool"] == "room_assign":
                     if worker["id"] != "coordinator":
                         raise ValueError("역할 배정은 코디네이터만 할 수 있습니다.")
                     self.assign_workers(run, args)
@@ -793,8 +789,6 @@ class Room:
                 raise ValueError("다른 작업실이 실행 중입니다. 해당 작업을 마치거나 중단한 뒤 이어가세요.")
             if not run["demo"] and (not self.client or not self.connection["connected"]):
                 raise ValueError("CLI에 다시 연결한 뒤 이 작업실에서 이어서 보내주세요.")
-            if not run["demo"] and not self.connection.get("account") and self.connection.get("requiresAuth", True):
-                raise ValueError("Codex 로그인이 필요합니다. 로그인 후 같은 작업실에서 이어갈 수 있습니다.")
             run.setdefault("rounds", []).append({"request": run.get("currentRequest") or run["prompt"], "summary": run["summary"],
                                                   "error": run["error"], "status": run["status"], "attachments": run.get("currentAttachments", []), "workers": copy.deepcopy(run["workers"]), "finishedAt": run["updatedAt"]})
             previous_result = run["summary"] or run["error"]
@@ -830,13 +824,13 @@ class Room:
         if self.client:
             requests = []
             for thread_id, (context_run, worker) in list(self.contexts.items()):
-                if context_run["id"] == run["id"] and worker.get("turnId") and thread_id in self.turns:
+                if context_run["id"] == run["id"] and worker.get("turnId"):
                     requests.append(self.client.request("turn/interrupt", {"threadId": thread_id, "turnId": worker["turnId"]}, timeout=8))
             if requests:
                 await asyncio.gather(*requests, return_exceptions=True)
 
     async def stop(self, run):
-        if run["status"] in TERMINAL:
+        if run["status"] in TERMINAL and run["status"] != "stopped":
             return
         run["status"] = "stopped"
         for message in mailbox.pending(run):
@@ -847,11 +841,18 @@ class Room:
             if worker["status"] not in TERMINAL:
                 worker["status"] = "stopped"
         self.publish(run)
-        await self.interrupt_run(run)
-        job = self.jobs.get(run["id"])
-        if job and not job.done():
-            job.cancel()
-            await asyncio.gather(job, return_exceptions=True)
+        try:
+            if not run["demo"]:
+                await self.client.command("stop-run", {"runId": run["id"]})
+        except Exception as error:
+            run["error"] = "작업은 중단했지만 CLI 종료 확인에 실패했습니다: " + str(error)
+            self.publish(run)
+            raise
+        finally:
+            job = self.jobs.get(run["id"])
+            if job and not job.done():
+                job.cancel()
+                await asyncio.gather(job, return_exceptions=True)
 
     async def demo(self, run):
         self.message(run, "coordinator", "all", "데모 실행입니다. 실제 CLI·모델 호출과 파일 수정은 없습니다. 워커의 메시지 전달을 확인합니다.", "dispatch")
@@ -880,6 +881,7 @@ class Room:
             pass
 
     async def close(self):
+        self.client.shutting_down = True
         for run in self.runs.values():
             if run["status"] not in TERMINAL:
                 await self.stop(run)

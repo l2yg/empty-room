@@ -20,7 +20,11 @@
 .agent-manager-icon img { display: block; width: 26px; height: 26px; object-fit: contain; }
 .agent-manager-identity { min-width: 0; }
 .agent-manager-name { flex-wrap: wrap; line-height: 1.5; }
-.agent-manager-actions { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 8px; margin: 4px 0 0; padding-top: 14px; border-top: 1px solid var(--line); }
+.agent-manager-row { grid-template-rows:minmax(90px,1fr) auto; }
+.agent-manager-row .agent-manager-actions { grid-column:1 / -1; grid-row:2; display:grid; gap:10px; margin:4px 0 0; padding-top:14px; border-top:1px solid var(--line); }
+.agent-manager-actions-primary { display:flex; align-items:center; gap:8px; flex-wrap:nowrap; }
+.agent-manager-actions-secondary { display:flex; align-items:center; justify-content:space-between; gap:8px; min-height:32px; }
+.agent-manager-actions .ui-button { flex-shrink:0; font-size:10px; }
 .agent-use-switch { display: inline-flex; align-items: center; gap: 7px; padding: 5px 0; margin-right: auto; border: 0; background: transparent; color: var(--muted); font: inherit; font-size: 11px; cursor: pointer; }
 .agent-use-switch:disabled { cursor: default; opacity: .55; }
 .agent-use-switch:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; border-radius: 4px; }
@@ -30,3 +34,4 @@
 [aria-checked=true] .agent-switch-track::after { transform: translateX(12px); background: #fff; }
 @media(max-width: 1000px) { .settings-layout { grid-template-columns: minmax(0, 1fr); gap: 16px; }.settings-navigation { position: static; flex-direction: row; }.settings-navigation .page-link { width: auto; } }
 @media(prefers-reduced-motion: reduce) { .agent-switch-track, .agent-switch-track::after, .agent-manager-row { transition: none; } }
+.agent-manager-icon > .ui-icon-openai { color:#000; }

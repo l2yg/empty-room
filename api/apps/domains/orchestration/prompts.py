@@ -36,11 +36,14 @@ MAIL_TOOLS = [
 ]
 CONTROL_TOOL = {"type": "function", "name": "room_control", "description": "코디네이터가 기존 워커를 on/off하거나 추가 지시를 배정합니다. 소유권과 권한은 변경하지 않습니다. off는 진행 턴을 마친 뒤 꺼집니다.",
                 "inputSchema": {"type": "object", "properties": {"workerId": {"type": "string"}, "action": {"type": "string", "enum": ["on", "off", "dispatch"]}, "message": {"type": "string"}}, "required": ["workerId", "action"], "additionalProperties": False}}
+SAY_TOOL = {"type": "function", "name": "room_say", "description": "코디네이터 채팅에 사용자용 진행 설명을 보냅니다.",
+            "inputSchema": {"type": "object", "properties": {"body": {"type": "string"}}, "required": ["body"], "additionalProperties": False}}
 COORDINATION_SCHEMA = {"type": "object", "properties": {"response": {"type": "string"}, "action": {"type": "string", "enum": ["continue", "fail"]}}, "required": ["response", "action"], "additionalProperties": False}
 ASSIGN_TOOL = {"type": "function", "name": "room_assign", "description": "코디네이터가 초기 워커 역할과 작업 계획을 런타임에 배정합니다. 사용자 화면에 즉시 반영됩니다.", "inputSchema": PLAN_SCHEMA}
 COORDINATOR = """당신은 empty-room의 코디네이터입니다. 요청·저장소를 필요한 만큼 읽고 작업을 계획·평가합니다.
 파일 수정, 설치, 외부 게시를 하지 마세요. 다른 에이전트를 직접 생성하지 마세요.
 사용자 요청과 기존 AGENTS.md를 따르세요. 실제 파일 내용·산출물을 확인하고 완료를 판단하세요.
+사용자에게 필요한 진행 설명은 room_say로 코디네이터 채팅에 전달하세요.
 선택적 정리나 추가 기능 때문에 작업을 늘리지 마세요. 답변과 역할명은 한국어로 작성하세요.
 처음 계획을 확정할 때 room_assign을 호출해 워커 역할과 업무를 배정하세요. 최종 계획 응답은 배정한 내용과 일치해야 합니다.
 사용자가 진행 중에 보낸 의견은 room_inbox로 확인하고 다음 판단에 반영하세요.
