@@ -17,7 +17,7 @@
     "appId": "dev.emptyroom.desktop",
     "productName": "empty-room",
     "directories": { "output": "../dist" },
-    "files": ["src/**/*", "resources/icons/**/*.svg", "resources/app-icon.png", "resources/brand-symbol.svg", "package.json"],
+    "files": ["src/**/*", "resources/icons/**/*.svg", "resources/icons/material/LICENSE", "resources/app-icon.png", "resources/brand-symbol.svg", "package.json"],
     "extraResources": [{ "from": "resources/backend", "to": "backend" }],
     "win": { "target": "dir", "icon": "resources/app-icon.png", "signAndEditExecutable": true }
   }

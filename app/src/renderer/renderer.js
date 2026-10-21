@@ -1,7 +1,6 @@
 const $ = id => document.getElementById(id);
 const state = { runs: new Map(), selected: null, root: '', connection: {} };
 const labels = { planning: '계획 중', pending: '대기', starting: '준비 중', running: '작업 중', waiting: '응답 대기', completed: '완료', failed: '실패', stopped: '중단', blocked: '차단' };
-let toastTimer;
 
 function element(tag, className, text) {
   const node = document.createElement(tag);
@@ -11,10 +10,7 @@ function element(tag, className, text) {
 }
 
 function toast(error) {
-  $('toast').textContent = error.message || String(error);
-  $('toast').hidden = false;
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { $('toast').hidden = true; }, 12000);
+  window.RoomUI.toast({ title: error.message || String(error), variant: error instanceof Error ? 'error' : 'info', duration: 12000 });
 }
 
 async function request(method, params = {}) {
@@ -127,6 +123,7 @@ function renderApproval(run, approval) {
 
 function showPage(page) {
   const components = page === 'components';
+  if (!components) document.querySelectorAll('#components-view [popover]:popover-open').forEach(popup => popup.hidePopover());
   $('workspace-view').hidden = components;
   $('components-view').hidden = !components;
   document.title = components ? '공통 컴포넌트 · empty-room' : 'empty-room';
@@ -138,6 +135,22 @@ function showPage(page) {
   window.scrollTo(0, 0);
 }
 
+function syncWindowAppearance() {
+  const colors = getComputedStyle(document.documentElement);
+  const backdrops = [...document.querySelectorAll('.ui-modal[open]')].map(dialog => getComputedStyle(dialog, '::backdrop').backgroundColor);
+  const canvas = document.createElement('canvas'); canvas.width = 1; canvas.height = 1;
+  const context = canvas.getContext('2d');
+  function composite(base) {
+    context.clearRect(0, 0, 1, 1);
+    context.fillStyle = base; context.fillRect(0, 0, 1, 1);
+    for (const backdrop of backdrops) { context.fillStyle = backdrop; context.fillRect(0, 0, 1, 1); }
+    return '#' + [...context.getImageData(0, 0, 1, 1).data].slice(0, 3).map(channel => channel.toString(16).padStart(2, '0')).join('');
+  }
+  window.room.appearance({ background: composite(colors.getPropertyValue('--bg').trim()), foreground: composite(colors.getPropertyValue('--text').trim()) }).catch(toast);
+}
+
+document.addEventListener('room:modal-change', syncWindowAppearance);
+
 function applyTheme(theme) {
   document.documentElement.dataset.theme = theme;
   const dark = theme === 'dark';
@@ -145,11 +158,10 @@ function applyTheme(theme) {
   $('theme-toggle').setAttribute('aria-label', label);
   $('theme-toggle').title = label;
   $('theme-label').textContent = dark ? '다크 모드' : '라이트 모드';
-  $('theme-moon').toggleAttribute('hidden', !dark);
-  $('theme-sun').toggleAttribute('hidden', dark);
+  $('theme-dark-mode').toggleAttribute('hidden', !dark);
+  $('theme-light-mode').toggleAttribute('hidden', dark);
   try { localStorage.setItem('empty-room-theme', theme); } catch {}
-  const colors = getComputedStyle(document.documentElement);
-  window.room.appearance({ background: colors.getPropertyValue('--bg').trim(), foreground: colors.getPropertyValue('--text').trim() }).catch(toast);
+  syncWindowAppearance();
 }
 
 $('theme-toggle').onclick = () => applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
@@ -157,7 +169,7 @@ applyTheme(document.documentElement.dataset.theme);
 document.querySelector('.glow').addEventListener('animationend', () => {
   document.documentElement.classList.add('lamp-lit');
 }, { once: true });
-window.RoomComponents.gallery($('components-view'), labels, toast);
+window.RoomShowcase($('components-view'));
 $('workspace-link').onclick = () => showPage('workspace');
 $('components-link').onclick = () => showPage('components');
 $('connection-toggle').onclick = () => {

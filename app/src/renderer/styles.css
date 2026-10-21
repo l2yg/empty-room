@@ -78,6 +78,8 @@ button:disabled { opacity: .5; cursor: default; }
 input, select, textarea { color: var(--text); background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
 input::placeholder, textarea::placeholder { color: var(--subtle); }
 select { max-width: 205px; }
+select:not(:disabled), input[type=file]:not(:disabled), input[type=file]:not(:disabled)::file-selector-button { cursor: pointer; }
+select:disabled, input[type=file]:disabled, input[type=file]:disabled::file-selector-button { cursor: default; }
 .primary { background: var(--accent); color: var(--accent-ink); font-weight: 600; }
 .primary:hover { background: var(--accent-hover); }
 .secondary { background: var(--surface); color: var(--text); }
@@ -106,9 +108,6 @@ nav { overflow: auto; flex: 1; min-height: 0; }
 .connection-pill span:last-child { margin-left: auto; }
 .theme-picker { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 11px; color: var(--muted); padding: 0 5px; }
 .theme-toggle { display: inline-flex; align-items: center; justify-content: center; width: 40px; height: 40px; padding: 0; color: var(--accent); }
-.theme-icon { display: block; width: 20px; height: 20px; background: currentColor; mask: var(--theme-icon) center / contain no-repeat; }
-.theme-icon-moon { --theme-icon: url('../../resources/icons/moon.svg'); }
-.theme-icon-sun { --theme-icon: url('../../resources/icons/sun.svg'); }
 .sidebar-footer { margin: 20px 5px 0; display: flex; gap: 8px; align-items: center; font-size: 10px; color: var(--subtle); }
 .sidebar-footer small { margin-left: auto; font-size: 9px; }
 .status-dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--subtle); flex-shrink: 0; }

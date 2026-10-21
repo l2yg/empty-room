@@ -1,0 +1,128 @@
+window.RoomShowcase = container => {
+  const U = window.RoomUI;
+  const intro = U.node('header', 'catalog-intro');
+  intro.append(U.node('span', 'eyebrow', 'WORKSHOP / COMPONENT LIBRARY'));
+  const title = U.node('h1', '', '작업실의 도구들'); title.id = 'components-title';
+  intro.append(title, U.node('p', 'muted', '같은 규칙으로 만들어진 작은 요소들. 눌러보고, 입력하고, 상태를 바꿔보세요.'));
+  const navigation = U.node('div', 'showcase-nav');
+  container.replaceChildren(intro, navigation);
+  function section(id, title, description, props) {
+    const root = U.node('section', 'catalog-section showcase-section'); root.id = 'showcase-' + id;
+    const heading = U.node('div', 'catalog-heading'); heading.append(U.node('h2', '', title), U.node('p', 'muted', description));
+    root.append(heading, U.node('code', 'showcase-props', props));
+    const link = U.node('a', '', title.split(' · ')[1] || title); link.href = '#' + root.id;
+    link.onclick = event => { event.preventDefault(); root.scrollIntoView({ behavior: 'instant', block: 'start' }); };
+    navigation.append(link); container.append(root); return root;
+  }
+  function row(...children) { return U.layout({ children, gap: 'sm' }); }
+  function grid(...children) { return U.layout({ direction: 'grid', children, gap: 'lg' }); }
+  function notify(title) { U.toast({ title, position: 'bottom-right' }); }
+
+  const buttons = section('buttons', '01 · 버튼', '호버·누름·포커스·비활성·로딩을 같은 규칙으로 표현합니다.', 'button({ text, variant: primary | secondary | outline | ghost | danger, size: sm | md | lg | icon, icon, disabled, loading, onClick })');
+  buttons.append(row(...['primary', 'secondary', 'outline', 'ghost', 'danger'].map(variant => U.button({ text: variant, variant, onClick: () => notify(variant + ' 버튼을 눌렀습니다.') }))));
+  buttons.append(U.node('h4', '', '크기와 상태'), row(U.button({ text: '작은 버튼', size: 'sm' }), U.button({ text: '기본 버튼', icon: 'add' }), U.button({ text: '큰 버튼', size: 'lg', variant: 'primary' }), U.button({ icon: 'settings', size: 'icon', label: '설정' }), U.button({ text: '비활성', disabled: true }), U.button({ text: '처리 중', loading: true })));
+
+  const inputs = section('inputs', '02 · 입력', '입력 높이·경계·포커스 링·오류·도움말을 통일합니다.', 'input({ type, value, placeholder, disabled, readOnly, invalid, rows, onChange })\nfield({ label, control, hint, error })');
+  inputs.append(grid(
+    U.field({ label: '작업 이름', control: U.input({ placeholder: '작업 이름을 입력하세요' }), hint: '짧고 구체적인 이름을 사용하세요.' }),
+    U.field({ label: '검색', control: U.input({ type: 'search', placeholder: '에이전트 검색' }) }),
+    U.field({ label: '이메일', control: U.input({ type: 'email', placeholder: 'name@example.com' }) }),
+    U.field({ label: '비밀번호', control: U.input({ type: 'password', value: 'example-password' }) }),
+    U.field({ label: '숫자', control: U.input({ type: 'number', value: 2, min: 1, max: 4 }) }),
+    U.field({ label: '오류 상태', control: U.input({ value: '잘못된 경로', invalid: true }), error: '프로젝트 폴더 경로를 확인해주세요.' }),
+    U.field({ label: '비활성 입력', control: U.input({ value: '편집할 수 없습니다', disabled: true }) }),
+    U.field({ label: '읽기 전용', control: U.input({ value: 'empty-room', readOnly: true }) }),
+    U.field({ label: '파일 선택', control: U.input({ type: 'file', accept: '.md,.txt' }), hint: '미리보기용이며 파일을 읽거나 업로드하지 않습니다.' }),
+    U.field({ label: '주소', control: U.input({ type: 'url', placeholder: 'https://example.com' }) }),
+    U.field({ label: '범위', control: U.input({ type: 'range', min: 0, max: 100, value: 50 }) }),
+    U.field({ label: '색상', control: U.input({ type: 'color', value: '#E5BD7F' }) })
+  ));
+  const text = U.field({ label: '작업 요청', control: U.input({ type: 'textarea', placeholder: '함께 할 작업과 원하는 결과를 남겨주세요.' }), hint: '여러 줄 입력도 같은 포커스 규칙을 사용합니다.' }); text.style.marginTop = '24px'; inputs.append(text);
+
+  const selects = section('selects', '03 · Select / 팝오버', '직접 디자인한 팝오버. 방향키·Home/End·Enter·Escape·문자 검색을 지원합니다.', 'select({ options: [{ value, label, disabled }], value, placeholder, disabled, label, onChange }) → { element, value, setValue, close, destroy }');
+  const options = [{ value: 'coordinator', label: '코디네이터' }, { value: 'builder', label: '구현 에이전트' }, { value: 'reviewer', label: '리뷰 에이전트' }, { value: 'unavailable', label: '사용할 수 없는 에이전트', disabled: true }];
+  const selection = U.node('p', 'ui-hint', '선택한 역할: 코디네이터');
+  const role = U.select({ options, value: 'coordinator', label: '역할 선택', onChange: value => { selection.textContent = '선택한 역할: ' + options.find(option => option.value === value).label; } });
+  selects.append(grid(U.container({ title: '역할 선택', children: [role.element, selection] }), U.container({ title: '비활성', children: [U.select({ options, disabled: true, placeholder: '먼저 연결해주세요' }).element] })));
+  selects.append(U.node('h4', '', '긴 목록과 스크롤'), U.select({ label: '워커 선택', options: Array.from({ length: 24 }, (_, index) => ({ value: String(index), label: '에이전트 ' + String(index + 1).padStart(2, '0') })) }).element);
+
+  const choices = section('choices', '04 · 체크박스 / 라디오', '체크·혼합·비활성 상태와 키보드 선택을 지원합니다.', 'choice({ type: checkbox | radio, label, checked, indeterminate, disabled, name, value, onChange })');
+  choices.append(grid(U.container({ title: '체크박스', children: [U.layout({ direction: 'column', gap: 'sm', children: [U.choice({ label: '파일 수정 허용', checked: true }), U.choice({ label: '선택 안 됨' }), U.choice({ label: '일부 선택', indeterminate: true }), U.choice({ label: '변경 불가', checked: true, disabled: true })] })] }), U.container({ title: '실행 방식', children: [U.layout({ direction: 'column', gap: 'sm', children: [U.choice({ type: 'radio', name: 'preview-mode', value: 'read', label: '읽기 전용', checked: true }), U.choice({ type: 'radio', name: 'preview-mode', value: 'write', label: '파일 수정 허용' }), U.choice({ type: 'radio', name: 'preview-mode', value: 'later', label: '사용할 수 없음', disabled: true })] })] })));
+
+  const modals = section('modals', '05 · 모달', '헤더는 항상 고정하고 하단 버튼 영역은 고정 여부를 선택합니다. 콘텐츠에서 딤으로 드래그해도 닫히지 않습니다.', 'modal({ title, description, content, footer, footerFixed = true, dim = true, closeOnDim = true, closeOnEscape = true, onClose }) → { element, open, close }');
+  let dim = true, closeOnDim = true, closeOnEscape = true, footerFixed = true, longContent = false;
+  const closed = U.node('p', 'ui-hint', '모달을 열어 옵션을 확인하세요.');
+  modals.append(row(U.choice({ label: '딤 표시', checked: true, onChange: value => { dim = value; } }), U.choice({ label: '딤에서 닫기', checked: true, onChange: value => { closeOnDim = value; } }), U.choice({ label: 'Escape로 닫기', checked: true, onChange: value => { closeOnEscape = value; } })));
+  modals.append(row(U.choice({ label: '하단 버튼 고정', checked: true, onChange: value => { footerFixed = value; } }), U.choice({ label: '긴 본문 보기', onChange: value => { longContent = value; } })));
+  const open = U.button({ text: '모달 열기', variant: 'primary', icon: 'add', onClick: () => {
+    const content = U.layout({ direction: 'column', children: [U.field({ label: '작업 이름', control: U.input({ placeholder: '새 작업' }) }), U.node('p', 'ui-hint', '이 문장을 드래그해서 모달 바깥에서 마우스를 놓아보세요. 모달이 유지됩니다. 딤에서 누르고 딤에서 놓을 때만 닫힙니다.')] });
+    if (longContent) for (let index = 1; index <= 10; index++) content.append(U.field({ label: '추가 항목 ' + index, control: U.input({ placeholder: '스크롤하며 헤더와 하단 고정 여부를 확인하세요.' }) }));
+    const footer = row(U.button({ text: '취소', onClick: () => modal.close() }), U.button({ text: '확인', variant: 'primary', onClick: () => modal.close() }));
+    const modal = U.modal({ title: '새 작업 만들기', description: '모든 예시는 로컬 미리보기입니다.', dim, closeOnDim, closeOnEscape, footerFixed, content, footer, onClose: () => { closed.textContent = '모달이 닫혔습니다. 초점이 열기 버튼으로 돌아옵니다.'; } });
+    modal.open();
+  } });
+  modals.append(open, closed);
+
+  const toasts = section('toasts', '06 · 토스트 / 스낵바', '6개 위치, 상태 아이콘, 설명·액션·닫기·노출 시간. 마우스와 포커스가 머물면 타이머를 멈춥니다.', 'toast({ title, description, variant: info | success | warning | error, position = bottom-right, duration = 4500, action: { label, onClick }, dismissible = true })\nposition: top-left | top-center | top-right | bottom-left | bottom-center | bottom-right (center-top 별칭 지원)');
+  let position = 'top-center', variant = 'success', duration = 4500, dismissible = true;
+  const positionSelect = U.select({ label: '알림 위치', value: position, options: U.positions.map(value => ({ value, label: value })), onChange: value => { position = value; } });
+  const variantSelect = U.select({ label: '알림 종류', value: variant, options: ['info', 'success', 'warning', 'error'].map(value => ({ value, label: value })), onChange: value => { variant = value; } });
+  toasts.append(grid(U.container({ title: '위치', children: [positionSelect.element] }), U.container({ title: '상태', children: [variantSelect.element] })));
+  toasts.append(U.node('h4', '', '알림 옵션'), row(U.choice({ label: '닫기 버튼', checked: true, onChange: value => { dismissible = value; } }), U.choice({ label: '자동으로 닫지 않기', onChange: value => { duration = value ? 0 : 4500; } }), U.button({ text: '토스트 표시', variant: 'primary', onClick: () => U.toast({ title: '작업 내용을 저장했습니다.', description: '에이전트와 함께 다음 작업을 이어가세요.', position, variant, duration, dismissible }) }), U.button({ text: '스낵바 · 실행 취소', variant: 'outline', onClick: () => U.toast({ title: '항목을 보관했습니다.', position, variant: 'info', duration, dismissible, action: { label: '실행 취소', onClick: () => notify('보관을 취소했습니다.') } }) })));
+
+  const containers = section('layout', '07 · 컨테이너 / 레이아웃', '동일한 여백과 반경으로 카드·가로·세로·그리드를 조합합니다.', 'container({ title, description, children, variant: default | muted | plain })\nlayout({ children, direction: row | column | grid, columns: 2 | 3, gap: sm | md | lg })');
+  containers.append(U.layout({ direction: 'grid', columns: 3, children: ['default', 'muted', 'plain'].map(variant => U.container({ title: variant, description: '공통 컨테이너와 간격', variant, children: [U.button({ text: '다음 작업', variant: 'outline', size: 'sm' })] })) }));
+  containers.append(U.node('h4', '', '가로 → 세로 조합'), U.container({ children: [U.layout({ direction: 'column', children: [row(U.icon('folder'), U.node('strong', '', '나의 작업실')), U.node('p', 'ui-hint', '같은 공간에서 각자의 역할로 작업합니다.'), row(U.button({ text: '프로젝트 선택', variant: 'primary' }), U.button({ text: '기록 보기', variant: 'ghost' }))] })] }));
+
+  const lists = section('lists', '08 · 리스트 / 테이블', '구분선·호버·메타 정보·빈 데이터와 가로 스크롤을 제공합니다.', 'list({ items: [{ title, description, icon, meta }], onSelect })\ntable({ caption, columns: [{ key, label, render }], rows, emptyText })');
+  const projects = [{ title: 'empty-room', description: '에이전트 오케스트레이션', icon: 'folder', meta: '방금' }, { title: '작업 기록', description: '완료한 작업과 결과', icon: 'check', meta: '3건' }, { title: 'CLI 연결', description: '도구와 계정 상태', icon: 'terminal', meta: '연결됨' }];
+  lists.append(U.list({ items: projects, onSelect: item => notify(item.title + ' 선택') }), U.node('h4', '', '작업 테이블'), U.table({ columns: [{ key: 'name', label: '에이전트' }, { key: 'role', label: '역할' }, { key: 'status', label: '상태' }], rows: [{ name: 'agent-01', role: '구현', status: '작업 중' }, { name: 'agent-02', role: '리뷰', status: '대기' }, { name: 'coordinator', role: '조율', status: '완료' }] }), U.node('h4', '', '빈 테이블'), U.table({ columns: [{ key: 'name', label: '이름' }, { key: 'status', label: '상태' }], rows: [] }));
+
+  const tabs = section('tabs', '09 · 탭바', '선택 표시, 비활성 탭, 방향키·Home/End로 이동합니다.', 'tabs({ items: [{ value, label, content, disabled }], value, label, onChange })');
+  tabs.append(U.tabs({ label: '작업 보기', items: [{ value: 'overview', label: '전체', content: U.container({ title: '작업실 개요', description: '에이전트의 진행 상태와 결과를 모아봅니다.' }) }, { value: 'messages', label: '대화', content: U.list({ items: projects.slice(0, 2) }) }, { value: 'files', label: '파일', content: U.node('p', 'ui-hint', '아직 변경한 파일이 없습니다.') }, { value: 'later', label: '준비 중', disabled: true }] }));
+
+  const terminal = section('cli', '10 · CLI 컨테이너', '텍스트 출력·스크롤·추가·비우기를 제공합니다. 명령 실행과 PTY 연결은 하지 않습니다.', 'cli({ title, lines, status }) → { element, append(text), clear() }');
+  const cli = U.cli({ title: 'Codex · agent-01', lines: ['$ room.start --read-only', '✓ 프로젝트 연결됨', '→ coordinator: 에이전트 2명을 배정합니다.', '→ agent-01: 구조를 조사하고 있습니다.', '→ agent-02: 실행 방법을 확인하고 있습니다.', '', '작업 결과를 기다리고 있습니다…'] });
+  terminal.append(cli.element, row(U.button({ text: '출력 추가', icon: 'add', variant: 'ghost', onClick: () => cli.append('\n✓ ' + new Date().toLocaleTimeString('ko-KR') + ' · 결과를 공유했습니다.') }), U.button({ text: '비우기', variant: 'ghost', onClick: () => cli.clear() })));
+
+  const iconSection = section('icons', '11 · SVG 아이콘', '동일한 크기와 테마 색상으로 표시합니다. 이름을 누르면 복사합니다.', 'icon(name) → 20px 장식 아이콘. 아이콘 전용 버튼에는 label을 지정합니다.');
+  const iconGrid = U.node('div', 'showcase-icon-grid');
+  U.icons.forEach(name => {
+    const item = U.button({ variant: 'ghost', label: name + ' 이름 복사', onClick: async () => {
+      try { await navigator.clipboard.writeText(name); notify(name + ' 복사됨'); } catch { U.toast({ title: '이름: ' + name, description: '클립보드를 사용할 수 없습니다.', variant: 'warning' }); }
+    } }); item.classList.add('showcase-icon'); item.append(U.icon(name), U.node('code', '', name)); iconGrid.append(item);
+  });
+  iconSection.append(iconGrid);
+
+  const states = section('states', '12 · 색상 / 상태 / 에이전트', '작업실과 같은 색상 토큰과 에이전트 카드로 상태를 비교합니다.', '공통 테마 변수 / agentCard(worker, index, labels)');
+  const swatches = U.node('div', 'catalog-swatches');
+  for (const token of ['bg', 'panel', 'line', 'text', 'muted', 'accent', 'green']) {
+    const swatch = U.node('div', 'catalog-swatch swatch-' + token);
+    swatch.append(U.node('span', 'swatch-color'), U.node('code', '', '--' + token)); swatches.append(swatch);
+  }
+  const labels = { planning: '계획 중', pending: '대기', starting: '준비 중', running: '작업 중', waiting: '응답 대기', completed: '완료', failed: '실패', stopped: '중단', blocked: '차단' };
+  const badges = U.node('div', 'ui-layout ui-layout-row ui-gap-sm');
+  Object.entries(labels).forEach(([status, label]) => { const badge = U.node('span', 'badge', label); badge.dataset.status = status; badges.append(badge); });
+  const cards = U.node('div', 'agents');
+  [{ id: 'coordinator', role: '코디네이터', status: 'running', output: '작업을 나누고 결과를 모으고 있습니다.' }, { id: 'sample-builder', role: '구현 에이전트', status: 'completed', output: '구현을 마쳤습니다. 결과를 공유했습니다.' }, { id: 'sample-reviewer', role: '리뷰 에이전트', kind: 'review', status: 'failed', error: '연결을 확인해주세요.' }].forEach((worker, index) => cards.append(window.RoomComponents.agentCard(worker, index, labels)));
+  states.append(swatches, U.node('h4', '', '실행 상태'), badges, U.node('h4', '', '에이전트 카드'), cards, U.node('h4', '', '빈 리스트'), U.list());
+
+  const pickers = section('pickers', '13 · 날짜 / 시간 선택', '직접 디자인한 달력과 시·분 팝오버. 범위 제한·비활성·값 지우기를 지원합니다.', 'datePicker({ value, min, max, disabled, placeholder, label, clearable, onChange })\ntimePicker({ value, min, max, minuteStep = 5, disabled, placeholder, label, clearable, onChange })\n→ { element, value, setValue, open, close, destroy }');
+  const dateValue = U.node('p', 'ui-hint', '선택 날짜: 없음');
+  const timeValue = U.node('p', 'ui-hint', '선택 시간: 09:00');
+  const date = U.datePicker({ label: '작업 날짜', onChange: value => { dateValue.textContent = '선택 날짜: ' + (value || '없음'); } });
+  const time = U.timePicker({ value: '09:00', label: '시작 시간', onChange: value => { timeValue.textContent = '선택 시간: ' + (value || '없음'); } });
+  pickers.append(grid(U.container({ title: '날짜 선택', children: [date.element, dateValue] }), U.container({ title: '시간 선택 · 5분 간격', children: [time.element, timeValue] })));
+  const rangeValue = U.node('p', 'ui-hint', '선택 기간: 없음');
+  const range = U.datePicker({ mode: 'range', placeholder: '시작일 – 종료일', label: '작업 기간 선택', onChange: value => { rangeValue.textContent = value.start ? '선택 기간: ' + value.start + ' ~ ' + value.end : '선택 기간: 없음'; } });
+  pickers.append(U.node('h4', '', '날짜 범위 선택'), grid(
+    U.container({ title: '시작일 → 종료일', description: '두 번 클릭해 기간을 지정합니다. 종료일을 더 앞선 날로 고르면 자동 정렬합니다.', children: [range.element, rangeValue] }),
+    U.container({ title: '선택 가능한 기간 제한', description: '2026년 10월 안에서 범위를 선택합니다.', children: [U.datePicker({ mode: 'range', value: { start: '2026-10-12', end: '2026-10-16' }, min: '2026-10-01', max: '2026-10-31', label: '10월 작업 기간 선택' }).element] })
+  ));
+  pickers.append(U.node('h4', '', '범위 제한과 비활성'), grid(
+    U.container({ title: '2026년 10월만 선택', children: [U.datePicker({ value: '2026-10-21', min: '2026-10-01', max: '2026-10-31', label: '10월 날짜 선택', clearable: false }).element] }),
+    U.container({ title: '업무 시간 · 15분 간격', children: [U.timePicker({ value: '09:00', min: '09:00', max: '18:00', minuteStep: 15, label: '업무 시간 선택' }).element] }),
+    U.container({ title: '비활성 날짜', children: [U.datePicker({ disabled: true, placeholder: '날짜를 선택할 수 없습니다' }).element] }),
+    U.container({ title: '비활성 시간', children: [U.timePicker({ disabled: true, placeholder: '시간을 선택할 수 없습니다' }).element] })
+  ));
+};
