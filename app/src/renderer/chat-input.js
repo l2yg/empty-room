@@ -104,7 +104,7 @@
       tray.hidden = !draft.attachments.length;
       submit.disabled = disabled || busy || !!draft.pending;
       textarea.disabled = disabled;
-      menu.trigger.disabled = disabled || busy;
+      attach.disabled = disabled || busy;
       root.dataset.busy = String(busy || !!draft.pending);
       if (draft.pending) feedback.textContent = '첨부를 준비하고 있습니다…';
     }
@@ -124,12 +124,9 @@
       finally { target.pending--; if (target === draft) { feedback.textContent = target.attachments.length ? '첨부 ' + target.attachments.length + '개 준비됨' : ''; refresh(); } }
     }
     root.addEventListener('room:add-attachment',event=>work(()=>Promise.resolve([event.detail])));
-    const menu = U.dropdown({ text: '', label: '첨부 추가', icon: 'add', side: 'top', items: [
-      { label: '이미지 첨부', icon: 'search', onSelect: () => work(() => window.room.attachments('choose', { imagesOnly: true })) },
-      { label: '파일 경로 등록', icon: 'folder', onSelect: () => work(() => window.room.attachments('choose')) }
-    ] });
-    menu.trigger.classList.add('ui-chat-add');
-    tools.append(menu.element); if (controls) tools.append(controls);
+    const attach = U.button({ label:'파일 첨부',icon:'add',variant:'ghost',size:'icon',onClick:()=>work(()=>window.room.attachments('choose')) });
+    attach.classList.add('ui-chat-add');
+    tools.append(attach); if (controls) tools.append(controls);
     footer.append(tools, feedback, submit);
     root.replaceChildren();
     if (header) { const slot = U.node('div', 'ui-chat-header'); slot.append(header); root.append(slot); }
@@ -195,7 +192,7 @@
     refresh(); requestAnimationFrame(resize);
     return { element: root, textarea, submit, snapshot, clearSubmitted, setBusy, setDisabled(value) { disabled = !!value; refresh(); },
       getDraft() { draft.text = textarea.value; return draft; }, setDraft(value) { draft = value || { text: '', attachments: [], pending: 0 }; textarea.value = draft.text; refresh(); resize(); },
-      destroy() { observer.disconnect(); menu.destroy(); root.remove(); } };
+      destroy() { observer.disconnect(); root.remove(); } };
   }
   Object.assign(U, { chatInput, attachmentList, attachmentPreview });
 })();

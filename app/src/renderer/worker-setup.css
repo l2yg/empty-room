@@ -23,14 +23,11 @@
 .worker-card-heading .badge { font-size:10px; }
 .worker-provider-row { display:flex; align-items:center; gap:12px; min-height:40px; margin-bottom:20px; }
 .worker-provider-name { display:inline-flex; align-items:center; justify-content:flex-start; min-width:0; flex:1; padding:0; height:40px; min-height:40px; font-size:23px; font-weight:550; line-height:28px; cursor:default; }
-.worker-provider-row > .worker-provider-change { display:inline-flex; align-items:center; justify-content:center; flex-shrink:0; align-self:center; height:32px; min-height:32px; padding:0 10px; line-height:16px; }
-.worker-provider-row > .worker-provider-change .ui-icon { width:16px; height:16px; }
 .worker-provider-name .ui-icon { order:2; width:18px; height:18px; color:var(--muted); }
 .worker-provider-name > .ui-icon:first-child { order:0; }
 .worker-model-label { margin:0 0 8px; color:var(--muted); font-size:11px; }
 .worker-card .ui-select { width:100%; margin-top:auto; }
-.worker-model-mode { display:flex; align-self:flex-start; gap:3px; border-radius:10px; padding:3px; background:var(--surface); margin-bottom:12px; }
-.worker-model-mode [aria-pressed="true"] { background:var(--panel); color:var(--accent); box-shadow:0 1px 3px var(--shadow); }
+.worker-model-mode { align-self:flex-start; margin-bottom:12px; }
 .worker-auto-model { display:flex; align-items:center; gap:8px; color:var(--muted); font-size:12px; line-height:1.6; margin:0; }
 .worker-auto-model .ui-icon { width:15px; height:15px; flex-shrink:0; }
 .worker-card > .model-picker-trigger { align-self:flex-start; max-width:100%; }
@@ -77,8 +74,6 @@
 .worker-provider-name .worker-provider-logo { width:26px; height:26px; }
 .worker-provider-name > span:not(.ui-icon) { margin-right:auto; }
 .worker-provider-name { gap:10px; }
-.worker-provider-name .worker-provider-change { display:inline-flex; align-items:center; justify-content:center; align-self:center; flex-shrink:0; height:28px; margin:0; padding:0 9px; border:1px solid var(--line); border-radius:8px; font-size:11px; line-height:1; font-weight:400; color:var(--muted); }
-.model-picker-control > .ui-button { display:inline-flex; align-items:center; justify-content:center; align-self:center; min-height:32px; line-height:1; }
 .worker-label-with-icon { display:flex; align-items:center; gap:6px; }
 .worker-label-with-icon .ui-icon { width:14px; height:14px; }
 .worker-back-icon { transform:rotate(180deg); }

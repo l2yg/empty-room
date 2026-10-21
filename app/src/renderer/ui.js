@@ -45,15 +45,34 @@ window.RoomUI = (() => {
     image.setAttribute('aria-hidden', 'true');
     return appearance(image, { variant, glass });
   }
-  function button({ text = '', variant = 'secondary', glass, size = 'md', icon: name, disabled = false, loading = false, onClick, label } = {}) {
+  function button({ text = '', variant = 'secondary', glass, size = 'md', icon: name, iconPosition = 'start', disabled = false, loading = false, onClick, label } = {}) {
     const result = node('button', 'ui-button ui-button-' + variant + ' ui-size-' + size);
     result.type = 'button'; result.disabled = disabled || loading;
-    if (name) result.append(icon(name));
+    if (name && iconPosition !== 'end') result.append(icon(name));
     if (loading) { result.append(node('span', 'ui-spinner')); result.setAttribute('aria-busy', 'true'); }
     if (text) result.append(node('span', '', text));
+    if (name && iconPosition === 'end') result.append(icon(name));
     if (label) { result.setAttribute('aria-label', label); result.title = label; }
     if (onClick) result.onclick = onClick;
     return appearance(result, { variant, glass });
+  }
+  function segmentedControl({ items = [], value, label = '항목 선택', onChange, disabled = false } = {}) {
+    const root = node('div', 'ui-segmented-control'); root.setAttribute('role', 'group'); root.setAttribute('aria-label', label);
+    let selected = value;
+    const buttons = items.map(item => {
+      const control = button({ text: item.label, icon: item.icon, variant: 'ghost', size: 'sm', disabled: disabled || item.disabled, onClick: () => choose(item.value) });
+      root.append(control); return control;
+    });
+    function update() { buttons.forEach((control, index) => control.setAttribute('aria-pressed', String(items[index].value === selected))); }
+    function choose(next) { if (selected === next) return; selected = next; update(); onChange?.(next); }
+    root.addEventListener('keydown', event => {
+      if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+      const enabled = buttons.filter(control => !control.disabled); if (!enabled.length) return;
+      event.preventDefault(); const index = enabled.indexOf(document.activeElement);
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? enabled.length - 1 : (index + (event.key === 'ArrowRight' ? 1 : -1) + enabled.length) % enabled.length;
+      const control = enabled[next]; choose(items[buttons.indexOf(control)].value); control.focus();
+    });
+    update(); return { element: root, setValue(next) { selected = next; update(); }, get value() { return selected; } };
   }
   function input({ variant, glass, type = 'text', value = '', placeholder = '', disabled = false, readOnly = false, invalid = false, rows = 3, resizable = false, onChange, min, max, step, accept } = {}) {
     const result = node(type === 'textarea' ? 'textarea' : 'input', 'ui-input');
@@ -224,10 +243,26 @@ window.RoomUI = (() => {
       document.dispatchEvent(new Event('room:modal-change'));
     }, close };
   }
+  function messageDialog({ title = '알림', message = '', confirmText = '확인', cancelText = '취소', variant, glass } = {}, question = false) {
+    return new Promise(resolve => {
+      let accepted = false;
+      const footer = node('div', 'ui-dialog-actions');
+      const cancel = button({ text: cancelText, variant: 'secondary', onClick: () => dialog.close() });
+      const accept = button({ text: confirmText, icon: 'check', variant: 'primary', onClick: () => { accepted = true; cancel.disabled = true; accept.disabled = true; dialog.close(); } });
+      if (question) { cancel.autofocus = true; footer.append(cancel); } else accept.autofocus = true;
+      footer.append(accept);
+      const content = node('p', 'ui-dialog-message', message);
+      const dialog = modal({ title, content, footer, variant, glass, closeOnDim: false, onClose: () => resolve(question ? accepted : undefined) });
+      dialog.element.setAttribute('role', 'alertdialog'); content.id = 'ui-dialog-message-' + ++sequence;
+      dialog.element.setAttribute('aria-describedby', content.id); dialog.open();
+    });
+  }
+  const alert = options => messageDialog(options);
+  const confirm = options => messageDialog(options, true);
   const toastRegions = new Map();
-  function toast({ title = '', description = '', variant = 'info', glass, tone = 'info', position = 'bottom-right', duration = 4500, action, dismissible = true } = {}) {
+  function toast({ title = '', description = '', variant = 'info', glass, tone = 'info', position = 'top-center', duration = 4500, action, dismissible = true } = {}) {
     position = ({ 'center-top': 'top-center', 'center-bottom': 'bottom-center' })[position] || position;
-    if (!positions.includes(position)) position = 'bottom-right';
+    if (!positions.includes(position)) position = 'top-center';
     let region = toastRegions.get(position);
     if (!region) {
       region = node('div', 'ui-toasts'); region.dataset.position = position; region.setAttribute('aria-label', '알림');
@@ -342,11 +377,12 @@ window.RoomUI = (() => {
     if (index >= 0) activate(index);
     return appearance(root, { variant, glass });
   }
-  function disclosure({ title = '', content, open = false, disabled = false, variant, glass, onChange } = {}) {
+  function disclosure({ title = '', icon: name, content, open = false, disabled = false, variant, glass, onChange } = {}) {
     const root = node('details', 'ui-disclosure'); root.open = open;
     const summary = node('summary', 'ui-disclosure-trigger');
     const body = node('div', 'ui-disclosure-content'); body.id = 'ui-disclosure-' + ++sequence;
-    summary.append(icon('expand_more'), node('span', '', title));
+    const caption = node('span', 'ui-disclosure-caption', title); if (name) caption.prepend(icon(name));
+    summary.append(icon('expand_more'), caption);
     summary.setAttribute('aria-controls', body.id);
     summary.setAttribute('aria-disabled', String(disabled)); summary.tabIndex = disabled ? -1 : 0;
     summary.onclick = event => { if (disabled) event.preventDefault(); };
@@ -363,5 +399,5 @@ window.RoomUI = (() => {
     output.textContent = lines.join('\n'); root.append(header, output); appearance(root, { variant, glass });
     return { element: root, append(text) { output.append(document.createTextNode(text)); output.scrollTop = output.scrollHeight; }, clear() { output.textContent = ''; } };
   }
-  return { node, appearance, icon, icons, positions, motion, button, input, field, choice, select, modal, toast, container, badge, layout, list, table, tabs, disclosure, cli };
+  return { node, appearance, icon, icons, positions, motion, button, segmentedControl, input, field, choice, select, modal, alert, confirm, toast, container, badge, layout, list, table, tabs, disclosure, cli };
 })();

@@ -27,7 +27,16 @@ window.RoomWorkerSetup = ({ getState, getCoordinator, request, navigate, openTer
   const total=U.node('strong','worker-total');total.setAttribute('aria-live','polite');
   const counter=U.node('div','worker-counter');counter.setAttribute('role','group');counter.setAttribute('aria-label','총 워커 수');counter.append(fewer,total,more);
   const providers = U.button({text:'프로바이더 설정',icon:'settings',variant:'outline',onClick:()=>openProviders(selected)});
-  actions.append(counter,providers); header.append(heading,actions);
+  const reset=U.button({text:'재설정',icon:'refresh',variant:'ghost',onClick:async()=>{
+    reset.disabled=true;
+    try {
+      const accepted=await U.confirm({title:'워커 설정을 재설정할까요?',message:'워커 4명과 기본 프로바이더로 되돌립니다.\n수동 모델 선택을 해제하고 모두 코디네이터 모델·추론 강도를 자동으로 따릅니다.',confirmText:'네',cancelText:'아니요'});
+      if(!accepted)return;
+      count=4;selected=0;slots.fill(null);persist();render();
+      U.toast({title:'워커 설정을 기본값으로 되돌렸습니다.',variant:'success'});
+    } catch(error) {onError(error);} finally {reset.disabled=false;}
+  }});
+  actions.append(counter,reset,providers); header.append(heading,actions);
   const layout = U.node('div','worker-setup-layout'), grid = U.node('div','worker-card-grid');
   const sidePanel=U.sidePanel({title:'프로바이더 선택',onClose:()=>{paletteOpen=false;renderKey='';layout.classList.remove('has-palette');providers.setAttribute('aria-expanded','false');grid.querySelectorAll('.is-selected').forEach(card=>card.classList.remove('is-selected'));}});
   const panel=sidePanel.body;layout.append(grid,sidePanel.element);
@@ -59,11 +68,10 @@ window.RoomWorkerSetup = ({ getState, getCoordinator, request, navigate, openTer
   const mcpActions=U.node('div','worker-setup-actions');
   mcpActions.append(U.button({text:'연결 확인',icon:'refresh',variant:'ghost',onClick:()=>refresh()}),U.button({text:'다시 연결',icon:'refresh',variant:'outline',onClick:()=>refresh(true)}),U.button({text:'MCP 설정',icon:'settings',variant:'outline',onClick:help}));
   mcp.append(status,mcpActions);
-  const toolDetails=U.disclosure({title:'도구 연결 · MCP',content:mcp});
-  const advanced=U.disclosure({title:'실행 옵션',content:$('run-settings')});
-  for(const [disclosure,icon] of [[toolDetails,'terminal'],[advanced,'settings']]) {
-    const title=disclosure.element.querySelector('summary > span:not(.ui-icon)');title.classList.add('worker-label-with-icon');title.prepend(U.icon(icon));
-  }
+  const toolDetails=U.disclosure({title:'도구 연결 · MCP',icon:'terminal',content:mcp});
+  const demo=$('demo'),demoChoice=U.choice({type:'checkbox',label:'데모 모드',checked:demo.checked});
+  demoChoice.querySelector('input').id='demo';demo.closest('label').replaceWith(demoChoice);
+  const advanced=U.disclosure({title:'실행 옵션',icon:'settings',content:$('run-settings')});
   const details=U.node('div','worker-setup-details');details.append(toolDetails.element,advanced.element);
   root.append(navigation,header,layout,details);
   const trigger=U.button({text:'워커 설정 · 4명',icon:'groups',variant:'ghost',size:'sm',onClick:async()=>{await navigate('workers');refresh();}});
@@ -110,16 +118,12 @@ window.RoomWorkerSetup = ({ getState, getCoordinator, request, navigate, openTer
       const changeProvider=event=>{event.stopPropagation();openProviders(index);};
       const name=U.node('div','worker-provider-name');name.append(U.node('span','',agent?.name||'프로바이더 연결'));
       name.prepend(providerIcon(setting.provider));
-      const change=U.button({text:'변경',icon:'expand_more',variant:'outline',size:'sm',label:`워커 ${index+1} 프로바이더 변경`,onClick:changeProvider});change.classList.add('worker-provider-change');
+      const change=U.button({text:'변경',icon:'expand_more',iconPosition:'end',variant:'outline',size:'sm',label:`워커 ${index+1} 프로바이더 변경`,onClick:changeProvider});
       providerRow.append(name,change);card.append(top,providerRow);
-      const settingRow=U.node('div','worker-model-mode');
-      for(const [mode,label] of [['auto','자동'],['manual','수동']]) {
-        const button=U.button({text:label,variant:'ghost',size:'sm',onClick:()=>{
+      const modeControl=U.segmentedControl({label:`워커 ${index+1} 모델 설정`,value:setting.mode,items:[{value:'auto',label:'자동',icon:'refresh'},{value:'manual',label:'수동',icon:'settings'}],onChange:mode=>{
           const coordinator=getCoordinator(),models=state.connection.models||[],defaultModel=models.find(item=>item.id===coordinator.model)||models.find(item=>item.default)||models[0];
           slots[index]={...config(index),mode,...(mode==='manual'&&!setting.model?{model:defaultModel?.id||'',effort:coordinator.effort||defaultModel?.defaultEffort||null}:{})};persist();render();
-        }});button.setAttribute('aria-pressed',String(setting.mode===mode));settingRow.append(button);
-      }
-      settingRow.setAttribute('role','group');settingRow.setAttribute('aria-label',`워커 ${index+1} 모델 설정`);card.append(settingRow);
+      }});modeControl.element.classList.add('worker-model-mode');card.append(modeControl.element);
       if(setting.mode==='manual') {
         const picker=window.RoomModelPicker({title:`워커 ${index+1} 모델`,getModels:()=>getState().connection.models||[],getValue:()=>config(index),onError,onChange:value=>{slots[index]={...config(index),mode:'manual',...value};persist();render();}});modelPickers.push(picker);card.append(picker.element);
       } else {
@@ -138,8 +142,7 @@ window.RoomWorkerSetup = ({ getState, getCoordinator, request, navigate, openTer
     const list=U.node('div','worker-provider-list');
     if(!available.length) list.append(U.node('p','ui-hint','연결된 프로바이더가 없습니다. 먼저 CLI 연결을 완료해주세요.'));
     for(const agent of [...available].sort((a,b)=>Number(b.id===state.defaultProvider)-Number(a.id===state.defaultProvider))) {
-      const item=U.button({text:agent.name+(agent.id===state.defaultProvider?' · 기본':''),variant:'outline',onClick:()=>assign(selected,agent.id)});
-      item.prepend(providerIcon(agent.id));
+      const item=U.button({text:agent.name+(agent.id===state.defaultProvider?' · 기본':''),icon:agent.id==='codex'?'openai':'terminal',variant:'outline',onClick:()=>assign(selected,agent.id)});
       item.classList.add('worker-provider-item');item.draggable=true;
       item.addEventListener('dragstart',event=>{event.dataTransfer.setData('application/x-room-provider',agent.id);event.dataTransfer.effectAllowed='copy';});list.append(item);
     }

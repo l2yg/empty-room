@@ -69,7 +69,7 @@ window.RoomGlassShowcase = () => {
       modal.open(); floating.add(modal.element);
     } }), U.button({ ...v, text: '유리 토스트', onClick: () => notify('작업 내용을 저장했습니다.') }),
     U.button({ ...v, text: '유리 스낵바', onClick: () => {
-      const result = U.toast({ ...props(), title: '작업을 보관했습니다.', position: 'bottom-center', action: { label: '실행 취소', onClick: () => notify('취소했습니다.', 'info') } }); floating.add(result.element);
+      const result = U.toast({ ...props(), title: '작업을 보관했습니다.', action: { label: '실행 취소', onClick: () => notify('취소했습니다.', 'info') } }); floating.add(result.element);
     } })
   )]));
 

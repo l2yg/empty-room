@@ -22,7 +22,16 @@ window.RoomShowcase = container => {
   }
   function row(...children) { return U.layout({ children, gap: 'sm' }); }
   function grid(...children) { return U.layout({ direction: 'grid', children, gap: 'lg' }); }
-  function notify(title) { U.toast({ title, position: 'bottom-right' }); }
+  function notify(title) { U.toast({ title }); }
+
+  const dialogs=section('dialogs','공통 알림 · 확인','알림은 확인 버튼, 확인창은 수락·취소 결과를 제공합니다. Escape·닫기는 취소로 처리합니다.','await alert({ title, message, confirmText })\nawait confirm({ title, message, confirmText, cancelText }) → boolean');
+  dialogs.append(row(U.button({text:'알림 열기',icon:'info',variant:'outline',onClick:()=>U.alert({title:'안내',message:'변경 사항이 저장되었습니다.'})}),U.button({text:'확인창 열기',icon:'refresh',variant:'outline',onClick:async()=>{
+    const accepted=await U.confirm({title:'기본값으로 되돌릴까요?',message:'공통 확인창 미리보기입니다. 실제 설정은 변경되지 않습니다.',confirmText:'네',cancelText:'아니요'});notify(accepted?'네를 선택했습니다.':'취소했습니다.');
+  }})));
+
+  const segmentedSection = section('segmented', '공통 분할 선택', '아이콘 버튼으로 모드를 선택합니다. 방향키·Home·End로 이동할 수 있습니다.', 'segmentedControl({ items: [{ value, label, icon? }], value, label, onChange })');
+  segmentedSection.append(U.segmentedControl({label:'모델 설정 방식',value:'auto',items:[{value:'auto',label:'자동',icon:'refresh'},{value:'manual',label:'수동',icon:'settings'}]}).element,
+    U.button({text:'변경',icon:'expand_more',iconPosition:'end',variant:'outline',size:'sm',onClick:()=>notify('공통 아이콘 버튼')}));
 
   const chatInputs = section('chat-input', '공통 채팅 입력창', '이미지 붙여넣기·파일 드롭·첨부 제거·프리뷰·자동 높이·Ctrl+Enter 전송을 제공합니다. 5,000자 이상 텍스트는 전용 임시 파일로 저장합니다. 아래 입력은 모델을 호출하지 않습니다.', 'chatInput({ element?, textarea?, submit?, header?, controls?, status?, label, placeholder, maxLength, onSubmit }) → { element, snapshot, clearSubmitted, getDraft, setDraft, setBusy, setDisabled, destroy }');
   const chatPreview = U.node('div', 'showcase-chat-preview');
@@ -105,7 +114,7 @@ window.RoomShowcase = container => {
   }
   sheets.append(row(...['bottom', 'top', 'left', 'right'].map(side => U.button({ text: ({ bottom: '바텀시트', top: '상단 시트', left: '왼쪽 드로어', right: '오른쪽 드로어' })[side], variant: 'outline', onClick: () => openSheet(side) })), U.button({ text: '유리 바텀시트', onClick: () => openSheet('bottom', 'glass') })));
 
-  const toasts = section('toasts', '06 · 토스트 / 스낵바', '6개 위치, 상태 아이콘, 설명·액션·닫기·노출 시간. 마우스와 포커스가 머물면 타이머를 멈춥니다.', 'toast({ title, description, variant: info | success | warning | error, position = bottom-right, duration = 4500, action: { label, onClick }, dismissible = true })\nposition: top-left | top-center | top-right | bottom-left | bottom-center | bottom-right (center-top 별칭 지원)');
+  const toasts = section('toasts', '06 · 토스트 / 스낵바', '6개 위치, 상태 아이콘, 설명·액션·닫기·노출 시간. 마우스와 포커스가 머물면 타이머를 멈춥니다.', 'toast({ title, description, variant: info | success | warning | error, position = top-center, duration = 4500, action: { label, onClick }, dismissible = true })\nposition: top-left | top-center | top-right | bottom-left | bottom-center | bottom-right (center-top 별칭 지원)');
   let position = 'top-center', variant = 'success', duration = 4500, dismissible = true;
   const positionSelect = U.select({ label: '알림 위치', value: position, options: U.positions.map(value => ({ value, label: value })), onChange: value => { position = value; } });
   const variantSelect = U.select({ label: '알림 종류', value: variant, options: ['info', 'success', 'warning', 'error'].map(value => ({ value, label: value })), onChange: value => { variant = value; } });

@@ -17,6 +17,10 @@
 .page-link:hover, .history-item:hover { background: var(--shell-hover); }
 .page-link.active, .history-item.active { background: var(--shell-selection); color: var(--text); }
 .page-link.active .ui-icon { opacity: 1; }
+#home-link { background:var(--accent); color:var(--accent-ink); font-weight:600; }
+#home-link .ui-icon { opacity:1; }
+#home-link:hover { background:var(--accent-hover); }
+#home-link:focus-visible { outline:2px solid var(--accent); outline-offset:3px; }
 .sidebar-heading { margin: 30px 14px 12px; font-size: 11px; font-weight: 500; }
 .empty-history { padding: 0 14px; font-size: 11px; line-height: 1.85; }
 #history { min-height: 0; overflow: auto; scrollbar-width: thin; overscroll-behavior: contain; }
