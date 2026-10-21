@@ -85,6 +85,12 @@ window.RoomShowcase = container => {
   const projects = [{ title: 'empty-room', description: '에이전트 오케스트레이션', icon: 'folder', meta: '방금' }, { title: '작업 기록', description: '완료한 작업과 결과', icon: 'check', meta: '3건' }, { title: 'CLI 연결', description: '도구와 계정 상태', icon: 'terminal', meta: '연결됨' }];
   lists.append(U.list({ items: projects, onSelect: item => notify(item.title + ' 선택') }), U.node('h4', '', '작업 테이블'), U.table({ columns: [{ key: 'name', label: '에이전트' }, { key: 'role', label: '역할' }, { key: 'status', label: '상태' }], rows: [{ name: 'agent-01', role: '구현', status: '작업 중' }, { name: 'agent-02', role: '리뷰', status: '대기' }, { name: 'coordinator', role: '조율', status: '완료' }] }), U.node('h4', '', '빈 테이블'), U.table({ columns: [{ key: 'name', label: '이름' }, { key: 'status', label: '상태' }], rows: [] }));
 
+  const disclosures = section('disclosure', '접기 / 펼치기 · Disclosure', '추가 설정이나 설명을 필요할 때 펼칩니다. Enter·Space로 조작할 수 있습니다.', 'disclosure({ title, content, open = false, disabled = false, variant, glass, onChange }) → { element, open, setOpen }');
+  disclosures.append(U.disclosure({ title: '실행 파일 경로 직접 지정', content: U.field({ label: '실행 파일', control: U.input({ placeholder: '실행 파일 전체 경로' }), hint: '접기·펼치기 예시입니다.' }) }).element,
+    U.disclosure({ title: '기본으로 펼친 항목', open: true, content: U.node('p', 'ui-hint', '콘텐츠와 입력값은 접어도 유지됩니다.') }).element,
+    U.disclosure({ title: '비활성 항목', disabled: true }).element,
+    U.disclosure({ title: '유리 스타일', variant: 'glass', content: U.node('p', 'ui-hint', '공통 유리 스타일을 적용합니다.') }).element);
+
   const tabs = section('tabs', '09 · 탭바', '선택 표시, 비활성 탭, 방향키·Home/End로 이동합니다.', 'tabs({ items: [{ value, label, content, disabled }], value, label, onChange })');
   tabs.append(U.tabs({ label: '작업 보기', items: [{ value: 'overview', label: '전체', content: U.container({ title: '작업실 개요', description: '에이전트의 진행 상태와 결과를 모아봅니다.' }) }, { value: 'messages', label: '대화', content: U.list({ items: projects.slice(0, 2) }) }, { value: 'files', label: '파일', content: U.node('p', 'ui-hint', '아직 변경한 파일이 없습니다.') }, { value: 'later', label: '준비 중', disabled: true }] }));
 

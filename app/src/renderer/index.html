@@ -5,17 +5,21 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'">
   <title>empty-room</title>
+  <link rel="stylesheet" href="../../node_modules/pretendard/dist/web/variable/pretendardvariable.css">
   <link rel="stylesheet" href="styles.css">
   <link rel="stylesheet" href="ui.css">
   <link rel="stylesheet" href="motion.css">
   <link rel="stylesheet" href="glass.css">
+  <link rel="stylesheet" href="connection.css">
+  <link rel="stylesheet" href="settings.css">
+  <link rel="stylesheet" href="disclosure.css">
   <script src="appearance.js"></script>
 </head>
 <body>
   <div class="window-drag" aria-hidden="true"></div>
   <aside class="sidebar">
     <div class="brand"><span>empty-room<small>YOUR AGENT WORKSHOP</small></span></div>
-    <div class="page-navigation" role="navigation" aria-label="화면 선택"><button id="workspace-link" class="page-link active" aria-current="page">나의 작업실</button><button id="components-link" class="page-link">공통 컴포넌트</button></div>
+    <div class="page-navigation" role="navigation" aria-label="화면 선택"><button id="workspace-link" class="page-link active" aria-current="page">나의 작업실</button><button id="components-link" class="page-link">공통 컴포넌트</button><button id="settings-link" class="page-link">설정</button></div>
     <div class="sidebar-heading"><span>작업 기록</span><button id="new-run" class="icon-button" title="새 작업" aria-label="새 작업">＋</button></div>
     <nav id="history" aria-label="작업 기록"><p class="empty-history">아직 조용한 방입니다.<br>첫 작업을 시작해보세요.</p></nav>
     <div class="sidebar-settings">
@@ -25,11 +29,29 @@
     <footer class="sidebar-footer"><span class="status-dot" id="backend-dot"></span><span id="backend-state">작업실 준비 중</span><small>MVP · 0.1</small></footer>
   </aside>
   <main>
-    <div id="workspace-view">
-    <section id="connection-panel" class="connection-panel" hidden>
-      <div><span class="eyebrow">CONNECTION</span><h2>함께 일할 도구를 연결하세요.</h2><p>설치된 Codex CLI와 로그인 정보를 사용합니다.</p></div>
-      <div class="connection-controls"><label for="cli-path">Codex 실행 파일</label><div class="input-row"><input id="cli-path" placeholder="codex.exe 경로"><button id="browse-cli" class="secondary">찾기</button><button id="connect" class="primary">연결 확인</button></div><div class="login-row"><span id="account-state">연결 후 로그인 상태를 확인합니다.</span><button id="login" class="text-button">ChatGPT 로그인</button><button id="refresh-account" class="text-button">상태 새로고침</button></div></div>
+    <section id="settings-view" aria-labelledby="settings-title" hidden>
+      <header class="settings-heading"><span class="eyebrow">MAKE ROOM FOR YOUR TOOLS</span><h1 id="settings-title">설정</h1><p>함께 일할 도구와 작업실의 모습을 정합니다.</p></header>
+      <div class="settings-layout">
+        <nav class="settings-navigation" aria-label="설정 항목"><button id="settings-agents-link" class="page-link active" aria-current="page">에이전트 연결</button><button id="settings-appearance-link" class="page-link">화면</button></nav>
+        <div class="settings-content">
+    <section id="connection-panel" class="connection-panel">
+      <header class="cli-panel-header"><div><span class="eyebrow">YOUR TOOLKIT</span><h2>함께 일할 도구</h2><p>설치된 CLI를 찾아 작업실에 등록하세요.</p></div></header>
+      <section id="agent-management" aria-label="에이전트 관리"></section>
+      <div id="cli-runtime" class="cli-runtime" hidden>
+      <div class="cli-provider"><span class="ui-icon ui-icon-terminal" aria-hidden="true"></span><div><h3>Codex CLI</h3><p id="cli-summary" role="status" aria-live="polite">연결 정보를 준비하고 있습니다.</p></div><span id="cli-connection-status" class="badge">준비 중</span></div>
+      <ol class="cli-steps" aria-label="연결 단계"><li id="cli-step-file"><span>1</span>실행 파일</li><li id="cli-step-link"><span>2</span>CLI 연결</li><li id="cli-step-account"><span>3</span>계정 · 모델</li></ol>
+      <div id="cli-guidance" class="cli-guidance">설치된 도구를 확인한 후 연결할 수 있습니다.</div>
+      <p id="cli-inline-error" class="cli-inline-error" role="alert" hidden></p>
+      <div class="cli-primary-actions"><button id="connect" class="ui-button ui-button-primary">CLI 연결하기</button><button id="login" class="ui-button ui-button-primary" hidden>ChatGPT로 로그인</button><button id="detect-cli" class="ui-button ui-button-outline">설치 다시 확인</button><button id="refresh-account" class="ui-button ui-button-ghost">상태 새로고침</button></div>
+      <div class="cli-account"><span class="status-dot" id="cli-account-dot"></span><span id="account-state">아직 계정을 확인하지 않았습니다.</span></div>
+      <details id="cli-advanced" class="cli-advanced"><summary>실행 파일 경로 직접 지정</summary><label for="cli-path" class="ui-label">Codex 실행 파일</label><div class="input-row"><input id="cli-path" class="ui-input" placeholder="codex.exe 전체 경로" spellcheck="false"><button id="browse-cli" class="ui-button ui-button-outline">파일 선택</button></div><p class="ui-hint">자동 감지는 PATH와 VS Code·Cursor 확장 폴더를 확인합니다. 실행 중에는 연결 경로를 바꿀 수 없습니다.</p></details>
+      </div>
     </section>
+          <section id="settings-appearance-panel" class="settings-appearance" hidden><h2>작업실의 밝기</h2><p>편안한 화면을 선택하세요. 선택은 이 기기에 저장됩니다.</p><div class="settings-theme-options"><button class="ui-button ui-button-outline" data-settings-theme="dark"><span class="ui-icon ui-icon-dark_mode" aria-hidden="true"></span>다크 모드</button><button class="ui-button ui-button-outline" data-settings-theme="light"><span class="ui-icon ui-icon-light_mode" aria-hidden="true"></span>라이트 모드</button></div></section>
+        </div>
+      </div>
+    </section>
+    <div id="workspace-view">
     <section class="intro"><div><span class="eyebrow">A LITTLE ROOM. A SHARED PURPOSE.</span><h1>혼자 시작해도,<br>함께 완성하는 작업.</h1><p>해야 할 일을 남겨주세요. 에이전트들이 모여 계획하고, 소통하고, 작업합니다.</p></div><div class="lamp" aria-hidden="true"><div class="wire"></div><div class="socket"></div><div class="bulb"></div><div class="glow"></div><div class="table-line"></div></div></section>
     <section class="composer" aria-label="새 작업">
       <div class="project-row"><span class="folder-symbol">▱</span><button id="choose-project" class="text-button">프로젝트 폴더 선택</button><span id="project-path">작업할 공간을 골라주세요</span></div>
@@ -49,6 +71,8 @@
   <script src="components.js"></script>
   <script src="glass-showcase.js"></script>
   <script src="showcase.js"></script>
+  <script src="cli-connection.js"></script>
+  <script src="agent-management.js"></script>
   <script src="renderer.js"></script>
 </body>
 </html>

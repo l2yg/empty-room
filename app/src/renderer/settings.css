@@ -1,0 +1,32 @@
+.settings-heading { margin: 20px 0 36px; }
+.settings-heading h1 { margin: 10px 0; font-size: 30px; letter-spacing: -1px; }
+.settings-heading p, .settings-appearance p { color: var(--muted); font-size: 12px; line-height: 1.8; }
+.settings-layout { display: grid; grid-template-columns: 155px minmax(0, 1fr); gap: 28px; align-items: start; }
+.settings-navigation { position: sticky; top: 45px; display: flex; flex-direction: column; gap: 6px; }
+.settings-content { min-width: 0; }
+#settings-view .connection-panel { margin: 0; padding: 24px; }
+.settings-appearance { padding: 24px; background: var(--panel); border: 1px solid var(--line); border-radius: 16px; }
+.settings-appearance h2 { font-size: 19px; margin-top: 0; }
+.settings-theme-options { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 24px; }
+.settings-theme-options button { min-height: 70px; min-width: 150px; }
+.settings-theme-options [aria-pressed=true] { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, var(--panel)); }
+.agent-manager-group { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 290px), 1fr)); gap: 12px; }
+.agent-manager-group h4 { grid-column: 1 / -1; margin-bottom: 0; }
+.agent-manager-row, .agent-manager-row:last-child { display: grid; grid-template-columns: 38px minmax(0, 1fr); align-items: start; padding: 18px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); transition: border-color var(--ui-motion-fast) ease, box-shadow var(--ui-motion-fast) ease; }
+.agent-manager-row.is-default { border: 2px solid var(--accent); padding: 17px; background: color-mix(in srgb, var(--accent) 7%, var(--surface)); }
+.agent-default-label { display: inline-flex; align-items: center; gap: 4px; padding: 3px 7px; border-radius: 6px; background: color-mix(in srgb, var(--accent) 12%, var(--surface)); color: var(--accent); font-size: 10px; font-weight: 500; white-space: nowrap; }
+.agent-default-label .ui-icon { width: 12px; height: 12px; }
+.agent-manager-icon { width: 36px; height: 36px; border-radius: 10px; background: #fff; color: #242424; }
+.agent-manager-icon img { display: block; width: 26px; height: 26px; object-fit: contain; }
+.agent-manager-identity { min-width: 0; }
+.agent-manager-name { flex-wrap: wrap; line-height: 1.5; }
+.agent-manager-actions { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 8px; margin: 4px 0 0; padding-top: 14px; border-top: 1px solid var(--line); }
+.agent-use-switch { display: inline-flex; align-items: center; gap: 7px; padding: 5px 0; margin-right: auto; border: 0; background: transparent; color: var(--muted); font: inherit; font-size: 11px; cursor: pointer; }
+.agent-use-switch:disabled { cursor: default; opacity: .55; }
+.agent-use-switch:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; border-radius: 4px; }
+.agent-switch-track { position: relative; width: 30px; height: 18px; flex-shrink: 0; border: 1px solid var(--line); background: var(--panel); border-radius: 20px; transition: background-color var(--ui-motion-fast) ease; }
+.agent-switch-track::after { content: ''; position: absolute; left: 3px; top: 3px; width: 10px; height: 10px; border-radius: 50%; background: var(--muted); transition: transform var(--ui-motion-fast) var(--ui-ease), background-color var(--ui-motion-fast) ease; }
+[aria-checked=true] .agent-switch-track { background: var(--accent); border-color: var(--accent); }
+[aria-checked=true] .agent-switch-track::after { transform: translateX(12px); background: #fff; }
+@media(max-width: 1000px) { .settings-layout { grid-template-columns: minmax(0, 1fr); gap: 16px; }.settings-navigation { position: static; flex-direction: row; }.settings-navigation .page-link { width: auto; } }
+@media(prefers-reduced-motion: reduce) { .agent-switch-track, .agent-switch-track::after, .agent-manager-row { transition: none; } }

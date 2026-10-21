@@ -3,11 +3,13 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const { Backend } = require('./backend.cjs');
+const { AgentRegistry } = require('./agent-registry.cjs');
 
 let window;
 let backend;
 let startupError = null;
 let closing = false;
+let agentRegistry;
 const methods = new Set(['runtime.handshake', 'cli.connect', 'cli.status', 'cli.login', 'run.start', 'run.list', 'run.get', 'run.stop', 'run.message', 'approval.resolve']);
 
 function findCodex() {
@@ -39,6 +41,12 @@ app.whenReady().then(async () => {
     if (!methods.has(method)) throw new Error('허용되지 않은 메서드입니다.');
     await starting;
     if (startupError) throw new Error(startupError);
+    if (method === 'run.start' && params?.demo !== true) {
+      agentRegistry ||= new AgentRegistry(app, findCodex);
+      const registry = agentRegistry.list();
+      const selected = registry.agents.find(agent => agent.id === registry.defaultProvider);
+      if (!selected?.enabled || !selected.orchestration) throw new Error('기본 에이전트의 구조화 실행 어댑터를 사용할 수 없습니다. 실행 가능한 활성 에이전트를 선택하세요.');
+    }
     return backend.request(method, params);
   });
   ipcMain.handle('room:bootstrap', async event => {
@@ -46,9 +54,31 @@ app.whenReady().then(async () => {
     if (startupError) throw new Error(startupError);
     return { ...(await backend.request('runtime.handshake')), detectedCli: findCodex(), version: app.getVersion() };
   });
+  ipcMain.handle('room:detect-cli', event => {
+    trusted(event);
+    return { executable: findCodex() };
+  });
+  ipcMain.handle('room:agents', async (event, action, params = {}) => {
+    trusted(event);
+    agentRegistry ||= new AgentRegistry(app, findCodex);
+    if (action === 'list') return agentRegistry.list();
+    if (action === 'docs') {
+      const agent = agentRegistry.get(params.id);
+      if (!agent?.docs) throw new Error('이 에이전트의 설치 안내는 등록되지 않았습니다.');
+      const url = new URL(agent.docs);
+      if (url.protocol !== 'https:' || !['code.claude.com', 'geminicli.com', 'docs.github.com', 'opencode.ai'].includes(url.hostname)) throw new Error('허용되지 않은 안내 주소입니다.');
+      await shell.openExternal(url.href); return;
+    }
+    if (!['save', 'add'].includes(action)) throw new Error('허용되지 않은 에이전트 작업입니다.');
+    await starting;
+    if (startupError) throw new Error(startupError);
+    const runs = await backend.request('run.list');
+    if (runs.some(run => !['completed', 'failed', 'stopped'].includes(run.status))) throw new Error('작업을 마친 뒤 에이전트 설정을 변경하세요.');
+    return action === 'save' ? agentRegistry.save(params) : agentRegistry.add(params);
+  });
   ipcMain.handle('room:choose', async (event, kind) => {
     trusted(event);
-    const result = await dialog.showOpenDialog(window, { properties: [kind === 'project' ? 'openDirectory' : 'openFile'], title: kind === 'project' ? '작업할 프로젝트' : 'Codex 실행 파일' });
+    const result = await dialog.showOpenDialog(window, { properties: [kind === 'project' ? 'openDirectory' : 'openFile'], title: kind === 'project' ? '작업할 프로젝트' : 'CLI 실행 파일' });
     return result.canceled ? null : result.filePaths[0];
   });
   ipcMain.handle('room:appearance', (event, colors) => {

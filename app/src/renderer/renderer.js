@@ -1,6 +1,8 @@
 const $ = id => document.getElementById(id);
-const state = { runs: new Map(), selected: null, root: '', connection: {} };
+const state = { runs: new Map(), selected: null, root: '', connection: {}, defaultProvider: 'codex', agents: [], agentsReady: false };
 const labels = { planning: '계획 중', pending: '대기', starting: '준비 중', running: '작업 중', waiting: '응답 대기', completed: '완료', failed: '실패', stopped: '중단', blocked: '차단' };
+let cliConnection;
+let agentManagement;
 
 function element(tag, className, text) {
   const node = document.createElement(tag);
@@ -23,11 +25,10 @@ async function action(button, work) {
   finally { button.disabled = false; }
 }
 
-function connection(value) {
+function connection(raw) {
+  const value = { ...raw, account: raw.connected ? raw.account : null,
+    models: raw.connected && (raw.account || raw.requiresAuth === false) ? raw.models || [] : [] };
   state.connection = value;
-  $('cli-dot').classList.toggle('online', !!value.connected);
-  $('cli-state').textContent = value.connected ? (value.account ? 'Codex 연결됨' : '로그인 필요') : 'CLI 연결하기';
-  $('account-state').textContent = value.connected ? (value.account ? '로그인됨 · ' + (value.account.plan || value.account.type) : 'ChatGPT 로그인 후 상태를 새로고침하세요.') : '연결 후 로그인 상태를 확인합니다.';
   const previous = $('model').value;
   $('model').replaceChildren(element('option', '', 'CLI 기본 모델'));
   $('model').firstChild.value = '';
@@ -36,7 +37,10 @@ function connection(value) {
     option.value = model.id;
     $('model').append(option);
   }
-  $('model').value = previous;
+  $('model').value = [...$('model').options].some(option => option.value === previous) ? previous : '';
+  $('model').disabled = !value.connected || !value.models?.length;
+  cliConnection?.update(value);
+  agentManagement?.render();
 }
 
 function history() {
@@ -53,6 +57,8 @@ function history() {
 
 function render() {
   history();
+  cliConnection?.render();
+  agentManagement?.render();
   const run = state.runs.get(state.selected);
   if (!run) {
     $('run-status').dataset.status = 'pending';
@@ -122,17 +128,28 @@ function renderApproval(run, approval) {
 }
 
 function showPage(page) {
-  const components = page === 'components';
-  if (!components) document.querySelectorAll('#components-view [popover]:popover-open').forEach(popup => popup.hidePopover());
-  $('workspace-view').hidden = components;
-  $('components-view').hidden = !components;
-  document.title = components ? '공통 컴포넌트 · empty-room' : 'empty-room';
-  for (const [id, active] of [['workspace-link', !components], ['components-link', components]]) {
+  document.querySelectorAll('main [popover]:popover-open').forEach(popup => popup.hidePopover());
+  document.title = page === 'workspace' ? 'empty-room' : (page === 'settings' ? '설정' : '공통 컴포넌트') + ' · empty-room';
+  for (const name of ['workspace', 'components', 'settings']) {
+    const id = name + '-link', active = name === page;
+    $(name + '-view').hidden = !active;
     $(id).classList.toggle('active', active);
     if (active) $(id).setAttribute('aria-current', 'page');
     else $(id).removeAttribute('aria-current');
   }
   window.scrollTo(0, 0);
+}
+
+function showSettings(section = 'agents') {
+  showPage('settings');
+  $('connection-panel').hidden = section !== 'agents';
+  $('settings-appearance-panel').hidden = section !== 'appearance';
+  for (const name of ['agents', 'appearance']) {
+    const button = $('settings-' + name + '-link');
+    button.classList.toggle('active', name === section);
+    if (name === section) button.setAttribute('aria-current', 'page');
+    else button.removeAttribute('aria-current');
+  }
 }
 
 function syncWindowAppearance() {
@@ -160,6 +177,7 @@ function applyTheme(theme) {
   $('theme-label').textContent = dark ? '다크 모드' : '라이트 모드';
   $('theme-dark-mode').toggleAttribute('hidden', !dark);
   $('theme-light-mode').toggleAttribute('hidden', dark);
+  document.querySelectorAll('[data-settings-theme]').forEach(button => button.setAttribute('aria-pressed', String(button.dataset.settingsTheme === theme)));
   try { localStorage.setItem('empty-room-theme', theme); } catch {}
   syncWindowAppearance();
 }
@@ -172,21 +190,55 @@ document.querySelector('.glow').addEventListener('animationend', () => {
 window.RoomShowcase($('components-view'));
 $('workspace-link').onclick = () => showPage('workspace');
 $('components-link').onclick = () => showPage('components');
-$('connection-toggle').onclick = () => {
-  const fromComponents = !$('components-view').hidden;
-  showPage('workspace');
-  $('connection-panel').hidden = fromComponents ? false : !$('connection-panel').hidden;
-};
-$('browse-cli').onclick = () => action($('browse-cli'), async () => { const file = await window.room.chooseCli(); if (file) $('cli-path').value = file; });
-$('connect').onclick = () => action($('connect'), async () => connection(await request('cli.connect', { executable: $('cli-path').value.trim() })));
-$('refresh-account').onclick = () => action($('refresh-account'), async () => connection(await request('cli.status')));
-$('login').onclick = () => action($('login'), async () => {
-  const result = await request('cli.login');
-  if (result.authUrl) await window.room.openLogin(result.authUrl);
-  else toast('로그인 요청을 시작했습니다. 완료 후 상태를 새로고침하세요.');
+$('settings-link').onclick = () => showSettings();
+$('connection-toggle').onclick = () => showSettings();
+$('settings-agents-link').onclick = () => showSettings('agents');
+$('settings-appearance-link').onclick = () => showSettings('appearance');
+document.querySelectorAll('[data-settings-theme]').forEach(button => { button.onclick = () => applyTheme(button.dataset.settingsTheme); });
+const advanced = $('cli-advanced');
+const advancedContent = document.createDocumentFragment();
+for (const child of [...advanced.childNodes]) if (child.nodeName !== 'SUMMARY') advancedContent.append(child);
+const advancedDisclosure = window.RoomUI.disclosure({ title: '실행 파일 경로 직접 지정', content: advancedContent });
+advancedDisclosure.element.id = 'cli-advanced';
+advanced.replaceWith(advancedDisclosure.element);
+cliConnection = window.RoomCliConnection({ request, onConnection: connection, hasActiveRun: () => [...state.runs.values()].some(run => !['completed', 'failed', 'stopped'].includes(run.status)) });
+let connectionModal;
+function openConnectionSettings() {
+  if (connectionModal) return;
+  const content = $('cli-runtime');
+  const home = content.parentElement;
+  content.hidden = false;
+  connectionModal = window.RoomUI.modal({ title: 'Codex 연결 설정', content,
+    onClose: () => { content.hidden = true; home.append(content); connectionModal = null; }
+  });
+  connectionModal.open();
+}
+agentManagement = window.RoomAgentManagement({ container: $('agent-management'), hasActiveRun: () => [...state.runs.values()].some(run => !['completed', 'failed', 'stopped'].includes(run.status)),
+  getConnection: () => state.connection,
+  onChange: snapshot => { state.defaultProvider = snapshot.defaultProvider; state.agents = snapshot.agents; state.agentsReady = true; },
+  onConnect: openConnectionSettings
 });
 $('choose-project').onclick = () => action($('choose-project'), async () => { const root = await window.room.chooseProject(); if (root) { state.root = root; $('project-path').textContent = root; } });
 $('start').onclick = () => action($('start'), async () => {
+  if (!$('demo').checked && !state.agentsReady) {
+    showSettings();
+    toast('에이전트 설정을 먼저 불러와주세요. 연결 설정에서 새로고침할 수 있습니다.');
+    return;
+  }
+  if (!$('demo').checked && state.defaultProvider !== 'codex') {
+    const agent = state.agents.find(agent => agent.id === state.defaultProvider);
+    showSettings();
+    $('agent-management').scrollIntoView({ block: 'start' });
+    toast((agent?.name || '선택한 에이전트') + '는 등록되어 있지만 구조화 실행 어댑터가 아직 없습니다. 실행 가능한 에이전트를 기본값으로 선택해주세요.');
+    return;
+  }
+  if (!$('demo').checked && (!state.connection.connected || !state.connection.account && state.connection.requiresAuth !== false || !state.connection.models?.length)) {
+    showSettings();
+    $('connection-panel').scrollIntoView({ block: 'start' });
+    openConnectionSettings();
+    toast('CLI 연결과 계정·모델 확인을 먼저 완료해주세요.');
+    return;
+  }
   const run = await request('run.start', { projectRoot: state.root, prompt: $('prompt').value, demo: $('demo').checked,
     allowWrite: $('allow-write').checked, maxWorkers: Number($('max-workers').value), model: $('model').value,
     clientOperationId: crypto.randomUUID() });
@@ -207,8 +259,8 @@ window.room.subscribe(event => {
     if (!current || current.sequence <= event.run.sequence) state.runs.set(event.run.id, event.run);
     render();
   } else if (event.type === 'connection.updated') connection(event.connection);
-  else if (event.type === 'account.changed') request('cli.status').then(connection).catch(toast);
-  else if (event.type === 'runtime.disconnected') { $('backend-dot').classList.remove('online'); $('backend-state').textContent = '연결 종료'; toast(event.message); }
+  else if (event.type === 'account.changed') cliConnection.accountChanged(event.success);
+  else if (event.type === 'runtime.disconnected') { $('backend-dot').classList.remove('online'); $('backend-state').textContent = '연결 종료'; connection({ connected: false, account: null, models: [] }); cliConnection.disconnected(event.message); }
   else if (event.type === 'output.delta' && state.selected === event.runId) {
     const run = state.runs.get(event.runId);
     const worker = run?.workers.find(w => w.id === event.workerId);
@@ -222,12 +274,13 @@ window.room.subscribe(event => {
 
 window.room.bootstrap().then(value => {
   $('backend-dot').classList.add('online'); $('backend-state').textContent = '작업실 준비됨';
-  $('cli-path').value = value.settings.executable || value.detectedCli;
   state.root = value.settings.projectRoot || '';
   if (state.root) $('project-path').textContent = state.root;
   $('max-workers').value = value.settings.maxWorkers || 2;
   for (const run of value.runs) state.runs.set(run.id, run);
   connection(value.connection);
+  cliConnection.bootstrap(value.settings.executable, value.detectedCli, value.connection);
+  agentManagement.load();
   if (value.settings.model) $('model').value = value.settings.model;
   render();
-}).catch(error => { $('backend-state').textContent = '준비 실패'; toast(error); });
+}).catch(error => { $('backend-state').textContent = '준비 실패'; cliConnection.disconnected(error.message); });

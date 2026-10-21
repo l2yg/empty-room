@@ -32,7 +32,8 @@
   --room-glow: #dcb76a0e;
   --lamp-glow: #e8b65a20;
   --table: #b3915140;
-  font-family: "Segoe UI", "Malgun Gothic", sans-serif;
+  --font-family: "Pretendard Variable", "Pretendard", sans-serif;
+  font-family: var(--font-family);
   font-size: 13px;
 }
 :root[data-theme="light"] {
@@ -72,6 +73,7 @@
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--text); display: flex; min-height: 100vh; }
 button, input, textarea, select { font: inherit; }
+:root code, :root pre { font-family: var(--font-family); }
 button { cursor: pointer; border: 0; border-radius: 9px; padding: 10px 15px; transition: background .15s, color .15s; }
 button:disabled { opacity: .5; cursor: default; }
 :is(button, input, textarea, select):focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
@@ -169,7 +171,7 @@ main { margin-left: 235px; flex: 1; padding: 48px clamp(24px, 5vw, 90px) 28px; m
 .empty-mark { font-size: 30px; color: var(--subtle); }
 .agent-card { border: 1px solid var(--line); background: var(--panel); border-radius: 14px; min-height: 150px; overflow: hidden; }
 .agent-top { display: flex; align-items: center; gap: 10px; padding: 15px; border-bottom: 1px solid var(--line); }
-.agent-avatar { width: 30px; height: 30px; background: var(--green-bg); color: var(--green); border-radius: 8px; display: grid; place-items: center; font-family: Georgia, serif; }
+.agent-avatar { width: 30px; height: 30px; background: var(--green-bg); color: var(--green); border-radius: 8px; display: grid; place-items: center; font-family: inherit; }
 .agent-name { font-size: 12px; flex: 1; }
 .agent-name small { display: block; color: var(--subtle); font-size: 9px; margin-top: 4px; }
 .agent-status { font-size: 9px; color: var(--status-color, var(--muted)); }

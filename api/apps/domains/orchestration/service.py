@@ -91,6 +91,7 @@ class Room:
                 await self.client.close()
             self.client = None
             self.connection = {"connected": False, "account": None, "models": []}
+            self.emit({"type": "connection.updated", "connection": self.connection})
             candidate = CodexClient(executable, self.on_event, self.on_request)
             await candidate.start()
             self.client = candidate
@@ -112,6 +113,7 @@ class Room:
         account = result.get("account")
         self.connection["account"] = {"type": account.get("type"), "plan": account.get("planType")} if account else None
         self.connection["requiresAuth"] = result.get("requiresOpenaiAuth", True)
+        self.connection["models"] = []
         if account or not self.connection["requiresAuth"]:
             models = await self.client.request("model/list", {"limit": 100})
             self.connection["models"] = [{"id": m.get("model", m.get("id")), "name": m.get("displayName", m.get("id")),
@@ -308,7 +310,7 @@ class Room:
             self.emit({"type": "account.changed", "success": params.get("success")})
             return
         if method == "empty-room/disconnected":
-            self.connection["connected"] = False
+            self.connection.update(connected=False, account=None, models=[])
             self.emit({"type": "connection.updated", "connection": self.connection})
             for future in self.turns.values():
                 if not future.done():

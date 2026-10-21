@@ -340,6 +340,20 @@ window.RoomUI = (() => {
     if (index >= 0) activate(index);
     return appearance(root, { variant, glass });
   }
+  function disclosure({ title = '', content, open = false, disabled = false, variant, glass, onChange } = {}) {
+    const root = node('details', 'ui-disclosure'); root.open = open;
+    const summary = node('summary', 'ui-disclosure-trigger');
+    const body = node('div', 'ui-disclosure-content'); body.id = 'ui-disclosure-' + ++sequence;
+    summary.append(icon('expand_more'), node('span', '', title));
+    summary.setAttribute('aria-controls', body.id);
+    summary.setAttribute('aria-disabled', String(disabled)); summary.tabIndex = disabled ? -1 : 0;
+    summary.onclick = event => { if (disabled) event.preventDefault(); };
+    if (content) body.append(content);
+    root.append(summary, body);
+    root.addEventListener('toggle', () => { onChange?.(root.open); });
+    appearance(root, { variant, glass });
+    return { element: root, get open() { return root.open; }, setOpen(value) { if (!disabled) root.open = !!value; } };
+  }
   function cli({ variant, glass, title = 'Agent terminal', lines = [], status = '읽기 전용 미리보기' } = {}) {
     const root = node('section', 'ui-cli'); const header = node('header');
     header.append(icon('terminal'), node('strong', '', title), node('span', 'ui-hint', status));
@@ -347,5 +361,5 @@ window.RoomUI = (() => {
     output.textContent = lines.join('\n'); root.append(header, output); appearance(root, { variant, glass });
     return { element: root, append(text) { output.append(document.createTextNode(text)); output.scrollTop = output.scrollHeight; }, clear() { output.textContent = ''; } };
   }
-  return { node, appearance, icon, icons, positions, motion, button, input, field, choice, select, modal, toast, container, badge, layout, list, table, tabs, cli };
+  return { node, appearance, icon, icons, positions, motion, button, input, field, choice, select, modal, toast, container, badge, layout, list, table, tabs, disclosure, cli };
 })();

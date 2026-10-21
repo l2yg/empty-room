@@ -1,6 +1,8 @@
 const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('room', {
   bootstrap: () => ipcRenderer.invoke('room:bootstrap'),
+  detectCli: () => ipcRenderer.invoke('room:detect-cli'),
+  agents: (action, params = {}) => ipcRenderer.invoke('room:agents', action, params),
   appearance: colors => ipcRenderer.invoke('room:appearance', colors),
   request: (method, params) => ipcRenderer.invoke('room:request', method, params),
   chooseProject: () => ipcRenderer.invoke('room:choose', 'project'),
