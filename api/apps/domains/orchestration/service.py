@@ -7,8 +7,9 @@ from pathlib import Path
 
 from apps.core.storage import Storage
 from apps.domains.orchestration.attachments import input_items, validate_attachments
+from apps.domains.orchestration import mailbox
 from apps.domains.orchestration.policy import TERMINAL, canonical_file, validate_plan
-from apps.domains.orchestration.prompts import ASSIGN_TOOL, COORDINATOR, MAIL_TOOLS, PLAN_SCHEMA, REVIEW_SCHEMA
+from apps.domains.orchestration.prompts import ASSIGN_TOOL, CONTROL_TOOL, COORDINATION_SCHEMA, COORDINATOR, MAIL_TOOLS, PLAN_SCHEMA, REVIEW_SCHEMA
 from apps.integrations.cli.client import CodexClient
 
 
@@ -31,8 +32,10 @@ class Room:
         self.operations = {}
         self.connect_lock = asyncio.Lock()
         self.proposed_changes = {}
+        self.mail_events = {}
 
     def publish(self, run):
+        run["mailbox"] = mailbox.metrics(run)
         run["sequence"] += 1
         run["updatedAt"] = time.time()
         self.storage.save(run)
@@ -41,10 +44,19 @@ class Room:
     def message(self, run, source, target, body, kind="status", attachments=None):
         if len(body) > 16000:
             raise ValueError("메시지는 16,000자까지 보낼 수 있습니다.")
+        if source == "user" and target == "coordinator" and kind == "dispatch":
+            message = mailbox.send(run, source, target, body, kind)
+            message["attachments"] = attachments or []
+            self.publish(run)
+            if run["id"] in self.mail_events:
+                self.mail_events[run["id"]].set()
+            return message
         message = {"id": identifier(), "from": source, "to": target, "body": body,
                    "kind": kind, "createdAt": time.time(), "readBy": [], "round": run.get("round", 0), "attachments": attachments or []}
         run["messages"].append(message)
         self.publish(run)
+        if run["id"] in self.mail_events:
+            self.mail_events[run["id"]].set()
         return message
 
     async def call(self, method, params):
@@ -242,6 +254,8 @@ class Room:
             plan = None
             for attempt in range(2):
                 result = await self.turn(run, coordinator, request_text + ("\n이전 계획이 거절되었습니다. 유효한 계획을 다시 만드세요: " + str(plan) if attempt else ""), PLAN_SCHEMA, run.get("currentAttachments", []))
+                if run["status"] == "stopped":
+                    raise asyncio.CancelledError()
                 try:
                     plan = run.get("plan") or json.loads(result)
                     validate_plan(run["projectRoot"], plan, run["maxWorkers"])
@@ -252,6 +266,10 @@ class Room:
                         raise ValueError("유효한 작업 계획을 만들지 못했습니다: " + plan) from error
             self.message(run, "coordinator", "all", plan["response"] or "작업 계획을 배정했습니다.", "dispatch")
             if not plan["workers"]:
+                if mailbox.pending(run, "coordinator"):
+                    await self.run_workers(run, coordinator)
+                if mailbox.unresolved(run) or [m for m in mailbox.pending(run) if m["kind"] != "status"]:
+                    raise ValueError("미해결 질문·미확인 사용자 의견이 남아 완료할 수 없습니다.")
                 run.update(status="completed", summary=plan["response"])
                 self.publish(run)
                 return
@@ -259,15 +277,7 @@ class Room:
                 self.assign_workers(run, plan)
             run["status"] = "running"
             self.publish(run)
-            remaining = set(range(len(run["workers"])))
-            while remaining:
-                ready = [i for i in remaining if all(run["workers"][d]["status"] == "completed" for d in run["workers"][i]["dependencies"])]
-                if not ready:
-                    for i in remaining:
-                        run["workers"][i].update(status="blocked", error="선행 작업이 완료되지 않았습니다.")
-                    break
-                await asyncio.gather(*(self.work(run, run["workers"][i]) for i in ready))
-                remaining.difference_update(ready)
+            await self.run_workers(run, coordinator)
             for review_round in range(3):
                 reports = [{"id": w["id"], "role": w["role"], "status": w["status"], "ownedFiles": w["ownedFiles"],
                             "result": w["output"], "error": w["error"]} for w in run["workers"]]
@@ -275,17 +285,28 @@ class Room:
                 text += "\n필수 메시지:\n" + json.dumps(run["messages"][-40:], ensure_ascii=False)
                 text += "\n직접 파일을 읽어 실제 산출물과 완료 조건을 확인하세요. 필요한 수정은 retry와 정확한 workerId·message로 지시하세요. 완료 시 사용자에게 전달할 실질적인 답변을 summary에 작성하세요."
                 decision = json.loads(await self.turn(run, coordinator, text, REVIEW_SCHEMA))
+                if run["status"] == "stopped":
+                    raise asyncio.CancelledError()
                 if decision["action"] == "retry" and review_round < 2:
                     worker = next((w for w in run["workers"] if w["id"] == decision["workerId"]), None)
                     if not worker or worker["status"] == "blocked":
                         raise ValueError("유효하지 않거나 차단된 워커에 대한 수정 지시입니다.")
                     self.message(run, "coordinator", worker["id"], decision["message"], "dispatch")
                     await self.work(run, worker, decision["message"])
+                    await self.run_workers(run, coordinator)
                     continue
-                successful = all(w["status"] == "completed" for w in run["workers"])
+                if any(w.get("power", "on") == "on" and (w["status"] not in TERMINAL or mailbox.pending(run, w["id"])) for w in run["workers"]) or mailbox.pending(run, "coordinator"):
+                    await self.run_workers(run, coordinator)
+                    if review_round < 2:
+                        continue
+                successful = all(w["status"] == "completed" for w in run["workers"]) and not mailbox.unresolved(run) and not [m for m in mailbox.pending(run) if m["kind"] != "status"]
                 run.update(status="completed" if decision["action"] == "accept" and successful else "failed", summary=decision["summary"])
+                if run["status"] == "completed":
+                    for report in run.get("reports", []):
+                        if any(w["id"] == report["workerId"] and w["attemptId"] == report["attemptId"] for w in run["workers"]):
+                            report["state"] = "accepted"
                 if run["status"] == "failed":
-                    run["error"] = decision["message"] or "필수 작업의 완료를 확인하지 못했습니다."
+                    run["error"] = decision["message"] or "필수 작업 또는 미해결 질문·미확인 메시지가 남아 있습니다."
                 self.publish(run)
                 break
         except asyncio.CancelledError:
@@ -298,6 +319,7 @@ class Room:
                 run.update(status="failed", error=str(error))
                 self.publish(run)
         finally:
+            self.mail_events.pop(run["id"], None)
             await self.interrupt_run(run)
             for thread_id, context in list(self.contexts.items()):
                 if context[0]["id"] == run["id"]:
@@ -310,6 +332,134 @@ class Room:
                         waiter.set_result({"decision": "cancel"})
             self.publish(run)
 
+    def receive_report(self, run, worker, body):
+        if worker["id"] == "coordinator" or not worker.get("attemptId"):
+            raise ValueError("현재 실행 중인 워커만 보고할 수 있습니다.")
+        if not isinstance(body, str) or not body.strip() or len(body) > 16000:
+            raise ValueError("보고는 1~16,000자로 작성하세요.")
+        reports = run.setdefault("reports", [])
+        previous = next((r for r in reports if r["workerId"] == worker["id"] and r["attemptId"] == worker["attemptId"]), None)
+        if previous:
+            if previous["body"] != body:
+                raise ValueError("같은 시도의 보고가 이미 접수되었습니다. 최종 응답에 후속 내용을 남기세요.")
+            return previous
+        report = {"id": identifier(), "workerId": worker["id"], "attemptId": worker["attemptId"], "body": body,
+                  "state": "received", "round": run.get("round", 0), "createdAt": time.time()}
+        reports.append(report)
+        self.publish(run)
+        return report
+
+    def queue_message(self, run, source, target, body, kind="question", reply_to=None, operation=None, attempt=None):
+        if run["status"] in TERMINAL:
+            raise mailbox.MailError("run_closed", "종료된 작업실에는 송신할 수 없습니다.")
+        message = mailbox.send(run, source, target, body, kind, reply_to, operation, attempt)
+        self.publish(run)
+        event = self.mail_events.get(run["id"])
+        if event:
+            event.set()
+        return message
+
+    async def run_workers(self, run, coordinator):
+        event = self.mail_events.setdefault(run["id"], asyncio.Event())
+        active, coordinator_task = {}, None
+        coordination_turns, attempts = 0, {}
+        try:
+            while run["status"] not in TERMINAL:
+                event.clear()
+                for key, task in list(active.items()):
+                    if task.done():
+                        await task
+                        active.pop(key)
+                if coordinator_task and coordinator_task.done():
+                    await coordinator_task
+                    coordinator_task = None
+                for question in mailbox.unresolved(run):
+                    if question.get("deadline", float("inf")) <= time.time() and not question.get("escalated"):
+                        self.queue_message(run, "runtime", "coordinator", "질문 응답 기한 초과: " + question["id"] + "\n" + question["body"], "escalation", operation="timeout-" + question["id"])
+                        question["escalated"] = True
+                        question["escalatedAt"] = time.time()
+                    if question.get("escalatedAt") and time.time() - question["escalatedAt"] > 60:
+                        raise ValueError("기한 초과 질문을 조율한 뒤에도 답변이 없어 중단합니다: " + question["id"])
+                urgent = [m for m in mailbox.pending(run, "coordinator") if m["kind"] in {"question", "escalation", "dispatch", "answer", "handoff"}]
+                if urgent and coordinator_task is None:
+                    if coordination_turns >= 12:
+                        raise ValueError("코디네이터 조율 12회 한도에 도달했습니다. 미해결 요청을 남기고 중단합니다.")
+                    coordination_turns += 1
+                    coordinator_task = asyncio.create_task(self.coordinate(run, coordinator))
+                for worker in run["workers"]:
+                    key = worker["id"]
+                    if key in active or worker.get("power", "on") != "on" or worker["status"] in {"blocked", "failed", "stopped"}:
+                        continue
+                    waiting = [m for m in mailbox.unresolved(run) if m["id"] in worker.get("waitingFor", [])]
+                    if waiting:
+                        continue
+                    worker.pop("waitingFor", None)
+                    has_mail = bool(mailbox.pending(run, key))
+                    if worker["status"] == "completed" and not has_mail:
+                        continue
+                    if not all(run["workers"][index]["status"] == "completed" for index in worker["dependencies"]):
+                        continue
+                    attempts[key] = attempts.get(key, 0) + 1
+                    if attempts[key] > 8:
+                        worker.update(status="blocked", error="메시지 후속 처리 8회 한도에 도달했습니다.")
+                        self.publish(run)
+                        continue
+                    followup = "새 메시지를 room_inbox로 확인하고 답변·수신 확인을 처리하세요. 기존 완료 결과는 유지하고 필요한 변경만 수행하세요." if worker["status"] in {"completed", "waiting"} else None
+                    active[key] = asyncio.create_task(self.work(run, worker, followup))
+                unfinished = [w for w in run["workers"] if w["status"] not in TERMINAL and w.get("power", "on") == "on"]
+                if not active and not coordinator_task:
+                    if not unfinished:
+                        break
+                    if not any(w.get("waitingFor") for w in unfinished):
+                        for worker in unfinished:
+                            worker.update(status="blocked", error="선행 작업 실패 또는 OFF 상태로 배정 작업을 시작할 수 없습니다.")
+                        self.publish(run)
+                        break
+                wake = asyncio.create_task(event.wait())
+                try:
+                    await asyncio.wait([*active.values(), *([coordinator_task] if coordinator_task else []), wake], timeout=1, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    wake.cancel()
+                    await asyncio.gather(wake, return_exceptions=True)
+        finally:
+            tasks = [*active.values(), *([coordinator_task] if coordinator_task else [])]
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def coordinate(self, run, coordinator):
+        started = time.monotonic()
+        coordinator["attemptId"] = identifier()
+        text = "워커들이 작업하는 중입니다. room_inbox의 제한된 묶음을 읽고 처리한 메시지는 room_ack하세요. 질문에는 replyTo로 답변하고 필요하면 room_control로 조율하세요. 단순 보고는 모아 처리하며 최종 검토는 모든 작업 뒤에 합니다."
+        result = json.loads(await self.turn(run, coordinator, text, COORDINATION_SCHEMA))
+        run["lastCoordinationSeconds"] = round(time.monotonic() - started, 2)
+        if result["response"]:
+            self.message(run, "coordinator", "user", result["response"], "status")
+        if result["action"] == "fail":
+            raise ValueError(result["response"] or "코디네이터가 조율 불가를 보고했습니다.")
+        self.publish(run)
+
+    def control_worker(self, run, args):
+        worker = next((w for w in run["workers"] if w["id"] == args.get("workerId")), None)
+        if not worker:
+            raise ValueError("워커를 찾을 수 없습니다.")
+        action = args.get("action")
+        if action == "off":
+            worker["power"] = "draining" if worker.get("threadId") in self.turns or worker["status"] == "running" else "off"
+        elif action == "on":
+            if worker["status"] in {"failed", "blocked", "stopped"}:
+                raise ValueError("실패·차단된 워커는 ON만으로 재실행할 수 없습니다.")
+            worker["power"] = "on"
+        elif action == "dispatch":
+            self.queue_message(run, "coordinator", worker["id"], args.get("message", ""), "dispatch")
+        else:
+            raise ValueError("지원하지 않는 조율 명령입니다.")
+        self.publish(run)
+        if run["id"] in self.mail_events:
+            self.mail_events[run["id"]].set()
+        return {"workerId": worker["id"], "power": worker.get("power", "on"), "status": worker["status"]}
+
     def assign_workers(self, run, plan):
         if run["status"] != "planning":
             raise ValueError("초기 계획 단계에서만 역할을 배정할 수 있습니다.")
@@ -320,7 +470,7 @@ class Room:
             return
         run["plan"] = copy.deepcopy(plan)
         configs = run.get("workerConfigs") or [{"provider": "codex", "model": run.get("model")} for _ in range(run["maxWorkers"])]
-        run["workers"] = [{**spec, **configs[index], "id": f"worker-{index + 1}", "status": "pending", "output": "",
+        run["workers"] = [{**spec, **configs[index], "id": f"worker-{index + 1}", "status": "pending", "power": "on", "output": "",
                            "threadId": None, "turnId": None, "attemptId": None, "error": None}
                           for index, spec in enumerate(plan["workers"])]
         self.publish(run)
@@ -328,7 +478,7 @@ class Room:
     async def thread(self, run, worker, instructions, writable):
         params = {"cwd": run["projectRoot"], "approvalPolicy": "on-request",
                   "sandbox": "workspace-write" if writable else "read-only",
-                  "developerInstructions": instructions, "dynamicTools": MAIL_TOOLS + ([ASSIGN_TOOL] if worker["id"] == "coordinator" else []), "ephemeral": True}
+                  "developerInstructions": instructions, "dynamicTools": MAIL_TOOLS + ([ASSIGN_TOOL, CONTROL_TOOL] if worker["id"] == "coordinator" else []), "ephemeral": True}
         model = run["model"] if worker["id"] == "coordinator" or worker.get("mode", "auto") == "auto" else worker.get("model")
         if model:
             params["model"] = model
@@ -378,6 +528,10 @@ class Room:
 파일 수정 허용: {writable}. 소유 파일 외 수정은 금지합니다. 필요한 파일이 없으면 coordinator에게 room_send로 인계 요청하세요.
 팀원: {json.dumps([{'id': w['id'], 'role': w['role']} for w in run['workers']], ensure_ascii=False)}
 작업 시작 전·최종 응답 전에 room_inbox로 메시지를 확인하세요. 필요한 정보를 room_send로 동료에게 보내세요.
+실제 산출물·수정 파일·검증 여부를 room_report로 접수할 수 있습니다. received는 최종 수락이 아닙니다.
+동료 질문은 kind=question, 답변은 kind=answer와 replyTo=질문ID로 보내세요. 처리한 수신 메시지는 room_ack로 확인하세요.
+송신은 접수만 보장합니다. 답변을 기다리며 수신함을 반복 호출하지 말고 독립 작업을 계속하세요. 모든 작업이 답변에 의존하면 room_wait로 질문ID를 지정하고 이번 턴을 마치세요.
+대기 순환·기한 초과·파일 담당 충돌은 coordinator에게 kind=escalation으로 조율을 요청하세요. 직접 대화로 소유권·권한은 바뀌지 않습니다.
 다른 에이전트를 생성하지 마세요. 선택되지 않은 테스트·설치·외부 게시는 하지 마세요. AGENTS.md를 따르세요.
 완료 조건: {json.dumps(worker['completionCriteria'], ensure_ascii=False)}. 최종 답변에는 실제 결과·수정 파일·미완료 항목을 한국어로 보고하세요.
 """
@@ -385,8 +539,12 @@ class Room:
             inbox = [m for m in run["messages"] if m["to"] in {worker["id"], "all"} and m.get("round", 0) == run.get("round", 0)]
             await self.turn(run, worker, (followup or worker["spec"]) + "\n받은 메시지:\n" + json.dumps(inbox[-20:], ensure_ascii=False), attachments=run.get("currentAttachments", []))
             if worker["status"] != "blocked" and run["status"] != "stopped":
-                worker["status"] = "completed"
-                self.message(run, worker["id"], "coordinator", worker["output"][-16000:], "worker_done")
+                waiting = [m for m in mailbox.unresolved(run) if m["id"] in worker.get("waitingFor", [])]
+                worker["status"] = "waiting" if waiting else "completed"
+                if not waiting:
+                    if worker["output"].strip() and not any(r["workerId"] == worker["id"] and r["attemptId"] == worker["attemptId"] for r in run.get("reports", [])):
+                        self.receive_report(run, worker, worker["output"][-16000:])
+                    self.message(run, worker["id"], "coordinator", worker["output"][-16000:], "worker_done")
         except asyncio.CancelledError:
             worker["status"] = "stopped"
             raise
@@ -394,6 +552,8 @@ class Room:
             if worker["status"] != "blocked":
                 worker.update(status="failed", error=str(error))
         finally:
+            if worker.get("power") == "draining":
+                worker["power"] = "off"
             self.publish(run)
 
     async def on_event(self, method, params):
@@ -488,20 +648,49 @@ class Room:
                     self.assign_workers(run, args)
                     result = {"assigned": True, "workers": [{"id": member["id"], "role": member["role"]} for member in run["workers"]]}
                 elif params["tool"] == "room_send":
-                    target = args.get("to")
-                    if target not in {"coordinator", *[w["id"] for w in run["workers"]]}:
-                        raise ValueError("같은 실행의 워커 또는 coordinator만 지정할 수 있습니다.")
-                    result = self.message(run, worker["id"], target, str(args.get("body", "")), "handoff")
+                    message = self.queue_message(run, worker["id"], args.get("to"), args.get("body", ""), args.get("kind", "question"), args.get("replyTo"), args.get("clientOperationId"), worker.get("attemptId"))
+                    result = {"messageId": message["id"], "status": message["queueState"], "replyTo": message.get("replyTo")}
                 elif params["tool"] == "room_inbox":
-                    messages = [m for m in run["messages"] if m["to"] in {worker["id"], "all"} and worker["id"] not in m["readBy"]
-                                and (worker["id"] == "coordinator" or m.get("round", 0) == run.get("round", 0))]
-                    for message in messages:
-                        message["readBy"].append(worker["id"])
-                    result = {"messages": messages, "members": [{"id": w["id"], "role": w["role"], "status": w["status"]} for w in run["workers"]]}
+                    result = {"messages": mailbox.inbox(run, worker["id"], args.get("limit", 12)),
+                              "members": [{"id": w["id"], "role": w["role"], "status": w["status"], "power": w.get("power", "on")} for w in run["workers"]],
+                              "remaining": len(mailbox.pending(run, worker["id"])), "attemptId": worker.get("attemptId")}
                     self.publish(run)
+                elif params["tool"] == "room_ack":
+                    result = mailbox.acknowledge(run, worker["id"], args.get("messageIds"))
+                    self.publish(run)
+                elif params["tool"] == "room_status":
+                    result = {"queue": mailbox.metrics(run), "requests": [m for m in mailbox.unresolved(run) if worker["id"] in {m["from"], m["to"]} or worker["id"] == "coordinator"],
+                              "messages": [{"id": m["id"], "state": m["queueState"], "replyTo": m.get("replyTo")} for m in run["messages"] if m.get("queueState") and worker["id"] in {m["from"], m["to"]} and m.get("round", 0) == run.get("round", 0)][-40:],
+                              "workers": [{"id": w["id"], "status": w["status"], "power": w.get("power", "on")} for w in run["workers"]],
+                              "reports": [{"id": r["id"], "workerId": r["workerId"], "attemptId": r["attemptId"], "state": r["state"]} for r in run.get("reports", []) if r.get("round", 0) == run.get("round", 0) and (worker["id"] == "coordinator" or r["workerId"] == worker["id"])]}
+                elif params["tool"] == "room_report":
+                    report = self.receive_report(run, worker, args.get("body"))
+                    result = {"reportId": report["id"], "state": report["state"], "attemptId": report["attemptId"]}
+                elif params["tool"] == "room_wait":
+                    if worker["id"] == "coordinator":
+                        raise ValueError("코디네이터는 수신함 처리를 중단하고 대기할 수 없습니다.")
+                    ids = args.get("messageIds")
+                    own = {m["id"] for m in mailbox.unresolved(run) if m["from"] == worker["id"]}
+                    if not isinstance(ids, list) or not ids or len(ids) > 8 or any(not isinstance(key, str) or key not in own for key in ids):
+                        raise ValueError("본인이 보낸 미해결 질문 ID를 최대 8개 지정하세요.")
+                    worker["waitingFor"] = ids
+                    graph = {w["id"]: {m["to"] for m in mailbox.unresolved(run) if m["id"] in w.get("waitingFor", [])} for w in run["workers"]}
+                    def cycle(node, path):
+                        return node in path or any(cycle(next_node, path | {node}) for next_node in graph.get(node, set()))
+                    if cycle(worker["id"], set()):
+                        questions = sorted({key for w in run["workers"] for key in w.get("waitingFor", [])})
+                        self.queue_message(run, "runtime", "coordinator", "워커 대기 순환입니다. 관련 질문: " + ", ".join(questions), "escalation", operation="cycle-" + uuid.uuid5(uuid.NAMESPACE_URL, ",".join(questions)).hex)
+                    self.publish(run)
+                    result = {"waitingFor": ids, "finishTurn": True}
+                elif params["tool"] == "room_control":
+                    if worker["id"] != "coordinator":
+                        raise ValueError("워커 운영 조율은 코디네이터만 할 수 있습니다.")
+                    result = self.control_worker(run, args)
                 else:
                     raise ValueError("지원하지 않는 작업실 도구입니다.")
                 return {"success": True, "contentItems": [{"type": "inputText", "text": json.dumps(result, ensure_ascii=False)}]}
+            except mailbox.MailError as error:
+                return {"success": False, "contentItems": [{"type": "inputText", "text": json.dumps({"code": error.code, "message": str(error), "retryable": error.retryable, "retryAfterMs": 1000 if error.retryable else None}, ensure_ascii=False)}]}
             except Exception as error:
                 return {"success": False, "contentItems": [{"type": "inputText", "text": str(error)}]}
         if method == "item/permissions/requestApproval":
@@ -650,6 +839,10 @@ class Room:
         if run["status"] in TERMINAL:
             return
         run["status"] = "stopped"
+        for message in mailbox.pending(run):
+            message["queueState"] = "cancelled"
+        for message in mailbox.unresolved(run):
+            message["requestState"] = "cancelled"
         for worker in run["workers"]:
             if worker["status"] not in TERMINAL:
                 worker["status"] = "stopped"

@@ -3,6 +3,8 @@ window.RoomWorkspace = ({ getRun, labels, terminals, input }) => {
   const $ = id => document.getElementById(id);
   let transcriptKey = '', displayedRun = null;
   const drafts = new Map();
+  const queueStatus=U.node('p','ui-hint');queueStatus.setAttribute('aria-label','팀 통신 상태');
+  document.querySelector('.room-team > header').append(queueStatus);
   function showResult() {
     const run = getRun(); if (!run) return;
     const content = U.node('div');
@@ -21,10 +23,25 @@ window.RoomWorkspace = ({ getRun, labels, terminals, input }) => {
   }
   function bubble(author, body, own = false, delivery, attachments = []) {
     const root = U.node('article', 'room-chat-message' + (own ? ' is-user' : ''));
-    const heading = U.node('div', 'room-chat-author', author);
+    const heading = U.node('div', 'room-chat-author');
+    if (!own) {
+      const avatar = U.node('span', 'room-chat-avatar'); avatar.append(U.icon('openai'));
+      heading.append(avatar);
+    }
+    heading.append(U.node('span', '', author));
     if (own && delivery) heading.append(U.node('span', 'room-delivery', delivery === 'continued' ? '이어서 요청함' : delivery === 'steered' ? '진행 중인 턴에 전달됨' : delivery === 'inbox' ? '접수됨 · 수신함 대기' : '전달 중'));
     root.append(heading, U.node('div', 'room-chat-body', body));
     if (attachments.length) root.append(U.attachmentList(attachments));
+    return root;
+  }
+  function agentMessage(run, message) {
+    const worker = run.workers.find(item => item.id === message.from) || (run.rounds || []).flatMap(round => round.workers || []).find(item => item.id === message.from);
+    const root = bubble((worker?.role || message.from) + ' → 코디네이터', message.body, false, undefined, message.attachments || []);
+    root.classList.add('is-agent');
+    root.querySelector('.room-chat-avatar').replaceChildren(U.icon('terminal'));
+    const states = { queued: '수신 대기', delivered: '전달됨 · 확인 대기', acknowledged: '수신 확인', superseded: '새 상태로 대체됨' };
+    const status = states[message.queueState] || (message.readBy?.includes('coordinator') ? '수신 확인' : '전달 기록');
+    root.querySelector('.room-chat-author').append(U.node('span', 'room-delivery', status));
     return root;
   }
   function render(run) {
@@ -44,16 +61,17 @@ window.RoomWorkspace = ({ getRun, labels, terminals, input }) => {
     input.setDisabled(!run);
     $('message-send').setAttribute('aria-label', running ? '의견 보내기' : '이어서 보내기');
     $('message-send').title = running ? '의견 보내기' : '이어서 보내기';
-    $('message-body').placeholder = running ? '진행 중에도 의견이나 방향을 알려주세요. 기존 작업에 이어 전달됩니다.' : '이어서 질문하거나 다음 작업을 알려주세요. 지금까지의 맥락을 유지합니다.';
+    $('message-body').placeholder = running ? '다음 요청을 남겨주세요. 완료 후 순서대로 전달하거나 대기열에서 지금 전달할 수 있어요.' : '이어서 질문하거나 다음 작업을 알려주세요. 지금까지의 맥락을 유지합니다.';
     if (!run) return;
-    $('coordinator-status').textContent = run.status === 'planning' ? '요청을 살펴보고 역할을 배정하고 있어요' : running ? '팀의 진행 상황을 조율하고 있어요' : '다음 요청을 기다리고 있어요';
-    const messages = run.messages.filter(message => message.from === 'user' && message.to === 'coordinator' || message.from === 'coordinator' && ['user', 'all'].includes(message.to));
-    const signature = JSON.stringify([run.id, run.prompt, run.attachments, messages.map(message => [message.id, message.body, message.delivery, message.attachments]), run.summary, run.error, run.status]);
+    const queue=run.mailbox||{};
+    queueStatus.textContent=`수신 대기 ${queue.queued||0} · 미해결 질문 ${queue.openQuestions||0}`+((queue.queued||0)>0?` · 최장 ${Math.round(queue.oldestSeconds||0)}초`:'');
+    const messages = run.messages.filter(message => message.to === 'coordinator' || message.from === 'coordinator' && ['user', 'all'].includes(message.to));
+    const signature = JSON.stringify([run.id, run.prompt, run.attachments, messages, run.workers.map(worker => [worker.id, worker.role]), run.summary, run.error, run.status]);
     if (signature !== transcriptKey) {
       const scroll = $('conversation-scroll'), nearBottom = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 80;
       const changedRun = $('coordinator-chat').dataset.run !== run.id;
       const nodes = [bubble('나', run.prompt, true, undefined, run.attachments || [])];
-      for (const message of messages) nodes.push(bubble(message.from === 'user' ? '나' : '코디네이터', message.body, message.from === 'user', message.from === 'user' ? message.delivery || 'pending' : undefined, message.attachments || []));
+      for (const message of messages) nodes.push(!['user', 'coordinator'].includes(message.from) ? agentMessage(run, message) : bubble(message.from === 'user' ? '나' : '코디네이터', message.body, message.from === 'user', message.from === 'user' ? message.delivery || 'pending' : undefined, message.attachments || []));
       if (run.summary && !messages.some(message => message.from === 'coordinator' && message.body === run.summary)) nodes.push(bubble('코디네이터', run.summary));
       if (run.error) nodes.push(bubble('작업실 알림', run.error));
       if (running) nodes.push(U.node('p', 'room-chat-progress', run.status === 'planning' ? '코디네이터가 작업을 계획하고 있습니다…' : '작업을 진행하고 있습니다. 중간에 의견을 남겨도 괜찮아요.'));
@@ -71,7 +89,7 @@ window.RoomWorkspace = ({ getRun, labels, terminals, input }) => {
       row.append(U.node('span', 'room-worker-number', String(index + 1).padStart(2, '0')));
       const copy = U.node('div', 'room-worker-copy');
       copy.append(U.node('strong', '', worker?.role || (run.status === 'planning' ? '미배정' : '미사용')), U.node('small', '', worker ? worker.provider || (run.demo ? '데모' : 'Codex') : run.status === 'planning' ? '코디네이터 배정 대기' : '배정된 작업 없음'));
-      row.append(copy, U.badge({ text: worker ? labels[worker.status] || worker.status : '대기', status: worker?.status || 'pending' }));
+      row.append(copy, U.badge({ text: worker?.power==='off'?'OFF':worker?.power==='draining'?'종료 대기':worker ? labels[worker.status] || worker.status : '대기', status: worker?.status || 'pending' }));
       return row;
     }));
   }

@@ -5,6 +5,7 @@ let cliConnection;
 let agentManagement;
 let terminalWorkspace;
 let workspace;
+let messageQueue;
 let workerSetup;
 let homeModelPicker, roomModelPicker;
 let coordinatorEffort = null;
@@ -13,7 +14,6 @@ let pageTransition = 0;
 let pageAnimation;
 let homeInput, roomInput;
 let sendingOpinion = false;
-let opinionOperation = null;
 
 function element(tag, className, text) {
   const node = document.createElement(tag);
@@ -76,6 +76,7 @@ function render() {
   cliConnection?.render();
   agentManagement?.render();
   const run = state.runs.get(state.selected);
+  messageQueue?.update(run);
   if (!run) {
     $('approval-panel').hidden = true;
     workspace?.render(null);
@@ -220,6 +221,12 @@ homeInput = window.RoomUI.chatInput({ textarea: $('prompt'), submit: $('start'),
 homeComposer.replaceWith(homeInput.element);
 roomInput = window.RoomUI.chatInput({ element: $('message-form'), textarea: $('message-body'), submit: $('message-send'), status: $('message-delivery'), label: '코디네이터에게 메시지', maxLength: 16000 });
 workspace = window.RoomWorkspace({ getRun: () => state.runs.get(state.selected), terminals: terminalWorkspace, labels, input: roomInput });
+$('workspace-view').querySelector('.room-header-actions').append($('room-chat-actions'));
+messageQueue = window.RoomMessageQueue({ input: roomInput, getRun: () => state.runs.get(state.selected), onError: toast, send: async item => {
+  const message = await request('run.message', { runId: item.runId, target: 'coordinator', body: item.text, attachments: item.attachments.map(attachment => attachment.id), clientOperationId: item.id });
+  if (state.selected === item.runId) $('message-delivery').textContent = message.delivery === 'continued' ? '같은 작업실에서 대화를 이어갑니다.' : message.delivery === 'steered' ? '진행 중인 턴에 전달했습니다.' : '코디네이터 수신함에 접수했습니다.';
+  return message;
+} });
 workspace.render(null);
 workerSetup = window.RoomWorkerSetup({ getState: () => state, getCoordinator: () => ({model:$('model').value,effort:coordinatorEffort}), request, navigate: page => showPage(page), openTerminal, showSettings, onError: toast });
 $('model').closest('label').hidden = true;
@@ -231,12 +238,12 @@ homeModelPicker = window.RoomModelPicker({title:'프로바이더 · 모델 선�
 }});
 $('home-settings-trigger').append(homeModelPicker.element);
 homeInput.element.querySelector('.ui-chat-footer').insertBefore($('home-settings-trigger'),$('start'));
-roomModelPicker = window.RoomModelPicker({title:'코디네이터 모델',getModels:()=>state.connection.models||[],getValue:()=>state.runs.get(state.selected)||{},onError:toast,onChange:async value=>{
+roomModelPicker = window.RoomModelPicker({title:'코디네이터 모델',compact:true,getModels:()=>state.connection.models||[],getValue:()=>state.runs.get(state.selected)||{},onError:toast,onChange:async value=>{
   const run=state.runs.get(state.selected);if(!run)throw new Error('작업실을 선택해주세요.');
   const updated=await request('run.configure',{runId:run.id,...value});
   const current=state.runs.get(updated.id);if(!current||current.sequence<=updated.sequence)state.runs.set(updated.id,updated);render();
 }});
-$('room-chat-actions').prepend(roomModelPicker.element);
+roomInput.element.querySelector('.ui-chat-footer').insertBefore(roomModelPicker.element, $('message-send'));
 $('home-link').onclick = () => showPage('home');
 $('room-start-new').onclick = () => showPage('home');
 $('workspace-link').onclick = () => showPage('workspace');
@@ -321,14 +328,14 @@ $('message-form').onsubmit = async event => {
   sendingOpinion = true; roomInput.setBusy(true); $('message-delivery').textContent = '코디네이터에게 전달 중…';
   let payload;
   try { payload = await roomInput.snapshot(); } catch (error) { sendingOpinion = false; roomInput.setBusy(false); toast(error); return; }
-  const body = payload.text.trim(), attachmentIds = payload.attachments.map(item => item.id);
-  const fingerprint = JSON.stringify([body, attachmentIds]);
-  if (!opinionOperation || opinionOperation.runId !== runId || opinionOperation.fingerprint !== fingerprint) opinionOperation = { runId, fingerprint, id: crypto.randomUUID() };
-  request('run.message', { runId, target: 'coordinator', body, attachments: attachmentIds, clientOperationId: opinionOperation.id }).then(message => {
+  try {
+    const run = state.runs.get(runId);
+    messageQueue.enqueue(runId, payload);
     roomInput.clearSubmitted(payload);
-    opinionOperation = null;
-    if (state.selected === runId) $('message-delivery').textContent = message.delivery === 'continued' ? '같은 작업실에서 대화를 이어갑니다.' : message.delivery === 'steered' ? '진행 중인 턴에 의견을 전달했습니다.' : '접수했습니다. 코디네이터 수신함에서 확인합니다.';
-  }).catch(error => { if (state.selected === runId) $('message-delivery').textContent = '전달하지 못했습니다. 입력은 유지됩니다.'; toast(error); }).finally(() => { sendingOpinion = false; roomInput.setBusy(false); render(); });
+    if (state.selected === runId) $('message-delivery').textContent = '전송 대기에 추가했습니다. 완료 후 순서대로 전달합니다.';
+    messageQueue.update(run);
+  } catch (error) { toast(error); }
+  finally { sendingOpinion = false; roomInput.setBusy(false); render(); }
 };
 
 window.room.subscribe(event => {

@@ -20,10 +20,6 @@
 .room-header-actions { display: flex; align-items: center; gap: 12px; flex-shrink: 0; }
 .room-layout { display: grid; grid-template-columns: minmax(0, 1fr) 280px; gap: clamp(20px, 3vw, 44px); flex: 1; min-height: 0; }
 .coordinator-conversation { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
-.coordinator-heading { display: flex; align-items: center; gap: 12px; padding: 0 4px 18px; flex-shrink: 0; }
-.coordinator-avatar { display: grid; place-items: center; width: 36px; height: 36px; border-radius: 50%; background: var(--surface); color: var(--accent); font-size: 13px; }
-.coordinator-heading h2 { margin: 0 0 5px; font-size: 14px; font-weight: 550; }
-.coordinator-heading > div > span { color: var(--muted); font-size: 11px; }
 #room-chat-actions { margin-left: auto; }
 #room-chat-actions .ui-button { font-size: 11px; }
 .conversation-scroll { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; padding: 14px 12px 24px 4px; }
@@ -31,7 +27,22 @@
 .room-chat-message { max-width: 90%; min-width: 0; }
 .room-chat-author { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-bottom: 10px; font-size: 11px; color: var(--muted); }
 .room-chat-body { color: var(--text); font-size: 14px; line-height: 1.95; white-space: pre-wrap; overflow-wrap: anywhere; }
-.room-chat-message.is-user { justify-self: end; width: fit-content; padding: 14px 18px; background: var(--surface); border-radius: 18px; }
+.room-chat-message.is-user { justify-self: end; width: fit-content; min-width: min(240px, 90%); padding: 14px 18px; background: var(--surface); border-radius: 18px; }
+.room-chat-avatar { width: 28px; height: 28px; flex: 0 0 28px; display: inline-grid; place-items: center; border-radius: 50%; background: var(--surface); color: var(--muted); }
+.room-chat-avatar .ui-icon { width: 16px; height: 16px; }
+.room-chat-message.is-user .room-chat-avatar { background: var(--panel); }
+.room-chat-message.is-agent { width: 100%; max-width: 100%; padding: 16px 18px; border: 1px solid var(--line); border-radius: 14px; background: transparent; }
+.room-chat-message.is-agent .room-chat-avatar { background: transparent; }
+.room-message-queue { flex: 0 0 auto; max-height: 230px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; margin-bottom: 10px; }
+.room-queue-heading { display: flex; align-items: center; gap: 7px; padding: 5px 2px 8px; color: var(--muted); font-size: 11px; }
+.room-queue-heading .ui-icon { width: 15px; height: 15px; }
+.room-queue-item { display: grid; grid-template-columns: 22px minmax(0, 1fr) auto; align-items: center; gap: 4px; padding: 5px 7px; border: 1px solid var(--line); border-radius: 10px; margin-bottom: 5px; }
+.room-queue-order { color: var(--subtle); font-size: 10px; text-align: center; cursor: grab; }
+.room-queue-item .room-queue-preview { display: block; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; padding: 6px; text-align: left; font-size: 12px; }
+.room-queue-actions { display: flex; align-items: center; gap: 1px; }
+.room-queue-actions .ui-button { padding: 4px; min-height: 26px; }
+.room-queue-actions .ui-icon { width: 15px; height: 15px; }
+.room-queue-note { grid-column: 2 / -1; color: var(--subtle); font-size: 10px; line-height: 1.6; overflow-wrap: anywhere; }
 .room-chat-message.is-user .room-chat-body { font-size: 13px; }
 .room-chat-progress, .room-delivery { color: var(--subtle); font-size: 10px; line-height: 1.8; }
 #message-delivery { font-size: 10px; color: var(--muted); }

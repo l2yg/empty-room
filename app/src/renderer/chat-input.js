@@ -94,6 +94,7 @@
     const feedback = status || U.node('span', 'ui-chat-feedback'); feedback.setAttribute('role', 'status');
     feedback.classList.add('ui-chat-feedback');
     let draft = { text: textarea.value, attachments: [], pending: 0 }, busy = false, disabled = false, traySignature = '';
+    let attachmentFeedback = null, previousFeedback = feedback.textContent;
     function resize() { textarea.style.height = '0px'; textarea.style.height = Math.min(220, Math.max(64, textarea.scrollHeight)) + 'px'; }
     function refresh() {
       const signature = JSON.stringify([draft.attachments.map(item => [item.id, item.thumbnail]), busy, disabled]);
@@ -106,7 +107,14 @@
       textarea.disabled = disabled;
       attach.disabled = disabled || busy;
       root.dataset.busy = String(busy || !!draft.pending);
-      if (draft.pending) feedback.textContent = '첨부를 준비하고 있습니다…';
+      const notice = draft.pending ? '첨부를 준비하고 있습니다…' : draft.attachments.length ? '첨부 ' + draft.attachments.length + '개 준비됨' : null;
+      if (notice !== null) {
+        if (feedback.textContent !== attachmentFeedback) previousFeedback = feedback.textContent;
+        feedback.textContent = notice; attachmentFeedback = notice;
+      } else if (attachmentFeedback !== null) {
+        if (feedback.textContent === attachmentFeedback) feedback.textContent = previousFeedback;
+        attachmentFeedback = null;
+      }
     }
     function add(items, target = draft) {
       for (const item of items) {
@@ -121,7 +129,7 @@
       refresh();
       try { const result = await job(); add(Array.isArray(result) ? result : [result], target); }
       catch (error) { U.toast({ title: error.message || String(error), variant: 'error' }); }
-      finally { target.pending--; if (target === draft) { feedback.textContent = target.attachments.length ? '첨부 ' + target.attachments.length + '개 준비됨' : ''; refresh(); } }
+      finally { target.pending--; if (target === draft) refresh(); }
     }
     root.addEventListener('room:add-attachment',event=>work(()=>Promise.resolve([event.detail])));
     const attach = U.button({ label:'파일 첨부',icon:'add',variant:'ghost',size:'icon',onClick:()=>work(()=>window.room.attachments('choose')) });

@@ -1,6 +1,6 @@
 window.RoomUI = (() => {
   let sequence = 0;
-  const icons = ['add', 'close', 'check', 'expand_more', 'search', 'info', 'error', 'warning', 'terminal', 'folder', 'content_copy', 'settings', 'arrow_forward', 'refresh', 'dark_mode', 'light_mode', 'groups', 'openai'];
+  const icons = ['add', 'close', 'check', 'expand_more', 'search', 'info', 'error', 'warning', 'terminal', 'folder', 'content_copy', 'settings', 'arrow_forward', 'refresh', 'dark_mode', 'light_mode', 'groups', 'person', 'openai'];
   const positions = ['top-left', 'top-center', 'top-right', 'bottom-left', 'bottom-center', 'bottom-right'];
   function motion(element, keyframes, speed = 'normal') {
     if (!element.isConnected || matchMedia('(prefers-reduced-motion: reduce)').matches) return Promise.resolve();

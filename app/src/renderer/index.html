@@ -74,8 +74,9 @@
       <div id="room-empty" class="room-empty"><h2>아직 선택한 작업이 없어요</h2><p>메인에서 새 작업을 시작하거나 최근 작업을 선택하세요.</p><button id="room-start-new" class="ui-button ui-button-primary">새 작업 시작</button></div>
       <div id="room-layout" class="room-layout" hidden>
         <section class="coordinator-conversation" aria-label="코디네이터와 대화">
-          <header class="coordinator-heading"><span class="coordinator-avatar">C</span><div><h2>코디네이터</h2><span id="coordinator-status">작업을 살펴보고 있어요</span></div><div id="room-chat-actions"></div></header>
+          <div id="room-chat-actions"></div>
           <div id="conversation-scroll" class="conversation-scroll"><div id="coordinator-chat" class="coordinator-chat" role="log" aria-label="코디네이터 대화"></div><section id="approval-panel" class="approval-panel" aria-label="확인 요청" hidden></section></div>
+          <section id="message-queue" class="room-message-queue" aria-label="전송 대기 요청" hidden></section>
           <form id="message-form" class="room-message-form"><label class="sr-only" for="message-body">코디네이터에게 의견 보내기</label><textarea id="message-body" class="ui-input" rows="2" maxlength="16000" placeholder="진행 중에도 의견이나 방향을 알려주세요. 기존 작업에 이어 전달됩니다."></textarea><div><span id="message-delivery" role="status">Ctrl+Enter로 보내기</span><button id="message-send" type="submit" class="ui-button ui-button-primary ui-size-sm">의견 보내기</button></div></form>
         </section>
         <aside class="room-team" aria-label="워커 목록"><header><h2>함께하는 워커 <span id="worker-count">0 / 8</span></h2><p>워커를 선택하면 원본 CLI를 확인합니다.</p></header><div id="agents" class="room-worker-list"></div></aside>
@@ -125,6 +126,7 @@
   <script src="../../resources/terminal/addon-fit.js"></script>
   <script src="terminal.js"></script>
   <script src="workspace.js"></script>
+  <script src="message-queue.js"></script>
   <script src="worker-setup.js"></script>
   <script src="model-picker.js"></script>
   <script src="renderer.js"></script>

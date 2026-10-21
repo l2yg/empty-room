@@ -18,6 +18,11 @@ class Storage:
                         worker["status"] = "stopped"
                 for approval in run.get("approvals", []):
                     approval["status"] = "cancelled"
+                for message in run.get("messages", []):
+                    if message.get("queueState") in {"queued", "delivered"}:
+                        message["queueState"] = "cancelled"
+                    if message.get("requestState") == "open":
+                        message["requestState"] = "cancelled"
                 self.save(run)
 
     def save(self, run):
