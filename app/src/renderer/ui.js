@@ -18,13 +18,34 @@ window.RoomUI = (() => {
     if (text !== undefined) result.textContent = text;
     return result;
   }
-  function icon(name) {
+  function appearance(element, { variant, glass = {} } = {}) {
+    if (variant !== 'glass') return element;
+    element.classList.add('ui-glass');
+    if (glass.color !== undefined) {
+      if (!/^#[0-9a-f]{6}$/i.test(glass.color)) throw new RangeError('유리 색상은 HEX 형식으로 지정해주세요.');
+      element.style.setProperty('--glass-color', glass.color);
+    }
+    if (glass.opacity !== undefined) {
+      if (!Number.isFinite(glass.opacity) || glass.opacity < 0 || glass.opacity > 1) throw new RangeError('유리 불투명도는 0~1로 지정해주세요.');
+      element.style.setProperty('--glass-opacity', glass.opacity);
+    }
+    if (glass.blur !== undefined) {
+      if (!Number.isFinite(glass.blur) || glass.blur < 0 || glass.blur > 40) throw new RangeError('유리 흐림은 0~40으로 지정해주세요.');
+      element.style.setProperty('--glass-blur', glass.blur + 'px');
+    }
+    if (glass.textColor !== undefined) {
+      if (!/^#[0-9a-f]{6}$/i.test(glass.textColor)) throw new RangeError('유리 문자 색상은 HEX 형식으로 지정해주세요.');
+      element.style.setProperty('--glass-ink', glass.textColor);
+    }
+    return element;
+  }
+  function icon(name, { variant, glass } = {}) {
     if (!icons.includes(name)) throw new Error('알 수 없는 아이콘: ' + name);
     const image = node('span', 'ui-icon ui-icon-' + name);
     image.setAttribute('aria-hidden', 'true');
-    return image;
+    return appearance(image, { variant, glass });
   }
-  function button({ text = '', variant = 'secondary', size = 'md', icon: name, disabled = false, loading = false, onClick, label } = {}) {
+  function button({ text = '', variant = 'secondary', glass, size = 'md', icon: name, disabled = false, loading = false, onClick, label } = {}) {
     const result = node('button', 'ui-button ui-button-' + variant + ' ui-size-' + size);
     result.type = 'button'; result.disabled = disabled || loading;
     if (name) result.append(icon(name));
@@ -32,20 +53,20 @@ window.RoomUI = (() => {
     if (text) result.append(node('span', '', text));
     if (label) { result.setAttribute('aria-label', label); result.title = label; }
     if (onClick) result.onclick = onClick;
-    return result;
+    return appearance(result, { variant, glass });
   }
-  function input({ type = 'text', value = '', placeholder = '', disabled = false, readOnly = false, invalid = false, rows = 3, onChange, min, max, step, accept } = {}) {
+  function input({ variant, glass, type = 'text', value = '', placeholder = '', disabled = false, readOnly = false, invalid = false, rows = 3, resizable = false, onChange, min, max, step, accept } = {}) {
     const result = node(type === 'textarea' ? 'textarea' : 'input', 'ui-input');
     if (type !== 'textarea') result.type = type;
-    else result.rows = rows;
+    else { result.rows = rows; result.dataset.resizable = String(resizable); }
     if (type !== 'file') result.value = value;
     result.placeholder = placeholder; result.disabled = disabled; result.readOnly = readOnly;
     if (invalid) result.setAttribute('aria-invalid', 'true');
     for (const [key, val] of Object.entries({ min, max, step, accept })) if (val !== undefined) result.setAttribute(key, val);
     if (onChange) result.oninput = () => onChange(result.value);
-    return result;
+    return appearance(result, { variant, glass });
   }
-  function field({ label, control, hint, error } = {}) {
+  function field({ variant, glass, label, control, hint, error } = {}) {
     const result = node('div', 'ui-field');
     const id = control.id || 'ui-field-' + ++sequence;
     control.id = id;
@@ -57,24 +78,26 @@ window.RoomUI = (() => {
       if (error) control.setAttribute('aria-invalid', 'true');
       result.append(description);
     }
-    return result;
+    return appearance(result, { variant, glass });
   }
-  function choice({ type = 'checkbox', label, checked = false, disabled = false, indeterminate = false, name, value, onChange } = {}) {
+  function choice({ variant, glass, type = 'checkbox', label, checked = false, disabled = false, indeterminate = false, name, value, onChange } = {}) {
     const result = node('label', 'ui-choice');
     const control = node('input'); control.type = type;
     control.checked = checked; control.disabled = disabled; control.indeterminate = indeterminate;
     if (name) control.name = name;
     if (value !== undefined) control.value = value;
     if (onChange) control.onchange = () => onChange(control.checked, control.value);
-    result.append(control, node('span', '', label));
-    return result;
+    const mark = node('span', 'ui-choice-mark'); mark.setAttribute('aria-hidden', 'true');
+    result.append(control, mark, node('span', '', label));
+    return appearance(result, { variant, glass });
   }
-  function select({ options = [], value, placeholder = '선택하세요', disabled = false, label = '항목 선택', onChange } = {}) {
+  function select({ variant, glass, options = [], value, placeholder = '선택하세요', disabled = false, label = '항목 선택', onChange } = {}) {
     const root = node('div', 'ui-select');
     const trigger = button({ label, disabled }); trigger.classList.add('ui-select-trigger');
     trigger.setAttribute('role', 'combobox'); trigger.setAttribute('aria-haspopup', 'listbox'); trigger.setAttribute('aria-expanded', 'false');
     const caption = node('span'); trigger.append(caption, icon('expand_more'));
     const popup = node('div', 'ui-select-popover'); popup.popover = 'auto';
+    appearance(trigger, { variant, glass }); appearance(popup, { variant, glass });
     popup.id = 'ui-options-' + ++sequence; popup.setAttribute('role', 'listbox'); popup.setAttribute('aria-label', label);
     trigger.setAttribute('aria-controls', popup.id);
     let selected = value, active = -1, buffer = '', typedAt = 0;
@@ -145,8 +168,11 @@ window.RoomUI = (() => {
     root.addEventListener('keydown', event => { if (event.key === 'Escape') close(); });
     return { element: root, get value() { return selected; }, setValue(next) { selected = next; update(); }, close, destroy() { close(); window.removeEventListener('scroll', reposition, true); window.removeEventListener('resize', reposition); observer.disconnect(); root.remove(); } };
   }
-  function modal({ title = '', description = '', content, footer, footerFixed = true, dim = true, closeOnDim = true, closeOnEscape = true, onClose } = {}) {
+  function modal({ variant, glass, title = '', description = '', content, footer, footerFixed = true, dim = true, dimVariant = 'dark', closeOnDim = true, closeOnEscape = true, onClose } = {}) {
+    if (!['dark', 'light'].includes(dimVariant)) throw new RangeError('딤 종류는 dark 또는 light로 지정해주세요.');
     const dialog = node('dialog', 'ui-modal'); dialog.dataset.dim = String(dim);
+    dialog.dataset.dimVariant = dimVariant;
+    appearance(dialog, { variant, glass });
     dialog.dataset.footerFixed = String(footerFixed);
     const headingId = 'ui-modal-' + ++sequence;
     dialog.setAttribute('aria-labelledby', headingId);
@@ -197,7 +223,7 @@ window.RoomUI = (() => {
     }, close };
   }
   const toastRegions = new Map();
-  function toast({ title = '', description = '', variant = 'info', position = 'bottom-right', duration = 4500, action, dismissible = true } = {}) {
+  function toast({ title = '', description = '', variant = 'info', glass, tone = 'info', position = 'bottom-right', duration = 4500, action, dismissible = true } = {}) {
     position = ({ 'center-top': 'top-center', 'center-bottom': 'bottom-center' })[position] || position;
     if (!positions.includes(position)) position = 'bottom-right';
     let region = toastRegions.get(position);
@@ -205,9 +231,11 @@ window.RoomUI = (() => {
       region = node('div', 'ui-toasts'); region.dataset.position = position; region.setAttribute('aria-label', '알림');
       document.body.append(region); toastRegions.set(position, region);
     }
-    const item = node('div', 'ui-toast'); item.dataset.variant = variant;
-    item.setAttribute('role', variant === 'error' ? 'alert' : 'status'); item.setAttribute('aria-atomic', 'true');
-    item.append(icon(({ success: 'check', error: 'error', warning: 'warning' })[variant] || 'info'));
+    const status = variant === 'glass' ? tone : variant;
+    const item = node('div', 'ui-toast'); item.dataset.variant = status; appearance(item, { variant, glass });
+    item.setAttribute('role', status === 'error' ? 'alert' : 'status'); item.setAttribute('aria-atomic', 'true');
+    const statusIcon = node('span', 'ui-toast-status'); statusIcon.setAttribute('aria-hidden', 'true');
+    statusIcon.append(icon(({ success: 'check', error: 'error', warning: 'warning' })[status] || 'info')); item.append(statusIcon);
     const text = node('div', 'ui-toast-copy'); text.append(node('strong', '', title));
     if (description) text.append(node('p', '', description));
     item.append(text);
@@ -221,8 +249,14 @@ window.RoomUI = (() => {
       await motion(item, [{ opacity: 1, transform: 'translateY(0) scale(1)' }, { opacity: 0, transform: 'translateY(6px) scale(.97)' }], 'fast');
       item.remove();
     };
-    if (action) item.append(button({ text: action.label, variant: 'ghost', onClick: () => { action.onClick?.(); dismiss(); } }));
-    if (dismissible) item.append(button({ icon: 'close', size: 'icon', variant: 'ghost', label: '알림 닫기', onClick: dismiss }));
+    if (action) {
+      const actionButton = button({ text: action.label, variant: 'outline', size: 'sm', onClick: () => { action.onClick?.(); dismiss(); } });
+      actionButton.classList.add('ui-toast-action'); item.append(actionButton);
+    }
+    if (dismissible) {
+      const closeButton = button({ icon: 'close', size: 'icon', variant: 'ghost', label: '알림 닫기', onClick: dismiss });
+      closeButton.classList.add('ui-toast-close'); item.append(closeButton);
+    }
     const pause = () => { clearTimeout(timer); remaining = Math.max(0, remaining - (Date.now() - started)); };
     const resume = () => { clearTimeout(timer); if (!dismissing && duration > 0 && !item.matches(':hover') && !item.contains(document.activeElement)) { started = Date.now(); timer = setTimeout(dismiss, remaining); } };
     item.onmouseenter = pause; item.onmouseleave = resume; item.onfocusin = pause; item.onfocusout = () => queueMicrotask(resume);
@@ -232,18 +266,22 @@ window.RoomUI = (() => {
     while (visible.length > 4) visible.shift().dispatchEvent(new Event('room:dismiss'));
     return { element: item, dismiss };
   }
-  function container({ title, description, children = [], variant = 'default' } = {}) {
+  function container({ title, description, children = [], variant = 'default', glass } = {}) {
     const result = node('section', 'ui-container ui-container-' + variant);
     if (title) result.append(node('h3', '', title));
     if (description) result.append(node('p', 'ui-hint', description));
-    result.append(...children); return result;
+    result.append(...children); return appearance(result, { variant, glass });
   }
-  function layout({ children = [], direction = 'row', columns = 2, gap = 'md' } = {}) {
+  function badge({ text = '', status = 'pending', variant, glass } = {}) {
+    const result = node('span', 'badge', text); result.dataset.status = status;
+    return appearance(result, { variant, glass });
+  }
+  function layout({ variant, glass, children = [], direction = 'row', columns = 2, gap = 'md' } = {}) {
     const result = node('div', 'ui-layout ui-layout-' + direction + ' ui-gap-' + gap);
     if (direction === 'grid') result.dataset.columns = String(columns);
-    result.append(...children); return result;
+    result.append(...children); return appearance(result, { variant, glass });
   }
-  function list({ items = [], onSelect } = {}) {
+  function list({ variant, glass, items = [], onSelect } = {}) {
     const result = node('ul', 'ui-list');
     items.forEach(item => {
       const li = node('li');
@@ -255,9 +293,9 @@ window.RoomUI = (() => {
       li.append(row); result.append(li);
     });
     if (!items.length) result.append(node('li', 'ui-empty', '표시할 항목이 없습니다.'));
-    return result;
+    return appearance(result, { variant, glass });
   }
-  function table({ caption = '작업 목록', columns = [], rows = [], emptyText = '표시할 데이터가 없습니다.' } = {}) {
+  function table({ variant, glass, caption = '작업 목록', columns = [], rows = [], emptyText = '표시할 데이터가 없습니다.' } = {}) {
     const wrap = node('div', 'ui-table-scroll'); const result = node('table', 'ui-table');
     result.append(node('caption', 'sr-only', caption));
     const head = node('thead'), tr = node('tr');
@@ -265,9 +303,9 @@ window.RoomUI = (() => {
     const body = node('tbody');
     rows.forEach(row => { const line = node('tr'); columns.forEach(column => { const cell = node('td'); const value = column.render ? column.render(row[column.key], row) : row[column.key]; cell.append(value instanceof Node ? value : document.createTextNode(String(value ?? ''))); line.append(cell); }); body.append(line); });
     if (!rows.length) { const line = node('tr'), cell = node('td', 'ui-empty', emptyText); cell.colSpan = Math.max(1, columns.length); line.append(cell); body.append(line); }
-    result.append(head, body); wrap.append(result); return wrap;
+    result.append(head, body); wrap.append(result); return appearance(wrap, { variant, glass });
   }
-  function tabs({ items = [], value, label = '탭 선택', onChange } = {}) {
+  function tabs({ variant, glass, items = [], value, label = '탭 선택', onChange } = {}) {
     const root = node('div', 'ui-tabs'), bar = node('div', 'ui-tabbar'); bar.setAttribute('role', 'tablist'); bar.setAttribute('aria-label', label);
     const base = 'ui-tabs-' + ++sequence, selected = value || items.find(item => !item.disabled)?.value;
     const panels = [], buttons = [];
@@ -300,14 +338,14 @@ window.RoomUI = (() => {
     root.append(bar, ...panels);
     const index = items.findIndex(item => item.value === selected && !item.disabled);
     if (index >= 0) activate(index);
-    return root;
+    return appearance(root, { variant, glass });
   }
-  function cli({ title = 'Agent terminal', lines = [], status = '읽기 전용 미리보기' } = {}) {
+  function cli({ variant, glass, title = 'Agent terminal', lines = [], status = '읽기 전용 미리보기' } = {}) {
     const root = node('section', 'ui-cli'); const header = node('header');
     header.append(icon('terminal'), node('strong', '', title), node('span', 'ui-hint', status));
     const output = node('pre', 'ui-cli-output'); output.tabIndex = 0; output.setAttribute('aria-label', title + ' 출력');
-    output.textContent = lines.join('\n'); root.append(header, output);
+    output.textContent = lines.join('\n'); root.append(header, output); appearance(root, { variant, glass });
     return { element: root, append(text) { output.append(document.createTextNode(text)); output.scrollTop = output.scrollHeight; }, clear() { output.textContent = ''; } };
   }
-  return { node, icon, icons, positions, motion, button, input, field, choice, select, modal, toast, container, layout, list, table, tabs, cli };
+  return { node, appearance, icon, icons, positions, motion, button, input, field, choice, select, modal, toast, container, badge, layout, list, table, tabs, cli };
 })();

@@ -5,14 +5,20 @@ window.RoomShowcase = container => {
   const title = U.node('h1', '', '작업실의 도구들'); title.id = 'components-title';
   intro.append(title, U.node('p', 'muted', '같은 규칙으로 만들어진 작은 요소들. 눌러보고, 입력하고, 상태를 바꿔보세요.'));
   const navigation = U.node('div', 'showcase-nav');
-  container.replaceChildren(intro, navigation);
+  const standard = U.node('div'); standard.append(navigation);
+  const glass = window.RoomGlassShowcase();
+  const views = U.tabs({ label: '컴포넌트 스타일', value: 'standard', items: [
+    { value: 'standard', label: '기본 컴포넌트', content: standard },
+    { value: 'glass', label: '유리 UI', content: glass }
+  ], onChange: () => container.querySelectorAll('[popover]:popover-open').forEach(popup => popup.hidePopover()) });
+  container.replaceChildren(intro, views);
   function section(id, title, description, props) {
     const root = U.node('section', 'catalog-section showcase-section'); root.id = 'showcase-' + id;
     const heading = U.node('div', 'catalog-heading'); heading.append(U.node('h2', '', title), U.node('p', 'muted', description));
     root.append(heading, U.node('code', 'showcase-props', props));
     const link = U.node('a', '', title.split(' · ')[1] || title); link.href = '#' + root.id;
     link.onclick = event => { event.preventDefault(); root.scrollIntoView({ behavior: 'instant', block: 'start' }); };
-    navigation.append(link); container.append(root); return root;
+    navigation.append(link); standard.append(root); return root;
   }
   function row(...children) { return U.layout({ children, gap: 'sm' }); }
   function grid(...children) { return U.layout({ direction: 'grid', children, gap: 'lg' }); }
@@ -49,16 +55,17 @@ window.RoomShowcase = container => {
   const choices = section('choices', '04 · 체크박스 / 라디오', '체크·혼합·비활성 상태와 키보드 선택을 지원합니다.', 'choice({ type: checkbox | radio, label, checked, indeterminate, disabled, name, value, onChange })');
   choices.append(grid(U.container({ title: '체크박스', children: [U.layout({ direction: 'column', gap: 'sm', children: [U.choice({ label: '파일 수정 허용', checked: true }), U.choice({ label: '선택 안 됨' }), U.choice({ label: '일부 선택', indeterminate: true }), U.choice({ label: '변경 불가', checked: true, disabled: true })] })] }), U.container({ title: '실행 방식', children: [U.layout({ direction: 'column', gap: 'sm', children: [U.choice({ type: 'radio', name: 'preview-mode', value: 'read', label: '읽기 전용', checked: true }), U.choice({ type: 'radio', name: 'preview-mode', value: 'write', label: '파일 수정 허용' }), U.choice({ type: 'radio', name: 'preview-mode', value: 'later', label: '사용할 수 없음', disabled: true })] })] })));
 
-  const modals = section('modals', '05 · 모달', '헤더는 항상 고정하고 하단 버튼 영역은 고정 여부를 선택합니다. 콘텐츠에서 딤으로 드래그해도 닫히지 않습니다.', 'modal({ title, description, content, footer, footerFixed = true, dim = true, closeOnDim = true, closeOnEscape = true, onClose }) → { element, open, close }');
-  let dim = true, closeOnDim = true, closeOnEscape = true, footerFixed = true, longContent = false;
+  const modals = section('modals', '05 · 모달', '헤더는 항상 고정하고 하단 버튼 영역은 고정 여부를 선택합니다. 콘텐츠에서 딤으로 드래그해도 닫히지 않습니다.', 'modal({ title, description, content, footer, footerFixed = true, dim = true, dimVariant = dark | light, closeOnDim = true, closeOnEscape = true, onClose }) → { element, open, close }');
+  let dim = true, dimVariant = 'dark', closeOnDim = true, closeOnEscape = true, footerFixed = true, longContent = false;
   const closed = U.node('p', 'ui-hint', '모달을 열어 옵션을 확인하세요.');
   modals.append(row(U.choice({ label: '딤 표시', checked: true, onChange: value => { dim = value; } }), U.choice({ label: '딤에서 닫기', checked: true, onChange: value => { closeOnDim = value; } }), U.choice({ label: 'Escape로 닫기', checked: true, onChange: value => { closeOnEscape = value; } })));
   modals.append(row(U.choice({ label: '하단 버튼 고정', checked: true, onChange: value => { footerFixed = value; } }), U.choice({ label: '긴 본문 보기', onChange: value => { longContent = value; } })));
+  modals.append(row(U.choice({ type: 'radio', name: 'modal-dim-variant', label: '검정 딤', checked: true, onChange: () => { dimVariant = 'dark'; } }), U.choice({ type: 'radio', name: 'modal-dim-variant', label: '화이트 딤', onChange: () => { dimVariant = 'light'; } })));
   const open = U.button({ text: '모달 열기', variant: 'primary', icon: 'add', onClick: () => {
     const content = U.layout({ direction: 'column', children: [U.field({ label: '작업 이름', control: U.input({ placeholder: '새 작업' }) }), U.node('p', 'ui-hint', '이 문장을 드래그해서 모달 바깥에서 마우스를 놓아보세요. 모달이 유지됩니다. 딤에서 누르고 딤에서 놓을 때만 닫힙니다.')] });
     if (longContent) for (let index = 1; index <= 10; index++) content.append(U.field({ label: '추가 항목 ' + index, control: U.input({ placeholder: '스크롤하며 헤더와 하단 고정 여부를 확인하세요.' }) }));
     const footer = row(U.button({ text: '취소', onClick: () => modal.close() }), U.button({ text: '확인', variant: 'primary', onClick: () => modal.close() }));
-    const modal = U.modal({ title: '새 작업 만들기', description: '모든 예시는 로컬 미리보기입니다.', dim, closeOnDim, closeOnEscape, footerFixed, content, footer, onClose: () => { closed.textContent = '모달이 닫혔습니다. 초점이 열기 버튼으로 돌아옵니다.'; } });
+    const modal = U.modal({ title: '새 작업 만들기', description: '모든 예시는 로컬 미리보기입니다.', dim, dimVariant, closeOnDim, closeOnEscape, footerFixed, content, footer, onClose: () => { closed.textContent = '모달이 닫혔습니다. 초점이 열기 버튼으로 돌아옵니다.'; } });
     modal.open();
   } });
   modals.append(open, closed);

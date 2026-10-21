@@ -14,11 +14,12 @@
       else if (item.bottom > bottom) list.scrollTop += item.bottom - bottom;
     });
   }
-  function popup({ label, disabled, placeholder, width = 300, onOpen }) {
+  function popup({ variant, glass, label, disabled, placeholder, width = 300, onOpen }) {
     const element = U.node('div', 'ui-picker');
     const trigger = U.button({ disabled, label }); trigger.classList.add('ui-select-trigger');
     const caption = U.node('span', '', placeholder); trigger.append(caption, U.icon('expand_more'));
     const panel = U.node('div', 'ui-picker-popover'); panel.popover = 'auto'; panel.id = 'ui-picker-' + ++sequence;
+    U.appearance(trigger, { variant, glass }); U.appearance(panel, { variant, glass });
     panel.setAttribute('role', 'dialog'); panel.setAttribute('aria-label', label);
     trigger.setAttribute('aria-haspopup', 'dialog'); trigger.setAttribute('aria-controls', panel.id); trigger.setAttribute('aria-expanded', 'false');
     function place() {
@@ -61,7 +62,7 @@
     const date = localDate(year, month - 1, day);
     return year > 0 && dateKey(date) === value ? date : null;
   }
-  function datePicker({ mode = 'single', value = '', min = '', max = '', disabled = false, placeholder = '날짜 선택', label = '날짜 선택', clearable = true, onChange } = {}) {
+  function datePicker({ variant, glass, mode = 'single', value = '', min = '', max = '', disabled = false, placeholder = '날짜 선택', label = '날짜 선택', clearable = true, onChange } = {}) {
     if (!['single', 'range'].includes(mode)) throw new RangeError('날짜 선택 모드를 확인해주세요.');
     const range = mode === 'range';
     if ((min && !parseDate(min)) || (max && !parseDate(max)) || (min && max && min > max)) throw new RangeError('날짜 범위를 확인해주세요.');
@@ -78,7 +79,7 @@
     const clamp = key => min && key < min ? min : max && key > max ? max : key;
     cursor = clamp(cursor);
     let month = parseDate(cursor);
-    const view = popup({ label, disabled, placeholder, onOpen() { pendingStart = ''; preview = ''; cursor = selectedStart() || clamp(dateKey(new Date())); month = parseDate(cursor); render(); } });
+    const view = popup({ variant, glass, label, disabled, placeholder, onOpen() { pendingStart = ''; preview = ''; cursor = selectedStart() || clamp(dateKey(new Date())); month = parseDate(cursor); render(); } });
     function update() {
       view.caption.textContent = selectedStart() ? range ? selected.start.replaceAll('-', '.') + ' – ' + selected.end.replaceAll('-', '.') : selected.replaceAll('-', '.') : placeholder;
       view.trigger.dataset.placeholder = String(!selectedStart());
@@ -163,7 +164,7 @@
   }
   function timeNumber(value) { return /^([01]\d|2[0-3]):[0-5]\d$/.test(value) ? Number(value.slice(0, 2)) * 60 + Number(value.slice(3)) : null; }
   const timeKey = value => pad(Math.floor(value / 60)) + ':' + pad(value % 60);
-  function timePicker({ value = '', min = '00:00', max = '23:59', minuteStep = 5, disabled = false, placeholder = '시간 선택', label = '시간 선택', clearable = true, onChange } = {}) {
+  function timePicker({ variant, glass, value = '', min = '00:00', max = '23:59', minuteStep = 5, disabled = false, placeholder = '시간 선택', label = '시간 선택', clearable = true, onChange } = {}) {
     const lower = timeNumber(min), upper = timeNumber(max);
     if (lower === null || upper === null || lower > upper || !Number.isInteger(minuteStep) || minuteStep < 1 || minuteStep > 30 || 60 % minuteStep !== 0) throw new RangeError('시간 범위와 분 간격을 확인해주세요.');
     const available = Array.from({ length: 1440 / minuteStep }, (_, index) => index * minuteStep).filter(time => time >= lower && time <= upper);
@@ -171,7 +172,7 @@
     const allowed = next => available.includes(timeNumber(next));
     if (value && !allowed(value)) throw new RangeError('선택 시간이 범위 또는 분 간격과 맞지 않습니다.');
     let selected = value, draft = timeNumber(value) ?? available[0];
-    const view = popup({ label, disabled, placeholder, width: 280, onOpen() { draft = timeNumber(selected) ?? available[0]; render(); } });
+    const view = popup({ variant, glass, label, disabled, placeholder, width: 280, onOpen() { draft = timeNumber(selected) ?? available[0]; render(); } });
     function update() { view.caption.textContent = selected || placeholder; view.trigger.dataset.placeholder = String(!selected); }
     function choose(next) { selected = next; update(); view.close(true); onChange?.(next); }
     function render(focusType, focusValue) {
