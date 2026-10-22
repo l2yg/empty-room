@@ -1,6 +1,6 @@
 window.RoomUI = (() => {
   let sequence = 0;
-  const icons = ['add', 'close', 'check', 'expand_more', 'search', 'info', 'error', 'warning', 'terminal', 'folder', 'content_copy', 'settings', 'arrow_forward', 'refresh', 'dark_mode', 'light_mode', 'groups', 'person', 'openai'];
+  const icons = ['add', 'close', 'check', 'expand_more', 'search', 'info', 'error', 'warning', 'terminal', 'folder', 'content_copy', 'settings', 'arrow_forward', 'refresh', 'dark_mode', 'light_mode', 'groups', 'person', 'openai', 'lock'];
   const positions = ['top-left', 'top-center', 'top-right', 'bottom-left', 'bottom-center', 'bottom-right'];
   function motion(element, keyframes, speed = 'normal') {
     if (!element.isConnected || matchMedia('(prefers-reduced-motion: reduce)').matches) return Promise.resolve();
@@ -17,6 +17,17 @@ window.RoomUI = (() => {
     if (className) result.className = className;
     if (text !== undefined) result.textContent = text;
     return result;
+  }
+  function loading({ text = '불러오는 중…', compact = false } = {}) {
+    const root = node(compact ? 'span' : 'div', 'ui-loading' + (compact ? ' is-compact' : ''));
+    root.setAttribute('role', 'status'); root.setAttribute('aria-live', 'polite');
+    const heading = node('span', 'ui-loading-heading'), spinner = node('span', 'ui-spinner');
+    spinner.setAttribute('aria-hidden', 'true'); heading.append(spinner, node('span', '', text)); root.append(heading);
+    if (!compact) {
+      const lines = node('div', 'ui-loading-lines'); lines.setAttribute('aria-hidden', 'true');
+      lines.append(node('span'), node('span'), node('span')); root.append(lines);
+    }
+    return root;
   }
   function appearance(element, { variant, glass = {} } = {}) {
     if (variant !== 'glass') return element;
@@ -187,7 +198,7 @@ window.RoomUI = (() => {
     root.addEventListener('keydown', event => { if (event.key === 'Escape') close(); });
     return { element: root, get value() { return selected; }, setValue(next) { selected = next; update(); }, close, destroy() { close(); window.removeEventListener('scroll', reposition, true); window.removeEventListener('resize', reposition); observer.disconnect(); root.remove(); } };
   }
-  function modal({ variant, glass, title = '', description = '', content, footer, footerFixed = true, dim = true, dimVariant = 'dark', closeOnDim = true, closeOnEscape = true, onClose } = {}) {
+  function modal({ variant, glass, title = '', description = '', content, footer, footerFixed = true, dim = true, dimVariant = 'dark', closeOnDim = true, closeOnEscape = true, clickOnly = false, onClose } = {}) {
     if (!['dark', 'light'].includes(dimVariant)) throw new RangeError('딤 종류는 dark 또는 light로 지정해주세요.');
     const dialog = node('dialog', 'ui-modal'); dialog.dataset.dim = String(dim);
     dialog.dataset.dimVariant = dimVariant;
@@ -225,7 +236,15 @@ window.RoomUI = (() => {
       if (closeOnDim && dismiss) close();
     });
     dialog.addEventListener('pointercancel', () => { down = null; });
-    dialog.addEventListener('cancel', event => { event.preventDefault(); if (closeOnEscape) close(); });
+    dialog.addEventListener('cancel', event => { event.preventDefault(); if (closeOnEscape && !clickOnly) close(); });
+    if (clickOnly) {
+      const blockActivation = event => {
+        if (['Enter',' ','Escape'].includes(event.key)) { event.preventDefault(); event.stopImmediatePropagation(); }
+      };
+      dialog.addEventListener('keydown', blockActivation, true);
+      dialog.addEventListener('keyup', blockActivation, true);
+      dialog.addEventListener('click', event => { if (event.detail === 0) { event.preventDefault(); event.stopImmediatePropagation(); } }, true);
+    }
     dialog.addEventListener('close', () => {
       down = null; dialog.remove();
       if (!document.querySelector('.ui-modal[open]')) document.documentElement.style.removeProperty('--ui-scrollbar-gap');
@@ -243,7 +262,7 @@ window.RoomUI = (() => {
       document.dispatchEvent(new Event('room:modal-change'));
     }, close };
   }
-  function messageDialog({ title = '알림', message = '', confirmText = '확인', cancelText = '취소', variant, glass } = {}, question = false) {
+  function messageDialog({ title = '알림', message = '', confirmText = '확인', cancelText = '취소', variant, glass, clickOnly = false } = {}, question = false) {
     return new Promise(resolve => {
       let accepted = false;
       const footer = node('div', 'ui-dialog-actions');
@@ -252,7 +271,7 @@ window.RoomUI = (() => {
       if (question) { cancel.autofocus = true; footer.append(cancel); } else accept.autofocus = true;
       footer.append(accept);
       const content = node('p', 'ui-dialog-message', message);
-      const dialog = modal({ title, content, footer, variant, glass, closeOnDim: false, onClose: () => resolve(question ? accepted : undefined) });
+      const dialog = modal({ title, content, footer, variant, glass, clickOnly, closeOnDim: false, closeOnEscape: !clickOnly, onClose: () => resolve(question ? accepted : undefined) });
       dialog.element.setAttribute('role', 'alertdialog'); content.id = 'ui-dialog-message-' + ++sequence;
       dialog.element.setAttribute('aria-describedby', content.id); dialog.open();
     });
@@ -392,6 +411,70 @@ window.RoomUI = (() => {
     appearance(root, { variant, glass });
     return { element: root, get open() { return root.open; }, setOpen(value) { if (!disabled) root.open = !!value; } };
   }
+  function cliCard({ title = 'CLI', locked = true, disabled = false, empty = false, interrupted = false, working = false, workingColor = null, workingHighlightColor = '#fff1d6', workingHighlightSize = 160, workingDuration = 4, onChange, onWheel } = {}) {
+    const element = node('section', 'ui-cli-card'), header = node('header', 'ui-cli-card-header');
+    const state = node('span', 'ui-cli-card-state'); state.setAttribute('role', 'status');
+    const footer = node('div', 'ui-cli-card-footer'), inputState = button({text:'수동 작성 잠금',variant:'ghost',onClick:()=>{if(locked)unlock();else setLocked(true);}});
+    inputState.classList.add('ui-cli-card-input-state'); footer.append(inputState);
+    const viewport = node('div', 'ui-cli-card-viewport'), host = node('div', 'ui-cli-card-host');
+    const cover = node('div', 'ui-cli-card-cover'); cover.tabIndex = 0; cover.setAttribute('role', 'button');
+    let asking = false;
+    const lock = button({text:'잠금',icon:'lock',size:'sm',variant:'ghost',onClick:()=>setLocked(true)});
+    header.append(icon('terminal'), node('strong', '', title), state, lock);
+    const body = node('div', 'ui-cli-card-body');
+    viewport.append(host, cover); body.append(viewport, footer); element.append(header, body);
+    function render() {
+      state.textContent = disabled ? '종료됨 · 수동 작성 불가' : interrupted ? '중단 · CLI 유지' : working ? '작업 중' : '';
+      state.hidden = empty || (!disabled && !interrupted && !working);
+      element.dataset.working = String(working && !disabled && !interrupted && !empty);
+      footer.hidden = empty || disabled;
+      inputState.textContent = locked ? '수동 작성 잠금' : '수동 작성';
+      inputState.title = locked ? '클릭하여 수동 작성 잠금 해제' : '클릭하여 수동 작성 잠금';
+      cover.hidden = empty || !locked || disabled;
+      cover.setAttribute('aria-label', '수동 작성 잠금 해제');
+      cover.title = '클릭하여 수동 작성 잠금 해제';
+      lock.hidden = empty || locked || disabled;
+      host.inert = locked && !disabled;
+      element.dataset.locked = String(locked);
+    }
+    function setLocked(value) { locked = !!value; render(); onChange?.(!locked && !disabled); }
+    function setWorkingColor(value) {
+      if (value == null) { element.style.removeProperty('--cli-working-color'); return; }
+      if (typeof value !== 'string' || !CSS.supports('color',value)) throw new RangeError('작업 중 테두리에 사용할 색상을 지정해주세요.');
+      element.style.setProperty('--cli-working-color',value);
+    }
+    function setWorkingHighlightColor(value) {
+      if (typeof value !== 'string' || !CSS.supports('color',value)) throw new RangeError('이동 하이라이트에 사용할 색상을 지정해주세요.');
+      element.style.setProperty('--cli-working-highlight-color',value);
+    }
+    function setWorkingAnimation({highlightSize = workingHighlightSize, duration = workingDuration} = {}) {
+      if (!Number.isFinite(highlightSize) || highlightSize < 30 || highlightSize > 300 || !Number.isFinite(duration) || duration < 1 || duration > 30) throw new RangeError('하이라이트 범위는 30~300도, 주기는 1~30초입니다.');
+      workingHighlightSize = highlightSize; workingDuration = duration;
+      element.style.setProperty('--cli-highlight-size',highlightSize+'deg');
+      element.style.setProperty('--cli-highlight-duration',duration+'s');
+    }
+    async function unlock() {
+      if (asking || disabled || !locked) return;
+      asking = true;
+      try {
+        const accepted = await confirm({title:'CLI에 직접 작성할까요?',message:'직접 입력한 내용은 CLI에 바로 전달됩니다. 실행 중인 작업에 영향을 줄 수 있습니다.',confirmText:'네',cancelText:'아니요',clickOnly:true});
+        if (accepted && !disabled && element.isConnected) setLocked(false);
+      } finally { asking = false; }
+    }
+    cover.onclick = event => { event.preventDefault(); event.stopPropagation(); unlock(); };
+    footer.onclick = event => {
+      if (event.target.closest('button') || empty || disabled) return;
+      event.preventDefault(); event.stopPropagation();
+      if (locked) unlock(); else setLocked(true);
+    };
+    cover.addEventListener('wheel', event => {
+      if (!locked || disabled || !onWheel || event.ctrlKey) return;
+      event.preventDefault(); event.stopPropagation(); onWheel(event);
+    }, {passive:false});
+    cover.onkeydown = event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); event.stopPropagation(); unlock(); } };
+    setWorkingColor(workingColor); setWorkingHighlightColor(workingHighlightColor); setWorkingAnimation(); render();
+    return {element,host,get writable(){return !locked && !disabled;},setLocked,setWorkingColor,setWorkingHighlightColor,setWorkingAnimation,setWorking(value){working=!!value;render();},setInterrupted(value){interrupted=!!value;render();},setDisabled(value){const previous=!locked&&!disabled;disabled=!!value;if(disabled)locked=true;render();if(previous!==(!locked&&!disabled))onChange?.(!locked&&!disabled);}};
+  }
   function cli({ variant, glass, title = 'Agent terminal', lines = [], status = '읽기 전용 미리보기' } = {}) {
     const root = node('section', 'ui-cli'); const header = node('header');
     header.append(icon('terminal'), node('strong', '', title), node('span', 'ui-hint', status));
@@ -399,5 +482,5 @@ window.RoomUI = (() => {
     output.textContent = lines.join('\n'); root.append(header, output); appearance(root, { variant, glass });
     return { element: root, append(text) { output.append(document.createTextNode(text)); output.scrollTop = output.scrollHeight; }, clear() { output.textContent = ''; } };
   }
-  return { node, appearance, icon, icons, positions, motion, button, segmentedControl, input, field, choice, select, modal, alert, confirm, toast, container, badge, layout, list, table, tabs, disclosure, cli };
+  return { node, loading, appearance, icon, icons, positions, motion, button, segmentedControl, input, field, choice, select, modal, alert, confirm, toast, container, badge, layout, list, table, tabs, disclosure, cli, cliCard };
 })();

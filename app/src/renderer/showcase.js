@@ -29,6 +29,7 @@ window.RoomShowcase = container => {
     const accepted=await U.confirm({title:'기본값으로 되돌릴까요?',message:'공통 확인창 미리보기입니다. 실제 설정은 변경되지 않습니다.',confirmText:'네',cancelText:'아니요'});notify(accepted?'네를 선택했습니다.':'취소했습니다.');
   }})));
 
+  dialogs.append(U.button({text:'클릭 전용 확인창',icon:'warning',variant:'outline',onClick:()=>U.confirm({title:'클릭으로만 선택하세요',message:'Esc·Enter·Space로 닫거나 응답할 수 없습니다. 버튼을 직접 클릭해주세요.',clickOnly:true})}));
   const segmentedSection = section('segmented', '공통 분할 선택', '아이콘 버튼으로 모드를 선택합니다. 방향키·Home·End로 이동할 수 있습니다.', 'segmentedControl({ items: [{ value, label, icon? }], value, label, onChange })');
   segmentedSection.append(U.segmentedControl({label:'모델 설정 방식',value:'auto',items:[{value:'auto',label:'자동',icon:'refresh'},{value:'manual',label:'수동',icon:'settings'}]}).element,
     U.button({text:'변경',icon:'expand_more',iconPosition:'end',variant:'outline',size:'sm',onClick:()=>notify('공통 아이콘 버튼')}));
@@ -140,6 +141,31 @@ window.RoomShowcase = container => {
 
   const terminal = section('cli', '10 · CLI 컨테이너', '텍스트 출력·스크롤·추가·비우기를 제공합니다. 명령 실행과 PTY 연결은 하지 않습니다.', 'cli({ title, lines, status }) → { element, append(text), clear() }');
   const cli = U.cli({ title: 'Codex · agent-01', lines: ['$ room.start --read-only', '✓ 프로젝트 연결됨', '→ coordinator: 에이전트 2명을 배정합니다.', '→ agent-01: 구조를 조사하고 있습니다.', '→ agent-02: 실행 방법을 확인하고 있습니다.', '', '작업 결과를 기다리고 있습니다…'] });
+  const cliInput = U.node('textarea','ui-cli-card-demo'); cliInput.readOnly = true;
+  cliInput.setAttribute('aria-label','CLI 수동 작성 예제');
+  cliInput.value = '$ 작업실 CLI\n\n화면을 클릭해 수동 작성 잠금을 해제하세요.\n이 예제는 실제 CLI에 연결하지 않습니다.\n\n> ';
+  const cliCard = U.cliCard({title:'CLI 카드 · 입력 잠금 예제',working:true,workingColor:'#e5bd7f',workingHighlightColor:'#fff1d6',onChange:writable=>{cliInput.readOnly=!writable;if(writable)cliInput.focus();}});
+  cliCard.element.style.height = '220px';
+  cliCard.element.style.marginBottom = '16px';
+  cliCard.host.append(cliInput);
+  let cliIsWorking = true;
+  const cliWorking = U.segmentedControl({label:'CLI 카드 working prop',value:'working',items:[{value:'idle',label:'대기'},{value:'working',label:'작업 중'}],onChange:value=>{cliIsWorking=value==='working';cliCard.setWorking(cliIsWorking);updateCliProps();}});
+  const cliColor = U.input({type:'color',value:'#e5bd7f'});
+  const cliHighlightColor = U.input({type:'color',value:'#fff1d6'});
+  const cliHighlightSize = U.input({type:'range',value:'160'}); cliHighlightSize.min='30'; cliHighlightSize.max='300'; cliHighlightSize.step='10';
+  const cliDuration = U.input({type:'range',value:'4'}); cliDuration.min='1'; cliDuration.max='10'; cliDuration.step='.5';
+  const cliProps = U.node('code','showcase-props');
+  function updateCliProps() { cliProps.textContent=`cliCard({ working: ${cliIsWorking}, workingColor: '${cliColor.value}', workingHighlightColor: '${cliHighlightColor.value}', workingHighlightSize: ${cliHighlightSize.value}, workingDuration: ${cliDuration.value} })`; }
+  cliColor.addEventListener('input',()=>{cliCard.setWorkingColor(cliColor.value);updateCliProps();});
+  cliHighlightColor.addEventListener('input',()=>{cliCard.setWorkingHighlightColor(cliHighlightColor.value);updateCliProps();});
+  for (const control of [cliHighlightSize,cliDuration]) control.addEventListener('input',()=>{cliCard.setWorkingAnimation({highlightSize:Number(cliHighlightSize.value),duration:Number(cliDuration.value)});updateCliProps();});
+  updateCliProps();
+  terminal.append(row(cliWorking.element,U.field({label:'기본 테두리',control:cliColor}),U.field({label:'이동 하이라이트',control:cliHighlightColor})),row(U.field({label:'하이라이트 범위',control:cliHighlightSize}),U.field({label:'이동 주기 · 초',control:cliDuration})),cliProps,cliCard.element);
+  const fixedCliInput = U.node('textarea','ui-cli-card-demo'); fixedCliInput.readOnly = true;
+  fixedCliInput.setAttribute('aria-label','고정 프리셋 CLI 예제'); fixedCliInput.value = cliInput.value;
+  const fixedCliCard = U.cliCard({title:'CLI 카드 · 보라 / 민트 고정 프리셋',working:true,workingColor:'#bc85ff',workingHighlightColor:'#00ffbf',workingHighlightSize:280,workingDuration:3.8,onChange:writable=>{fixedCliInput.readOnly=!writable;if(writable)fixedCliInput.focus();}});
+  fixedCliCard.element.style.height='220px'; fixedCliCard.element.style.marginBottom='16px'; fixedCliCard.host.append(fixedCliInput);
+  terminal.append(U.node('h4','','고정 프리셋'),U.node('code','showcase-props',"cliCard({ working: true, workingColor: '#bc85ff', workingHighlightColor: '#00ffbf', workingHighlightSize: 280, workingDuration: 3.8 })"),fixedCliCard.element);
   terminal.append(cli.element, row(U.button({ text: '출력 추가', icon: 'add', variant: 'ghost', onClick: () => cli.append('\n✓ ' + new Date().toLocaleTimeString('ko-KR') + ' · 결과를 공유했습니다.') }), U.button({ text: '비우기', variant: 'ghost', onClick: () => cli.clear() })));
 
   const iconSection = section('icons', '11 · SVG 아이콘', '동일한 크기와 테마 색상으로 표시합니다. 이름을 누르면 복사합니다.', 'icon(name) → 20px 장식 아이콘. 아이콘 전용 버튼에는 label을 지정합니다.');
