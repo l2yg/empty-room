@@ -7,6 +7,11 @@
 
 ## 디자인 규칙
 
+- 프로젝트 도구 설정은 `.empty-room.json`의 `automation`을 따른다. 라이브러리 문서는 Context7, 브라우저 원인 조사는 Chrome DevTools MCP, 반복 조작은 agent-browser를 사용한다. 도구 설정만으로 연결 성공을 주장하지 않는다.
+- 브라우저 조작 전 `.agents/skills/agent-browser/SKILL.md`를 읽는다. agent-browser는 앱 CLI에서 `npm run browser -- --session <작업별이름> <command>`로 실행하며 앱 내장 Chromium의 CDP 주소를 사용한다. 외부 Chrome·개인 프로필로 자동 전환하지 않는다. 병렬 워커는 서로 다른 세션을 사용하고 같은 페이지에 두 브라우저 도구를 동시에 실행하지 않는다. 브라우저 프로세스 종료는 앱이 관리한다.
+- UI 작업은 `.agents/skills/impeccable/SKILL.md` 또는 `.agents/skills/taste-skill/SKILL.md` 중 작업에 맞는 하나부터 읽는다. 기존 화면 다듬기는 Impeccable, 새 시각 방향 설계는 Taste를 우선한다. 비 UI 작업에는 디자인 스킬을 적용하지 않는다.
+- 스킬보다 사용자 지시·문서 관리·검증 규칙·파일 소유권이 우선한다. 스킬의 자체 감사·브라우저 검증·문서 생성도 선택된 작업 범위에서만 수행한다.
+
 - 한쪽 테두리만 강조하는 디자인은 사용하지 않는다. 선택·기본 상태는 배경색, 배지 또는 사방이 동일한 테두리로 표현하며, 한쪽에만 선을 넣는 inset 그림자도 사용하지 않는다.
 
 ## 커밋 메시지 생성 규칙

@@ -1,3 +1,8 @@
 [mcp_servers.context7]
 url = "https://mcp.context7.com/mcp"
 startup_timeout_sec = 30
+
+[mcp_servers.chrome-devtools]
+command = "node"
+args = ["scripts/chrome-devtools.cjs"]
+startup_timeout_sec = 60

@@ -6,6 +6,7 @@ contextBridge.exposeInMainWorld('room', {
   attachments: (action, params = {}) => ipcRenderer.invoke('room:attachments', action, params),
   attachDroppedFiles: files => ipcRenderer.invoke('room:attachments', 'register', { paths: files.map(file => webUtils.getPathForFile(file)).filter(Boolean) }),
   terminal: (action, params = {}) => ipcRenderer.invoke('room:terminal', action, params),
+  browser: (action, params = {}) => ipcRenderer.invoke('room:browser', action, params),
   terminalFocus: focused => ipcRenderer.send('room:terminal-focus', focused),
   subscribeTerminal: callback => {
     const listener = (_event, data) => callback(data);

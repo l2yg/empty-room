@@ -2,6 +2,8 @@ window.RoomWorkspace = ({ getRun, getModels = () => [], labels, terminals, input
   const U = window.RoomUI, $ = id => document.getElementById(id), host = $('coordinator-cli');
   const drafts = new Map();
   const selectedParticipants = new Map();
+  let browserSessions = [];
+  const memberStatus = status => status === 'completed' ? '결과 접수' : labels[status] || status;
   let selectedWorkerId = 'coordinator';
   const overviewHost = U.node('div', 'room-cli-overview'); overviewHost.id = 'room-cli-overview'; overviewHost.hidden = true; overviewHost.setAttribute('aria-label', '전체 CLI'); host.before(overviewHost);
   let overviewMode = false, overviewControl = null;
@@ -82,6 +84,7 @@ window.RoomWorkspace = ({ getRun, getModels = () => [], labels, terminals, input
     if (getRun()?.id === run.id) render(run);
   }
   function paintSelection() {
+    renderBrowserButton();
     for (const row of document.querySelectorAll('.room-team .room-worker-row')) {
       const selected = row.dataset.workerId === selectedWorkerId;
       row.classList.toggle('is-selected', selected); row.setAttribute('aria-pressed', String(selected));
@@ -112,7 +115,27 @@ window.RoomWorkspace = ({ getRun, getModels = () => [], labels, terminals, input
     finally { all.disabled = false; if (getRun()?.id !== run.id) overviewControl?.close({ animate: false }); }
   } });
   all.setAttribute('aria-controls', overviewHost.id); all.setAttribute('aria-expanded', 'false');
-  $('room-chat-actions').append(all, U.dropdown({ text: '작업 메뉴', items: [
+  const browserButton = U.button({ text: '브라우저 보기', icon: 'language', variant: 'outline', size: 'sm', onClick: async () => {
+    const run = getRun(); if (!run) return;
+    try { await window.room.browser('show', { runId: run.id, workerId: selectedWorkerId }); }
+    catch (error) { U.toast({ title: error.message, variant: 'info' }); }
+  } });
+  function renderBrowserButton() {
+    const run = getRun();
+    browserButton.hidden = !run || !!run.demo;
+    browserButton.disabled = !browserSessions.some(item => item.runId === run?.id && item.workerId === selectedWorkerId);
+    const name = selectedWorkerId === 'coordinator' ? '코디네이터' : run?.workers.find(worker => worker.id === selectedWorkerId)?.role || '선택한 워커';
+    browserButton.setAttribute('aria-label', name + ' 브라우저 보기');
+    browserButton.title = browserButton.disabled ? '선택한 워커가 브라우저를 열면 볼 수 있습니다.' : '선택한 워커의 브라우저 창을 앞으로 가져옵니다.';
+  }
+  async function refreshBrowsers() {
+    try { browserSessions = await window.room.browser('list'); }
+    catch { browserSessions = []; }
+    renderBrowserButton();
+  }
+  window.room.subscribe(event => { if (event.type === 'browser.changed') refreshBrowsers(); });
+  refreshBrowsers();
+  $('room-chat-actions').append(browserButton, all, U.dropdown({ text: '작업 메뉴', items: [
     { label: '결과 보기', icon: 'check', onSelect: showResult },
     { label: '대화 기록', icon: 'content_copy', onSelect: showConversation },
     { label: '코디네이터 CLI 보기', icon: 'terminal', onSelect: () => openWorkerCli({ id: 'coordinator' }) }
@@ -185,7 +208,8 @@ window.RoomWorkspace = ({ getRun, getModels = () => [], labels, terminals, input
     row.className = 'room-worker-row room-coordinator-row'; row.setAttribute('aria-label', '코디네이터 CLI 보기');
     row.dataset.workerId = 'coordinator';
     const copy = U.node('div', 'room-worker-copy'); copy.append(U.node('strong', '', '코디네이터'), memberDetails(model, run.demo));
-    row.append(memberIcon(model.provider), copy, U.badge({ text: session?.exited ? 'CLI 종료' : labels[run.status] || run.status, status: session?.exited ? 'stopped' : run.status }));
+    row.append(memberIcon(model.provider), copy, U.badge({ text: session?.exited ? 'CLI 종료' : memberStatus(run.status), status: session?.exited ? 'stopped' : run.status === 'completed' ? 'waiting' : run.status }));
+    row.title = '작업 결과 접수와 CLI 응답 종료는 별개입니다. 전체 작업 상태는 상단에서 확인하세요.';
     $('coordinator-member').replaceChildren(row);
     paintSelection();
   }
@@ -205,7 +229,7 @@ window.RoomWorkspace = ({ getRun, getModels = () => [], labels, terminals, input
     $('run-status').dataset.status = run?.status || 'pending'; updateElapsed();
     input.setDisabled(!run); input.setRunning(!!running, onStop); all.hidden = !run || !!run.demo;
     $('message-body').placeholder = running ? '의견을 입력하고 Ctrl+Enter로 전달하세요. 작업을 멈추려면 중단 버튼 또는 Esc를 누르세요.' : '이어서 질문하거나 다음 작업을 알려주세요. 지금까지의 맥락을 유지합니다.';
-    renderSelectedCli(run); if (!run) { renderActivity(null); return; }
+    renderBrowserButton(); renderSelectedCli(run); if (!run) { renderActivity(null); return; }
     renderCoordinatorMember(run);
     const queue = run.mailbox || {};
     queueStatus.textContent = `수신 대기 ${queue.queued || 0} · 미해결 질문 ${queue.openQuestions || 0}` + ((queue.queued || 0) > 0 ? ` · 최장 ${Math.round(queue.oldestSeconds || 0)}초` : '');
@@ -228,7 +252,8 @@ window.RoomWorkspace = ({ getRun, getModels = () => [], labels, terminals, input
         const route = U.node('small', '', '자동 · 코디네이터 설정 따라가기');
         route.title = '선택한 프로바이더를 유지하고 코디네이터 모델·추론 강도를 따릅니다.'; copy.append(route);
       }
-      row.append(copy, U.badge({ text: worker?.power === 'off' ? 'OFF' : worker?.power === 'draining' ? '종료 대기' : worker ? labels[worker.status] || worker.status : '대기', status: worker?.power === 'off' ? 'stopped' : worker?.power === 'draining' ? 'waiting' : worker?.status || 'pending' }));
+      row.append(copy, U.badge({ text: worker?.power === 'off' ? 'OFF' : worker?.power === 'draining' ? '종료 대기' : worker ? memberStatus(worker.status) : '대기', status: worker?.power === 'off' ? 'stopped' : worker?.power === 'draining' || worker?.status === 'completed' ? 'waiting' : worker?.status || 'pending' }));
+      if (worker?.status === 'completed') row.title += ' · 결과 접수됨. CLI 응답 종료나 최종 검토 완료를 의미하지 않습니다.';
       return row;
       }));
     }

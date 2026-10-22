@@ -7,6 +7,10 @@ const { AgentRegistry } = require('./agent-registry.cjs');
 const { TerminalSessions } = require('./terminal-sessions.cjs');
 const { ChatAttachments } = require('./chat-attachments.cjs');
 const { TerminalOrchestrator } = require('./terminal-orchestrator.cjs');
+const { EmbeddedBrowsers, prepareBrowserProcess, openBrowserWindow } = require('./embedded-browser.cjs');
+
+const browserProcess = process.argv.includes('--room-browser');
+if (browserProcess) prepareBrowserProcess(app);
 
 let window;
 let backend;
@@ -18,6 +22,7 @@ let terminals;
 let terminalFocused = false;
 let chatAttachments;
 let orchestrator;
+let embeddedBrowsers;
 const methods = new Set(['runtime.handshake', 'cli.connect', 'cli.status', 'cli.setup-status', 'cli.login', 'mcp.status', 'mcp.reload', 'run.start', 'run.configure', 'run.list', 'run.get', 'run.stop', 'run.message', 'approval.resolve']);
 
 function findCodex() {
@@ -42,6 +47,7 @@ function trusted(event) {
 }
 
 app.whenReady().then(async () => {
+  if (browserProcess) { openBrowserWindow(app, BrowserWindow); return; }
   chatAttachments = new ChatAttachments(app);
   ipcMain.handle('room:attachments', async (event, action, params = {}) => {
     trusted(event);
@@ -86,8 +92,17 @@ app.whenReady().then(async () => {
   ipcMain.on('room:terminal-focus', (event, focused) => { if (closing) return; trusted(event); terminalFocused = focused === true; });
   backend = new Backend(app);
   agentRegistry ||= new AgentRegistry(app, findCodex);
-  orchestrator = new TerminalOrchestrator({ app, terminals, registry: agentRegistry, backend });
+  embeddedBrowsers = new EmbeddedBrowsers(app);
+  embeddedBrowsers.on('changed', () => { if (window && !window.isDestroyed()) window.webContents.send('room:event', { type: 'browser.changed' }); });
+  ipcMain.handle('room:browser', (event, action, params = {}) => {
+    trusted(event);
+    if (action === 'list') return embeddedBrowsers.list();
+    if (action === 'show' && typeof params.runId === 'string' && typeof params.workerId === 'string') return embeddedBrowsers.show(params.runId, params.workerId);
+    throw new Error('허용되지 않은 브라우저 요청입니다.');
+  });
+  orchestrator = new TerminalOrchestrator({ app, terminals, registry: agentRegistry, backend, browsers: embeddedBrowsers });
   backend.on('event', event => {
+    if (event.type === 'run.updated' && ['completed', 'failed', 'stopped', 'blocked'].includes(event.run?.status)) embeddedBrowsers.closeRun(event.run.id).catch(error => console.error('내장 브라우저 종료 실패:', error.message));
     if (event.type === 'terminal.command') { orchestrator.handle(event).catch(() => {}); return; }
     if (window && !window.isDestroyed()) window.webContents.send('room:event', event);
   });
@@ -204,7 +219,7 @@ app.on('before-quit', event => {
   closing = true;
   (async () => {
     const failures = [];
-    for (const stop of [() => orchestrator?.close({ terminate: false }), () => terminals?.close(), () => backend?.close()]) {
+    for (const stop of [() => embeddedBrowsers?.close(), () => orchestrator?.close({ terminate: false }), () => terminals?.close(), () => backend?.close()]) {
       try { await stop(); } catch (error) { failures.push(error.message); }
     }
     if (failures.length) console.error('앱 종료 정리 실패:', failures.join('\n'));

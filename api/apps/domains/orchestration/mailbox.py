@@ -92,7 +92,7 @@ def acknowledge(run, target, ids):
         raise MailError("invalid_ack", "수신 확인은 메시지 ID 20개까지 지정하세요.")
     messages = [next((m for m in run["messages"] if m["id"] == key and m["to"] == target and m.get("round", 0) == run.get("round", 0)), None) for key in ids]
     if any(not m or m.get("queueState") not in {"delivered", "acknowledged"} for m in messages):
-        raise MailError("invalid_ack", "자기 수신함에서 조회한 메시지만 확인할 수 있습니다.")
+        raise MailError("invalid_ack", "room_inbox를 조회하고 반환된 ackableMessageIds 중 처리한 ID만 확인하세요. 목록이 비면 room_ack를 호출하지 마세요. history·room_status·본인이 보낸 메시지 ID는 대상이 아닙니다.")
     for message in messages:
         message.update(queueState="acknowledged", acknowledgedAt=time.time())
         if target not in message["readBy"]:

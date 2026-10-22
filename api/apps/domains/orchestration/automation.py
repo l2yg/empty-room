@@ -27,12 +27,12 @@ def load_config(root):
         value = json.loads(file.read_text(encoding="utf-8-sig"))
     if not isinstance(value, dict):
         raise ValueError(".empty-room.json의 최상위 값은 객체여야 합니다.")
-    config = {"memory": True, "routing": True, "maxParallel": 4, "perProviderLimit": 2, "context7": False, "profiles": {}, "workflow": "auto"}
+    config = {"memory": True, "routing": True, "maxParallel": 4, "perProviderLimit": 2, "context7": False, "chromeDevtools": False, "agentBrowser": False, "designSkills": False, "profiles": {}, "workflow": "auto"}
     supplied = value.get("automation", {})
     if not isinstance(supplied, dict):
         raise ValueError("automation 설정은 객체여야 합니다.")
     config.update({key: supplied[key] for key in config if key in supplied})
-    for key in ("memory", "routing", "context7"):
+    for key in ("memory", "routing", "context7", "chromeDevtools", "agentBrowser", "designSkills"):
         if not isinstance(config[key], bool):
             raise ValueError(key + " 설정은 참/거짓이어야 합니다.")
     for key in ("maxParallel", "perProviderLimit"):
@@ -46,6 +46,30 @@ def load_config(root):
         if not isinstance(profile, dict) or set(profile) - {"providers"} or not isinstance(profile.get("providers", []), list) or any(not isinstance(provider, str) or provider not in {"codex", "claude", "gemini"} for provider in profile.get("providers", [])):
             raise ValueError("프로필에는 codex·claude·gemini의 providers 목록을 설정하세요.")
     return config
+
+
+def tool_instructions(run, worker):
+    config = run.get("automation", {})
+    lines = []
+    if config.get("context7"):
+        lines.append("라이브러리 문서는 Context7 MCP에서 해당 버전으로 확인하세요. 연결 실패를 성공으로 보고하지 마세요.")
+    if config.get("chromeDevtools"):
+        lines.append("Chrome DevTools MCP는 콘솔·네트워크·성능 원인 조사에 사용하세요. 브라우저가 필요한 워커만 직접 도구를 호출해 여세요. 연결 확인만을 위한 호출이나 다른 워커를 위한 선제 실행은 하지 마세요. 열린 창은 사용자도 볼 수 있습니다.")
+    if config.get("agentBrowser"):
+        session = worker.get("threadId") or run["id"] + "-" + worker["id"]
+        lines.append("반복 탐색·클릭·입력에는 CLI `npx --yes agent-browser@0.39.1 --session " + session + " <command>`를 사용하세요. 앱이 제공한 내장 Chromium CDP 주소를 --cdp로 지정하세요. 새 화면에서 snapshot으로 참조를 갱신하세요. 다른 워커의 세션은 조작하지 말고 Chrome DevTools MCP와 동일 페이지를 동시에 조작하지 마세요. 브라우저 종료는 앱이 관리합니다.")
+    skills = []
+    if config.get("agentBrowser"):
+        skills.append(("agent-browser", "브라우저 조작"))
+    if config.get("designSkills"):
+        skills.extend([("impeccable", "기존 UI 다듬기·접근성·디자인 검토"), ("taste-skill", "새 UI의 시각 방향·레이아웃 설계")])
+    for name, purpose in skills:
+        file = Path(run["projectRoot"]) / ".agents" / "skills" / name / "SKILL.md"
+        if file.is_file():
+            lines.append(purpose + " 작업일 때만 스킬 " + str(file) + "을 읽고 적용하세요.")
+    if lines:
+        lines.append("디자인 스킬은 작업에 맞게 하나부터 선택하세요. 기존 디자인·담당 파일·사용자 지시가 우선하며, 스킬이 요구해도 미선택 테스트·빌드·감사·외부 게시는 실행하지 마세요.")
+    return "\n프로젝트 도구 사용 안내:\n" + "\n".join(lines) if lines else ""
 
 
 def profile_for(spec):

@@ -1,0 +1,5 @@
+{
+  "impeccable": { "repository": "pbakaus/impeccable", "revision": "8644175285360c166e57b1e35ecadfbc85ff5209", "path": ".agents/skills/impeccable" },
+  "taste-skill": { "repository": "Leonxlnx/taste-skill", "revision": "6010f91a9935f1c167dfc500fb1a475681892e6b", "path": "skills/taste-skill" },
+  "agent-browser": { "repository": "vercel-labs/agent-browser", "revision": "v0.39.1", "path": "skills/agent-browser" }
+}

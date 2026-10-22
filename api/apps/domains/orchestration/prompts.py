@@ -30,7 +30,7 @@ MAIL_TOOLS = [
      "inputSchema": {"type": "object", "properties": {"to": {"type": "string"}, "body": {"type": "string"}, "kind": {"type": "string", "enum": ["question", "answer", "status", "handoff", "escalation", "dispatch"]}, "replyTo": {"type": "string"}, "clientOperationId": {"type": "string"}}, "required": ["to", "body"], "additionalProperties": False}},
     {"type": "function", "name": "room_inbox", "description": "내게 도착한 메시지와 작업실 구성원을 확인합니다. 작업 전과 최종 응답 전에 확인하세요.",
      "inputSchema": {"type": "object", "properties": {"limit": {"type": "integer"}}, "additionalProperties": False}},
-    {"type": "function", "name": "room_ack", "description": "조회한 메시지를 처리한 뒤 수신 확인합니다. 질문 해결은 replyTo 답변으로 별도 처리합니다.",
+    {"type": "function", "name": "room_ack", "description": "room_inbox의 ackableMessageIds 중 처리한 ID만 수신 확인합니다. 목록이 비면 호출하지 마세요. history·room_status·본인이 보낸 메시지 ID는 넣지 마세요. 질문 해결은 replyTo 답변으로 별도 처리합니다.",
      "inputSchema": {"type": "object", "properties": {"messageIds": {"type": "array", "items": {"type": "string"}}}, "required": ["messageIds"], "additionalProperties": False}},
     {"type": "function", "name": "room_status", "description": "메시지 배달·미해결 질문·팀 운영 상태를 조회합니다.", "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
     {"type": "function", "name": "room_report", "description": "현재 실행 시도의 결과를 접수합니다. received는 코디네이터의 완료 수락이 아닙니다. 턴 종료 후 실제 결과를 별도 검토합니다.",

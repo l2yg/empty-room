@@ -5,6 +5,9 @@
     "maxParallel": 4,
     "perProviderLimit": 2,
     "context7": true,
+    "chromeDevtools": true,
+    "agentBrowser": true,
+    "designSkills": true,
     "workflow": "auto",
     "profiles": {}
   }

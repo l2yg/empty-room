@@ -7,7 +7,7 @@ from pathlib import Path
 
 from apps.core.storage import Storage
 from apps.domains.orchestration.attachments import input_items, validate_attachments
-from apps.domains.orchestration.automation import PROFILES, WORKFLOWS, load_config, route_workers, workflow_for
+from apps.domains.orchestration.automation import PROFILES, WORKFLOWS, load_config, route_workers, tool_instructions, workflow_for
 from apps.domains.orchestration.memory import ProjectMemory
 from apps.domains.orchestration import mailbox
 from apps.domains.orchestration.policy import TERMINAL, canonical_file, validate_plan
@@ -558,6 +558,8 @@ class Room:
                   "workerId": worker["id"],
                   "sandbox": "danger-full-access",
                   "context7": run.get("automation", {}).get("context7", False),
+                  "chromeDevtools": run.get("automation", {}).get("chromeDevtools", False),
+                  "agentBrowser": run.get("automation", {}).get("agentBrowser", False),
                   "developerInstructions": instructions, "dynamicTools": MAIL_TOOLS + ([ASSIGN_TOOL, CONTROL_TOOL, SAY_TOOL] if worker["id"] == "coordinator" else []), "ephemeral": True}
         model = run["model"] if worker["id"] == "coordinator" or worker.get("mode", "auto") == "auto" else worker.get("model")
         if model:
@@ -574,7 +576,7 @@ class Room:
         future = asyncio.get_running_loop().create_future()
         self.turns[thread_id] = future
         worker["output"] = ""
-        params = {"threadId": thread_id, "role": worker.get("role", "코디네이터"), "input": input_items(text, attachments or []), "context7": run.get("automation", {}).get("context7", False)}
+        params = {"threadId": thread_id, "role": worker.get("role", "코디네이터"), "input": input_items(text + tool_instructions(run, worker), attachments or []), "context7": run.get("automation", {}).get("context7", False), "chromeDevtools": run.get("automation", {}).get("chromeDevtools", False), "agentBrowser": run.get("automation", {}).get("agentBrowser", False)}
         if instructions is not None:
             params["developerInstructions"] = instructions
         selection = run if worker["id"] == "coordinator" or worker.get("mode", "auto") == "auto" else worker
@@ -771,7 +773,8 @@ room_memory로 관련 기록을 조회하고 중요한 관찰을 기록할 수 �
                     message = self.queue_message(run, worker["id"], args.get("to"), args.get("body", ""), args.get("kind", "question"), args.get("replyTo"), args.get("clientOperationId"), worker.get("attemptId"))
                     result = {"messageId": message["id"], "status": message["queueState"], "replyTo": message.get("replyTo")}
                 elif params["tool"] == "room_inbox":
-                    result = {"messages": mailbox.inbox(run, worker["id"], args.get("limit", 12)),
+                    received = mailbox.inbox(run, worker["id"], args.get("limit", 12))
+                    result = {"messages": received, "ackableMessageIds": [message["id"] for message in received],
                               "members": [{"id": w["id"], "role": w["role"], "status": w["status"], "power": w.get("power", "on")} for w in run["workers"]],
                               "remaining": len(mailbox.pending(run, worker["id"])), "attemptId": worker.get("attemptId")}
                     self.publish(run)

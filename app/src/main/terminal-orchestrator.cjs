@@ -8,8 +8,9 @@ const { nativeSessionId } = require('./cli-session-identity.cjs');
 const supportedProviders = new Set(['codex', 'claude', 'gemini']);
 const protocolInstructions = '이 진행 규칙은 이전 대기·폴링 지시보다 우선합니다. developerInstructions의 역할·수정 범위를 지키고 history를 참고해 input의 현재 요청을 수행하세요. 첨부 이미지는 CLI의 이미지 읽기 기능으로 확인하세요. 결과를 CLI에도 출력하고 outputSchema가 있으면 해당 JSON을 문자열로 만들어 room_turn_complete(turnId, output)로 제출하세요. 이후 room_next(afterTurnId=완료한 turnId)를 한 번 확인하세요. 새 턴이면 이어서 수행하고 idle이면 추가 호출 없이 응답을 마치세요. 다음 요청은 앱이 전달하므로 폴링하거나 CLI 프로세스를 종료하지 마세요. MCP 연결 실패 시 성공을 주장하지 말고 오류를 알리세요.';
 class TerminalOrchestrator {
-  constructor({ app, terminals, registry, backend }) {
+  constructor({ app, terminals, registry, backend, browsers }) {
     this.app = app; this.terminals = terminals; this.registry = registry; this.backend = backend;
+    this.browsers = browsers;
     this.sessions = new Map(); this.tokens = new Map(); this.server = null; this.endpoint = '';
     this.stoppedRuns = new Set();
     this.restoring = new Map();
@@ -170,7 +171,9 @@ class TerminalOrchestrator {
     await this.listen();
     const provider = packet.provider || this.registry.list().defaultProvider;
     if (!supportedProviders.has(provider)) throw new Error('이 CLI는 터미널을 사용할 수 있지만 자동 MCP 주입 어댑터가 아직 없습니다: ' + provider);
-    const selection = JSON.stringify([provider, packet.model, packet.effort, !!packet.context7]);
+    const browserUrl = packet.chromeDevtools || packet.agentBrowser ? await this.browsers.endpoint(packet) : null;
+    if (browserUrl) packet.input = [...(packet.input || []), { type: 'text', text: '앱 내장 Chromium CDP 연결: ' + browserUrl + '. agent-browser는 --cdp ' + browserUrl + ' --session ' + packet.threadId + ' 인자를 항상 사용하세요. 외부 Chrome을 실행하거나 --auto-connect로 개인 브라우저에 연결하지 마세요. Chrome DevTools MCP와 같은 페이지에 연결되므로 두 도구를 동시에 조작하지 마세요.' }];
+    const selection = JSON.stringify([provider, packet.model, packet.effort, !!packet.context7, !!packet.chromeDevtools, browserUrl]);
     if (previous && !previous.closed && previous.selection === selection) {
       if (restoreOnly) return { id: previous.id };
       await previous.interruption;
@@ -210,12 +213,21 @@ class TerminalOrchestrator {
     this.sessions.set(packet.threadId, session);
     const config = { command: process.execPath, args: [path.join(__dirname, 'room-mcp-stdio.cjs')], env: { ELECTRON_RUN_AS_NODE: '1' } };
     const args = [], env = { EMPTY_ROOM_MCP_ENDPOINT: this.endpoint, EMPTY_ROOM_MCP_TOKEN: session.token };
+    if (browserUrl) { env.AGENT_BROWSER_CDP = browserUrl; env.EMPTY_ROOM_BROWSER_URL = browserUrl; }
     const prompt = 'empty-room-session:' + packet.threadId + '\nroom_context를 호출해 현재 요청과 protocolInstructions를 따르세요. 연결 실패 시 오류를 알리세요.';
     const explicitModel = packet.model && !packet.model.endsWith(':default') ? packet.model : null;
     const externalMcp = packet.context7 ? { context7: { type: 'http', url: 'https://mcp.context7.com/mcp' } } : {};
+    if (packet.chromeDevtools) externalMcp['chrome-devtools'] = {
+      command: process.platform === 'win32' ? 'cmd' : 'npx',
+      args: [...(process.platform === 'win32' ? ['/c', 'npx'] : []), '--yes', 'chrome-devtools-mcp@1.11.0', '--browser-url', browserUrl, '--no-usage-statistics', '--no-performance-crux']
+    };
     if (provider === 'codex') {
       args.push('-c', 'tui.disable_paste_burst=true');
       if (packet.context7) args.push('-c', 'mcp_servers.context7.url="https://mcp.context7.com/mcp"', '-c', 'mcp_servers.context7.startup_timeout_sec=30');
+      if (packet.chromeDevtools) {
+        for (const [key, value] of Object.entries(externalMcp['chrome-devtools'])) args.push('-c', 'mcp_servers.chrome-devtools.' + key + '=' + JSON.stringify(value));
+        args.push('-c', 'mcp_servers.chrome-devtools.startup_timeout_sec=60');
+      }
       for (const [key, value] of Object.entries(config)) {
         if (key === 'env') args.push('-c', 'mcp_servers.empty_room.env.ELECTRON_RUN_AS_NODE="1"');
         else args.push('-c', 'mcp_servers.empty_room.' + key + '=' + JSON.stringify(value));
@@ -237,7 +249,7 @@ class TerminalOrchestrator {
     } else {
       const file = path.join(this.directory, session.threadId + '.gemini.json');
       session.configFile = file;
-      fs.writeFileSync(file, JSON.stringify({ mcpServers: { ...(packet.context7 ? { context7: { httpUrl: 'https://mcp.context7.com/mcp' } } : {}), empty_room: {...config,env:{...config.env,...env}} } }), { mode: 0o600 });
+      fs.writeFileSync(file, JSON.stringify({ mcpServers: { ...(packet.context7 ? { context7: { httpUrl: 'https://mcp.context7.com/mcp' } } : {}), ...(packet.chromeDevtools ? { 'chrome-devtools': externalMcp['chrome-devtools'] } : {}), empty_room: {...config,env:{...config.env,...env}} } }), { mode: 0o600 });
       env.GEMINI_CLI_SYSTEM_DEFAULTS_PATH = file;
       if (explicitModel) args.push('--model', explicitModel);
       if (nativeId) args.push('--resume', nativeId);

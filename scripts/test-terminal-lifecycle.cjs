@@ -15,7 +15,7 @@ test('Codex wake submits one input without a bracketed paste enter race', async 
   const orchestrator = new TerminalOrchestrator({app:{getPath:()=>directory},terminals,registry:{},backend:{request:async()=>({})}});
   t.after(async()=>{await orchestrator.close();fs.rmSync(directory,{recursive:true,force:true});});
   const packet = {threadId:'thread',turnId:'next',runId:'run',provider:'codex',model:'model',dynamicTools:[]};
-  const session = {id:'pty',threadId:'thread',turnId:'before',packet:{...packet,turnId:'before'},selection:JSON.stringify(['codex','model',null,false]),awaitingNext:true};
+  const session = {id:'pty',threadId:'thread',turnId:'before',packet:{...packet,turnId:'before'},selection:JSON.stringify(['codex','model',null,false,false,null]),awaitingNext:true};
   orchestrator.sessions.set('thread',session);
   await orchestrator.command('turn',packet);
   assert.equal(writes.length,1);

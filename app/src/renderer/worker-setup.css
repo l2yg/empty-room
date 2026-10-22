@@ -49,7 +49,6 @@
 .model-picker-models { display:grid; grid-auto-rows:max-content; align-content:start; gap:8px; max-height:280px; overflow:auto; padding:2px 6px 12px 2px; }
 .model-picker-models .ui-button { justify-content:flex-start; }
 .model-picker-models [aria-pressed="true"] { background:var(--surface); outline:1px solid var(--accent); outline-offset:-1px; }
-#room-chat-actions { display:flex; align-items:center; flex-wrap:wrap; gap:8px; }
 #home-settings-trigger { display:flex; align-items:center; justify-content:flex-end; gap:6px; min-width:0; flex-wrap:wrap; }
 #home-settings-trigger > .ui-button,#home-settings-trigger .model-picker-control > .ui-button { height:30px; min-height:30px; padding:5px 9px; border-radius:8px; font-size:11px; background:transparent; }
 #home-settings-trigger .ui-icon { width:15px; height:15px; }
