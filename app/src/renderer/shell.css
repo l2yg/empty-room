@@ -37,7 +37,7 @@ body { background:var(--sidebar); overflow:hidden; }
 .history-item small { display: block; margin-top: 3px; opacity: .8; }
 .sidebar-tools { margin-top: 14px; padding: 7px; border: 1px solid var(--shell-border); border-radius: 14px; background: color-mix(in srgb, var(--panel) 28%, var(--sidebar)); }
 .sidebar-settings { gap: 4px; padding: 0; }
-.connection-pill { min-height: 52px; gap: 10px; padding: 7px 8px; background: transparent; border-radius: 9px; font-size: 12px; text-align: left; }
+.connection-pill { min-height: 52px; gap: 10px; padding: 7px 8px; background: transparent; border: 1px solid var(--shell-border); border-radius: 9px; font-size: 12px; text-align: left; }
 .connection-pill:hover { background: var(--shell-hover); }
 .connection-pill .ui-icon { width: 18px; height: 18px; }
 .sidebar-cli-icon { flex: 0 0 30px; width: 30px; height: 30px; display: grid; place-items: center; border-radius: 9px; background: var(--surface); color: var(--text); }

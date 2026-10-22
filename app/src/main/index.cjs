@@ -18,7 +18,7 @@ let terminals;
 let terminalFocused = false;
 let chatAttachments;
 let orchestrator;
-const methods = new Set(['runtime.handshake', 'cli.connect', 'cli.status', 'cli.login', 'mcp.status', 'mcp.reload', 'run.start', 'run.configure', 'run.list', 'run.get', 'run.stop', 'run.message', 'approval.resolve']);
+const methods = new Set(['runtime.handshake', 'cli.connect', 'cli.status', 'cli.setup-status', 'cli.login', 'mcp.status', 'mcp.reload', 'run.start', 'run.configure', 'run.list', 'run.get', 'run.stop', 'run.message', 'approval.resolve']);
 
 function findCodex() {
   const candidates = [];
@@ -98,6 +98,10 @@ app.whenReady().then(async () => {
     if (['run.start', 'run.message'].includes(method)) params = { ...params, attachments: chatAttachments.resolve(params?.attachments) };
     await starting;
     if (startupError) throw new Error(startupError);
+    if (method === 'cli.setup-status') {
+      agentRegistry ||= new AgentRegistry(app, findCodex);
+      return {providers:agentRegistry.list().agents.filter(agent=>agent.installed&&agent.enabled&&agent.orchestration).map(agent=>({id:agent.id,name:agent.name,...agentRegistry.setupStatus(agent.id)}))};
+    }
     if (['cli.connect', 'cli.status'].includes(method)) {
       if (method === 'cli.connect' && params?.executable) {
         const runs = await backend.request('run.list');

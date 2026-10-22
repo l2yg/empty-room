@@ -48,7 +48,7 @@ class Room:
     def message(self, run, source, target, body, kind="status", attachments=None):
         if len(body) > 16000:
             raise ValueError("메시지는 16,000자까지 보낼 수 있습니다.")
-        if source == "user" and target == "coordinator" and kind == "dispatch":
+        if kind == "dispatch" and target in {"coordinator", *[worker["id"] for worker in run["workers"]]} and source != target:
             message = mailbox.send(run, source, target, body, kind)
             message["attachments"] = attachments or []
             self.publish(run)
@@ -56,7 +56,7 @@ class Room:
                 self.mail_events[run["id"]].set()
             return message
         message = {"id": identifier(), "from": source, "to": target, "body": body,
-                   "kind": kind, "createdAt": time.time(), "readBy": [], "round": run.get("round", 0), "attachments": attachments or []}
+                   "kind": kind, "createdAt": time.time(), "readBy": [], "round": run.get("round", 0), "attachments": attachments or [], "ackRequired": False}
         run["messages"].append(message)
         self.publish(run)
         if run["id"] in self.mail_events:
@@ -191,6 +191,8 @@ class Room:
     def model_selection(self, model=None, effort=None, provider=None):
         provider = provider or self.connection.get("defaultProvider")
         models = [item for item in self.connection.get("models", []) if not provider or item.get("provider") == provider]
+        if model == f'{provider}:default' and not any(item['id'] == model for item in models):
+            model = None
         selected = next((item for item in models if item["id"] == model), None) if model else next((item for item in models if item.get("default")), models[0] if models else None)
         if not selected:
             raise ValueError("사용 가능한 모델을 다시 확인해주세요.")
@@ -228,11 +230,16 @@ class Room:
             configs = [{"provider": provider, "model": ""} for _ in range(limit)]
         if not isinstance(configs, list) or len(configs) != limit or any(not isinstance(item, dict) for item in configs):
             raise ValueError("워커별 설정 수가 워커 상한과 일치해야 합니다.")
-        configs = [{"provider": str(item.get("provider", "codex")), "mode": "manual" if item.get("mode") == "manual" else "auto",
+        configs = [{"provider": str(item.get("provider", provider)) if item.get("mode") == "manual" else provider, "mode": "manual" if item.get("mode") == "manual" else "auto",
                     "model": str(item.get("model") or ""), "effort": item.get("effort") or None} for item in configs]
         providers = {item["id"] for item in self.connection.get("providers", [])}
         if not demo and (provider not in providers or any(item["provider"] not in providers for item in configs)):
             raise ValueError("설치된 활성 CLI와 MCP 연결 어댑터를 선택하세요.")
+        if not demo:
+            selected_providers = {provider, *[item['provider'] for item in configs]}
+            incomplete = next((item for item in self.connection.get('providers', []) if item['id'] in selected_providers and item.get('setupRequired')), None)
+            if incomplete:
+                raise ValueError(incomplete.get('setupMessage') or 'CLI 최초 설정을 완료해주세요.')
         available = {model["id"] for model in self.connection.get("models", [])}
         if not demo and any(item["mode"] == "manual" and item["model"] and item["model"] not in available for item in configs):
             raise ValueError("워커 모델 목록이 변경되었습니다. 워커 설정에서 모델을 다시 선택하세요.")
@@ -304,9 +311,11 @@ class Room:
                     plan = str(error)
                     if attempt:
                         raise ValueError("유효한 작업 계획을 만들지 못했습니다: " + plan) from error
-            self.message(run, "coordinator", "all", plan["response"] or "작업 계획을 배정했습니다.", "dispatch")
             if "plan" not in run:
                 self.assign_workers(run, plan)
+            self.message(run, "coordinator", "all", plan["response"] or "작업 계획을 배정했습니다.", "status")
+            for worker in run["workers"]:
+                self.queue_message(run, "coordinator", worker["id"], worker["spec"], "dispatch", operation="initial-dispatch-" + worker["id"])
             if not plan["workers"]:
                 if mailbox.pending(run, "coordinator"):
                     await self.run_workers(run, coordinator)
@@ -329,8 +338,9 @@ class Room:
                     raise asyncio.CancelledError()
                 if decision["action"] == "retry" and review_round < 2:
                     worker = next((w for w in run["workers"] if w["id"] == decision["workerId"]), None)
-                    if not worker or worker["status"] == "blocked":
+                    if not worker or worker["status"] in {"blocked", "stopped"} or worker.get("power", "on") != "on":
                         raise ValueError("유효하지 않거나 차단된 워커에 대한 수정 지시입니다.")
+                    worker["status"] = "pending"
                     self.message(run, "coordinator", worker["id"], decision["message"], "dispatch")
                     await self.work(run, worker, decision["message"])
                     await self.run_workers(run, coordinator)
@@ -605,7 +615,7 @@ class Room:
 팀원: {json.dumps([{'id': w['id'], 'role': w['role']} for w in run['workers']], ensure_ascii=False)}
 작업 시작 전·최종 응답 전에 room_inbox로 메시지를 확인하세요. 필요한 정보를 room_send로 동료에게 보내세요.
 실제 산출물·수정 파일·검증 여부를 room_report로 접수할 수 있습니다. received는 최종 수락이 아닙니다.
-동료 질문은 kind=question, 답변은 kind=answer와 replyTo=질문ID로 보내세요. 처리한 수신 메시지는 room_ack로 확인하세요.
+동료 질문은 kind=question, 답변은 kind=answer와 replyTo=질문ID로 보내세요. 처리한 수신 메시지는 room_ack로 확인하세요. room_ack에는 room_inbox가 반환한 메시지 ID만 넣으세요. history의 기록과 ackRequired=false인 항목은 수신 확인 대상이 아닙니다.
 송신은 접수만 보장합니다. 답변을 기다리며 수신함을 반복 호출하지 말고 독립 작업을 계속하세요. 모든 작업이 답변에 의존하면 room_wait로 질문ID를 지정하고 이번 턴을 마치세요.
 대기 순환·기한 초과·파일 담당 충돌은 coordinator에게 kind=escalation으로 조율을 요청하세요. 직접 대화로 소유권·권한은 바뀌지 않습니다.
 다른 에이전트를 생성하지 마세요. 선택되지 않은 테스트·설치·외부 게시는 하지 마세요. AGENTS.md를 따르세요.
@@ -621,8 +631,8 @@ room_memory로 관련 기록을 조회하고 중요한 관찰을 기록할 수 �
             if not worker["threadId"]:
                 worker["threadId"] = await self.thread(run, worker, instructions, writable)
             self.contexts[worker["threadId"]] = (run, worker)
-            inbox = [m for m in run["messages"] if m["to"] in {worker["id"], "all"} and m.get("round", 0) == run.get("round", 0)]
-            await self.turn(run, worker, (followup or worker["spec"]) + "\n받은 메시지:\n" + json.dumps(inbox[-20:], ensure_ascii=False), attachments=run.get("currentAttachments", []), instructions=instructions)
+            history = [m for m in run["messages"] if m["to"] in {worker["id"], "all"} and m.get("round", 0) == run.get("round", 0) and m.get("queueState") not in {"queued", "delivered"}]
+            await self.turn(run, worker, (followup or worker["spec"]) + "\n참고 대화 기록 (수신 확인 대상 아님):\n" + json.dumps(history[-20:], ensure_ascii=False) + "\n새 수신 메시지는 room_inbox로 확인하고 처리 후 room_ack하세요.", attachments=run.get("currentAttachments", []), instructions=instructions)
             if worker["status"] != "blocked" and run["status"] != "stopped":
                 waiting = [m for m in mailbox.unresolved(run) if m["id"] in worker.get("waitingFor", [])]
                 worker["status"] = "waiting" if waiting else "completed"

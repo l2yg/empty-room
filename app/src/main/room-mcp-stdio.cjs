@@ -17,7 +17,7 @@ function forward(message) {
     request.on('error', reject); request.end(body);
   });
 }
-lines.on('line', async line => {
+async function handleLine(line) {
   let message;
   let responded = false;
   try {
@@ -35,4 +35,6 @@ lines.on('line', async line => {
     if (!responded && message?.id !== undefined) process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, error: { code: -32603, message: error.message } }) + '\n');
     else process.stderr.write(error.message + '\n');
   }
-});
+}
+let requests = Promise.resolve();
+lines.on('line', line => { requests = requests.then(() => handleLine(line)); });

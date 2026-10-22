@@ -8,7 +8,7 @@ const { killOwnedProcessTree } = require('./owned-process-tree.cjs');
 class ModelCatalog {
   constructor(registry) { this.registry = registry; this.cache = new Map(); this.pending = new Map(); this.probes = new Map(); this.closing = false; }
   fallback(agent) {
-    return { id: agent.id + ':default', name: agent.name + ' CLI 기본 모델', provider: agent.id, default: false, defaultEffort: null, efforts: [], source: 'cli-default' };
+    return { id: agent.id + ':default', name: agent.name + ' CLI 설정 사용', description: '모델 목록을 확인하지 못했습니다. 실제 모델과 버전은 CLI 설정을 따릅니다.', selectionKind: 'default', provider: agent.id, default: false, defaultEffort: null, efforts: [], source: 'cli-default' };
   }
   codex() {
     const file = path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'models_cache.json');
@@ -16,7 +16,7 @@ class ModelCatalog {
     const value = JSON.parse(fs.readFileSync(file, 'utf8'));
     if (!Array.isArray(value.models)) throw new Error('모델 캐시 형식을 확인할 수 없습니다.');
     const models = value.models.filter(item => item.visibility === 'list' && typeof item.slug === 'string').sort((a, b) => (a.priority ?? 999) - (b.priority ?? 999)).map(item => ({
-      id: item.slug, name: item.display_name || item.slug, provider: 'codex', default: false,
+      id: item.slug, name: item.display_name || item.slug, description: item.description || '', selectionKind: 'model', provider: 'codex', default: false,
       defaultEffort: item.default_reasoning_level || null,
       efforts: (item.supported_reasoning_levels || []).filter(level => typeof level.effort === 'string').map(level => ({ reasoningEffort: level.effort })), source: 'cli-cache'
     }));
@@ -32,11 +32,8 @@ class ModelCatalog {
       let executable = entry.executable, prefix = [];
       const env = { ...process.env }; delete env.ELECTRON_RUN_AS_NODE;
       if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(executable)) {
-        const script = path.join(path.dirname(executable), 'node_modules', kind === 'claude' ? '@anthropic-ai/claude-code/cli.js' : '@google/gemini-cli/dist/index.js');
-        if (!fs.existsSync(script)) { reject(new Error('CLI 메타데이터 진입점을 찾지 못했습니다.')); return; }
-        const node = this.registry.nodeRuntime(executable);
-        if (!node) { reject(new Error('npm CLI의 모델 정보를 조회할 Node.js를 찾지 못했습니다.')); return; }
-        executable = node; prefix = [script];
+        const launch = this.registry.npmLaunch(agent.id, executable);
+        executable = launch.executable; prefix = launch.args;
       }
       const args = kind === 'claude' ? ['--print', '--verbose', '--input-format', 'stream-json', '--output-format', 'stream-json', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}'] : ['--acp'];
       const child = spawn(executable, [...prefix, ...args], { cwd: os.homedir(), env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
@@ -53,7 +50,7 @@ class ModelCatalog {
         })();
         return cleanup;
       };
-      const timer = setTimeout(() => finish(new Error('CLI 모델 정보 조회 시간이 초과되었습니다.')), 8000);
+      const timer = setTimeout(() => finish(new Error('CLI 모델 정보 초기화가 30초를 초과했습니다. CLI 로그인과 연결 상태를 확인해주세요.')), 30000);
       this.probes.set(child, () => finish(new Error('앱 종료로 모델 정보 조회를 중단했습니다.')));
       const send = value => child.stdin.write(JSON.stringify(value) + '\n');
       child.stdin.on('error', () => finish(new Error('CLI 모델 정보 연결이 종료되었습니다.')));
@@ -66,9 +63,10 @@ class ModelCatalog {
         let message; try { message = JSON.parse(line); } catch { return; }
         if (kind === 'claude') {
           if (message.type !== 'control_response' || message.response?.request_id !== 'models-init') return;
-          const models = message.response.response?.models;
+          if (message.response.subtype === 'error') { finish(new Error('Claude CLI 모델 초기화 요청이 거절되었습니다. CLI 버전과 로그인 상태를 확인해주세요.')); return; }
+          const models = message.response.response?.models || message.response.response?.supported_models;
           if (!Array.isArray(models)) { finish(new Error('이 CLI 버전은 모델 목록 응답을 제공하지 않습니다.')); return; }
-          finish(null, models.filter(item => typeof item.value === 'string').map((item, index) => ({ id: item.value, name: item.displayName || item.value, provider: 'claude', default: index === 0, defaultEffort: null,
+          finish(null, models.filter(item => typeof item.value === 'string').map(item => ({ id: item.value, name: item.displayName || item.value, description: item.description || '', selectionKind: item.value === 'default' ? 'default' : /^claude-/.test(item.value) ? 'model' : 'alias', provider: 'claude', default: item.value === 'default', defaultEffort: null,
             efforts: item.supportsEffort === false ? [] : (item.supportedEffortLevels || []).filter(level => typeof level === 'string').map(level => ({ reasoningEffort: level })), source: 'cli-metadata' })));
         } else {
           if (message.id === 1) {
@@ -78,7 +76,7 @@ class ModelCatalog {
             const result = message.result || {}, selection = result.configOptions?.find(item => item.category === 'model' || item.id === 'model');
             const options = selection?.options?.flatMap(item => item.options || [item]) || result.models?.availableModels;
             if (!Array.isArray(options)) { finish(new Error('Gemini CLI 모델 목록을 확인하지 못했습니다. CLI 로그인을 확인해주세요.')); return; }
-            finish(null, options.filter(item => typeof (item.value || item.modelId) === 'string').map((item, index) => ({ id: item.value || item.modelId, name: item.name || item.value || item.modelId, provider: 'gemini',
+            finish(null, options.filter(item => typeof (item.value || item.modelId) === 'string').map((item, index) => ({ id: item.value || item.modelId, name: item.name || item.value || item.modelId, description: item.description || '', selectionKind: /^(auto|default)(-|$)/.test(item.value || item.modelId) ? 'alias' : 'model', provider: 'gemini',
               default: selection?.currentValue ? selection.currentValue === item.value : result.models?.currentModelId ? result.models.currentModelId === item.modelId : index === 0,
               defaultEffort: null, efforts: [], source: 'cli-metadata' })));
           }
@@ -101,14 +99,15 @@ class ModelCatalog {
   }
   async read(agent, force = false) {
     const previous = this.cache.get(agent.id);
-    if (agent.id !== 'codex' && !force && previous?.executable === agent.executable && Date.now() - previous.checkedAt < 300000) return previous.result;
+    if (agent.id !== 'codex' && !force && previous?.executable === agent.executable && Date.now() - previous.checkedAt < (previous.result.stale ? 15000 : 300000)) return previous.result;
     try {
       const data = agent.id === 'codex' ? this.codex() : { models: await this.probe(agent, agent.id), source: 'cli-metadata', stale: false, fetchedAt: Date.now() };
       if (!data.models.length) throw new Error('CLI에서 모델 목록을 반환하지 않았습니다.');
-      const result = { ...data, models: [...data.models, this.fallback(agent)] };
+      const unique = [...new Map(data.models.map(model => [model.id, model])).values()];
+      const result = { ...data, models: unique };
       this.cache.set(agent.id, { executable: agent.executable, checkedAt: Date.now(), result }); return result;
     } catch (error) {
-      const result = previous?.executable === agent.executable ? { ...previous.result, stale: true, warning: error.message } : { models: [{ ...this.fallback(agent), default: true }], source: 'cli-default', stale: true, warning: error.message };
+      const result = previous?.executable === agent.executable && previous.result.source !== 'cli-default' ? { ...previous.result, stale: true, warning: error.message } : { models: [{ ...this.fallback(agent), default: true }], source: 'cli-default', stale: true, warning: error.message };
       this.cache.set(agent.id, { executable: agent.executable, checkedAt: Date.now(), result }); return result;
     }
   }

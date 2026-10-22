@@ -80,6 +80,20 @@ class MailboxTests(unittest.TestCase):
 
 
 class SchedulerTests(unittest.IsolatedAsyncioTestCase):
+    def test_runtime_dispatch_is_inbox_mail_and_broadcast_is_history(self):
+        room = object.__new__(Room)
+        room.publish = lambda run: None
+        room.mail_events = {}
+        run = sample_run()
+        dispatch = room.message(run, 'coordinator', 'worker-1', '인사하세요', 'dispatch')
+        self.assertTrue(dispatch['ackRequired'])
+        self.assertEqual(mailbox.inbox(run, 'worker-1'), [dispatch])
+        mailbox.acknowledge(run, 'worker-1', [dispatch['id']])
+        self.assertEqual(dispatch['queueState'], 'acknowledged')
+        record = room.message(run, 'coordinator', 'all', '배정 기록', 'status')
+        self.assertFalse(record['ackRequired'])
+        self.assertNotIn(record, mailbox.pending(run))
+
     async def test_coordinator_answers_before_independent_worker_finishes(self):
         answered = asyncio.Event()
 

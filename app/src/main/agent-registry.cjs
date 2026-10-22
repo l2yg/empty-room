@@ -71,6 +71,29 @@ class AgentRegistry {
     const sibling = path.join(path.dirname(executable), process.platform === 'win32' ? 'node.exe' : 'node');
     return this.isFile(sibling) ? sibling : this.detect('node');
   }
+  setupStatus(provider) {
+    if (provider !== 'claude') return {setupRequired:false};
+    const file = process.env.CLAUDE_CONFIG_DIR ? path.join(process.env.CLAUDE_CONFIG_DIR,'.claude.json') : path.join(os.homedir(),'.claude.json');
+    try {
+      const config = JSON.parse(fs.readFileSync(file,'utf8'));
+      if (config.hasCompletedOnboarding === true) return {setupRequired:false};
+    } catch {}
+    return {setupRequired:true,setupMessage:'Claude 최초 설정이 필요합니다. 초기 설정에서 테마·로그인을 완료한 뒤 연결을 새로고침해주세요.'};
+  }
+  npmLaunch(provider, executable) {
+    const packages = {codex:'@openai/codex',claude:'@anthropic-ai/claude-code',gemini:'@google/gemini-cli'};
+    if (!packages[provider]) throw new Error('이 CLI의 npm 실행 정보를 지원하지 않습니다.');
+    const directory = path.join(path.dirname(executable), 'node_modules', packages[provider]);
+    const metadata = JSON.parse(fs.readFileSync(path.join(directory, 'package.json'), 'utf8'));
+    const bin = typeof metadata.bin === 'string' ? metadata.bin : metadata.bin?.[provider];
+    if (typeof bin !== 'string') throw new Error('CLI 패키지에 실행 진입점이 없습니다.');
+    const target = path.resolve(directory, bin), relative = path.relative(directory, target);
+    if (relative.startsWith('..') || path.isAbsolute(relative) || !this.isFile(target)) throw new Error('CLI 패키지 실행 파일을 찾지 못했습니다.');
+    if (/\.exe$/i.test(target)) return {executable:target,args:[]};
+    const node = this.nodeRuntime(executable);
+    if (!node) throw new Error('npm CLI를 실행할 Node.js를 찾지 못했습니다.');
+    return {executable:node,args:[target]};
+  }
   list() {
     return { defaultProvider: this.settings.defaultProvider, agents: [...catalog, ...this.settings.custom].map(agent => {
       const config = this.settings.agents[agent.id] || {};
@@ -118,7 +141,20 @@ class AgentRegistry {
   terminal(id) {
     const agent = this.get(id);
     if (!agent) return null;
-    const executable = this.settings.agents[id]?.executable || this.detect(agent.command) || agent.executable;
+    let executable = this.settings.agents[id]?.executable || this.detect(agent.command) || agent.executable;
+    if (process.platform === 'win32' && id === 'claude' && /\.(cmd|bat)$/i.test(executable)) {
+      const directory = path.join(path.dirname(executable), 'node_modules', '@anthropic-ai', 'claude-code');
+      const manifest = path.join(directory, 'package.json');
+      if (this.isFile(manifest)) {
+        const metadata = JSON.parse(fs.readFileSync(manifest, 'utf8'));
+        const bin = typeof metadata.bin === 'string' ? metadata.bin : metadata.bin?.claude;
+        if (typeof bin === 'string' && /\.exe$/i.test(bin)) {
+          const native = path.resolve(directory, bin);
+          if (!this.isFile(native)) throw new Error('Claude 네이티브 실행 파일이 없습니다. Claude CLI 설치를 복구한 뒤 다시 불러와주세요.');
+          executable = native;
+        }
+      }
+    }
     const extensionCodex = id === 'codex' && /[\\/]extensions[\\/]openai\.chatgpt-[^\\/]+[\\/]/i.test(executable);
     return { ...agent, executable, installed: this.isExecutable(agent.command, executable), args: extensionCodex ? ['--no-daemon'] : [] };
   }

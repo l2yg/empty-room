@@ -198,17 +198,19 @@ window.RoomTerminalSessions = ({ onError }) => {
     if (event.type === 'data') data(entry, event);
     if (event.type === 'exit') { entry.info.exited = true; entry.info.exitCode = event.exitCode; entry.info.nativeSessionId = event.nativeSessionId || entry.info.nativeSessionId; entry.info.records = event.records || entry.info.records; updateState(entry); document.dispatchEvent(new Event('room:terminal-list')); }
   });
-  async function openProvider(id, projectRoot) {
+  async function openProvider(id, projectRoot, {interactive=false} = {}) {
     if (opening) return;
     opening = true;
     try {
       const list = await window.room.terminal('list');
       const existing = list.find(info => info.provider === id && !info.runId && !info.exited && (!projectRoot || info.cwd === projectRoot));
-      if (existing) { await openSheet(existing.id); return; }
+      const refresh = () => window.room.request('cli.status').catch(onError);
+      if (existing) { await openSheet(existing.id, {}, {onClose:refresh}); if(interactive)sessions.get(existing.id)?.card.setLocked(false); return; }
       const cwd = projectRoot || await window.room.chooseProject();
       if (!cwd) return;
       const info = await window.room.terminal('create', { provider: id, cwd });
-      await openSheet(info.id);
+      await openSheet(info.id, {}, {onClose:refresh});
+      if(interactive)sessions.get(info.id)?.card.setLocked(false);
     } catch (error) { onError(error); }
     finally { opening = false; }
   }
@@ -250,14 +252,14 @@ window.RoomTerminalSessions = ({ onError }) => {
     host.dataset.sessionId = entry.info.id;
     entry.panel.hidden = false; requestAnimationFrame(() => fit(entry)); return true;
   }
-  async function openSheet(id, fallback = {}) {
+  async function openSheet(id, fallback = {}, {onClose} = {}) {
     const entry = await load(id, fallback); if (entry.inSheet) return;
     updateState(entry);
     const previousHost = entry.mountHost;
     entry.inSheet = true; entry.panel.hidden = false;
     const content = U.node('div', 'terminal-sheet-content'); content.append(entry.panel);
     document.dispatchEvent(new Event('room:terminal-placement'));
-    const sheet = U.bottomSheet({ title: entry.info.name + ' · CLI' + (entry.info.exited ? ' · 종료됨' : ''), size: 'lg', content, onClose: () => { entry.inSheet = false; restore(entry, previousHost); } });
+    const sheet = U.bottomSheet({ title: entry.info.name + ' · CLI' + (entry.info.exited ? ' · 종료됨' : ''), size: 'lg', content, onClose: () => { entry.inSheet = false; restore(entry, previousHost); onClose?.(); } });
     sheet.open(); requestAnimationFrame(() => { fit(entry); if (entry.card.writable) entry.terminal.focus(); });
   }
   let overview = null;

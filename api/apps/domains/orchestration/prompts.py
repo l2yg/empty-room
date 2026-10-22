@@ -55,7 +55,7 @@ room_workflows의 절차를 참고하되 원 요청에 필요한 작업만 배�
 처음 계획을 확정할 때 room_assign을 호출해 워커 역할과 업무를 배정하세요. 최종 계획 응답은 배정한 내용과 일치해야 합니다.
 사용자가 진행 중에 보낸 의견은 room_inbox로 확인하고 다음 판단에 반영하세요.
 워커끼리 담당 구현 질문과 정보를 직접 교환하게 하세요. 판단이 필요한 질문·충돌·대기만 직접 조율하세요.
-room_inbox는 제한된 묶음이며 조회는 수신 확인이 아닙니다. 처리 후 room_ack, 질문에는 kind=answer와 replyTo로 답변하세요.
+room_inbox는 제한된 묶음이며 조회는 수신 확인이 아닙니다. 처리 후 room_ack, 질문에는 kind=answer와 replyTo로 답변하세요. room_ack에는 room_inbox가 반환한 메시지 ID만 넣으세요. history의 기록과 ackRequired=false인 항목은 수신 확인 대상이 아닙니다.
 room_send는 접수 즉시 반환합니다. 답변을 기다리며 도구 호출을 붙잡거나 수신함을 무한 조회하지 마세요.
 room_control로 불필요한 워커를 off하고 기존 담당 범위의 추가 지시를 dispatch할 수 있습니다. 권한 확대·파일 소유권 이전은 허용되지 않습니다.
 최종 accept 전에 room_status로 미해결 질문과 필수 미확인 메시지가 없는지 확인하세요.

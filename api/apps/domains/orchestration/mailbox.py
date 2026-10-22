@@ -62,7 +62,7 @@ def send(run, source, target, body, kind="question", reply_to=None, operation=No
         raise MailError("question_limit", "미해결 질문이 8개입니다. 기존 답변을 먼저 처리하세요.", True)
     message = {"id": uuid.uuid4().hex, "from": source, "to": target, "body": body, "kind": kind,
                "createdAt": time.time(), "readBy": [], "round": run.get("round", 0), "attachments": [],
-               "queueState": "queued", "replyTo": reply_to, "attemptId": attempt}
+               "queueState": "queued", "replyTo": reply_to, "attemptId": attempt, "ackRequired": True}
     if operation:
         message.update(clientOperationId=operation, fingerprint=fingerprint)
     if kind == "question":

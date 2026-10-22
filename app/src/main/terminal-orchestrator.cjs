@@ -30,7 +30,7 @@ class TerminalOrchestrator {
     const agents = value.agents.filter(agent => agent.installed && agent.enabled && supportedProviders.has(agent.id));
     const catalogs = await Promise.all(agents.map(agent => this.modelCatalog.load(agent, forceModels)));
     return { connected: agents.length > 0, account: null, requiresAuth: false, transport: 'pty', defaultProvider: value.defaultProvider,
-      providers: agents.map((agent, index) => ({ id: agent.id, name: agent.name, modelSource: catalogs[index].source, modelsStale: catalogs[index].stale, modelWarning: catalogs[index].warning || null })),
+      providers: agents.map((agent, index) => ({ id: agent.id, name: agent.name, ...this.registry.setupStatus(agent.id), modelSource: catalogs[index].source, modelsStale: catalogs[index].stale, modelWarning: catalogs[index].warning || null })),
       models: catalogs.flatMap(catalog => catalog.models.map(model => ({ ...model, stale: catalog.stale, fetchedAt: catalog.fetchedAt || null, catalogWarning: catalog.warning || null }))) };
   }
   async listen() {
@@ -184,10 +184,16 @@ class TerminalOrchestrator {
         previous.awaitingNext = false;
         const id = previous.id || (await previous.launch).id;
         try {
-          await this.terminals.request('write', { id, data: '\x1b[200~room_context로 새 요청과 protocolInstructions를 확인하고 이어서 수행하세요.\x1b[201~' });
-          await new Promise(resolve => setTimeout(resolve, 100));
+          const prompt = 'room_context로 새 요청과 protocolInstructions를 확인하고 이어서 수행하세요.';
+          if (provider === 'codex') {
+            await this.terminals.request('write', { id, data: prompt + '\r' });
+          } else {
+            await this.terminals.request('write', { id, data: '\x1b[200~' + prompt + '\x1b[201~' });
+            await new Promise(resolve => setTimeout(resolve, 100));
+            if (previous.closed || this.stoppedRuns.has(packet.runId)) throw new Error('중단된 작업입니다.');
+            await this.terminals.request('write', { id, data: '\r' });
+          }
           if (previous.closed || this.stoppedRuns.has(packet.runId)) throw new Error('중단된 작업입니다.');
-          await this.terminals.request('write', { id, data: '\r' });
         } catch (error) { previous.awaitingNext = true; throw error; }
       }
       return { id: previous.id };
@@ -208,6 +214,7 @@ class TerminalOrchestrator {
     const explicitModel = packet.model && !packet.model.endsWith(':default') ? packet.model : null;
     const externalMcp = packet.context7 ? { context7: { type: 'http', url: 'https://mcp.context7.com/mcp' } } : {};
     if (provider === 'codex') {
+      args.push('-c', 'tui.disable_paste_burst=true');
       if (packet.context7) args.push('-c', 'mcp_servers.context7.url="https://mcp.context7.com/mcp"', '-c', 'mcp_servers.context7.startup_timeout_sec=30');
       for (const [key, value] of Object.entries(config)) {
         if (key === 'env') args.push('-c', 'mcp_servers.empty_room.env.ELECTRON_RUN_AS_NODE="1"');

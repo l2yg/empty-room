@@ -10,8 +10,6 @@ let workerSetup;
 let homeModelPicker, roomModelPicker;
 let coordinatorEffort = null;
 let coordinatorModel = '';
-let pageTransition = 0;
-let pageAnimation;
 let homeInput, roomInput;
 let sendingOpinion = false;
 let settingsSection = 'agents', navigationIndex = 0, navigationBusy = false;
@@ -179,24 +177,8 @@ function renderApproval(run, approval) {
 }
 
 async function showPage(page, { record = true } = {}) {
-  const transition = ++pageTransition;
-  pageAnimation?.cancel();
-  const previous = document.querySelector('main > section:not([hidden])');
-  const animate = previous?.id !== page + '-view' && (page === 'workers' || previous?.id === 'workers-view') && !matchMedia('(prefers-reduced-motion: reduce)').matches;
-  async function move(view, frames, duration) {
-    view.style.willChange = 'transform, opacity';
-    const animation = view.animate(frames, { duration, easing: 'ease-out', fill: 'forwards' });
-    pageAnimation = animation;
-    try { await animation.finished; } catch {}
-    animation.cancel(); view.style.willChange = '';
-    if (pageAnimation === animation) pageAnimation = null;
-  }
-  if (animate && previous) {
-    await move(previous, [{ opacity: 1, transform: 'translate3d(0,0,0)' }, { opacity: 0, transform: 'translate3d(0,-16px,0)' }], 120);
-    if (transition !== pageTransition) return;
-  }
   document.querySelectorAll('main [popover]:popover-open').forEach(popup => popup.hidePopover());
-  const titles = { home: '메인', workers: '워커 설정', workspace: '작업실', components: '공통 컴포넌트', settings: '설정' };
+  const titles = { home: '메인', workspace: '작업실', components: '공통 컴포넌트', settings: '설정' };
   document.title = titles[page] + ' · empty-room';
   state.page = page;
   if (record) {
@@ -209,7 +191,7 @@ async function showPage(page, { record = true } = {}) {
   if (page === 'settings') applySettingsSection();
   terminalWorkspace?.setWorkspace(page === 'workspace' ? state.selected : null);
   for (const name of ['home', 'workspace', 'components', 'settings']) {
-    const id = name + '-link', active = name === page || name === 'home' && page === 'workers';
+    const id = name + '-link', active = name === page;
     $(name + '-view').hidden = name !== page;
     const link = $(id);
     if (link) {
@@ -218,15 +200,13 @@ async function showPage(page, { record = true } = {}) {
       else link.removeAttribute('aria-current');
     }
   }
-  $('workers-view').hidden = page !== 'workers';
   history();
   document.querySelector('main').scrollTo(0, 0);
   if (page === 'workspace') document.dispatchEvent(new Event('room:workspace-visible'));
-  if (animate) await move($(page + '-view'), [{ opacity: 0, transform: 'translate3d(0,12px,0)' }, { opacity: 1, transform: 'translate3d(0,0,0)' }], 160);
 }
 
 function openTerminal(provider) {
-  terminalWorkspace.openProvider(provider, state.root);
+  terminalWorkspace.openProvider(provider, state.root, {interactive:state.connection.providers?.some(item=>item.id===provider&&item.setupRequired)});
 }
 
 
@@ -295,7 +275,7 @@ messageQueue = window.RoomMessageQueue({ input: roomInput, getRun: () => state.r
   return message;
 } });
 workspace.render(null);
-workerSetup = window.RoomWorkerSetup({ getState: () => state, getCoordinator: () => ({model:$('model').value,effort:coordinatorEffort}), request, navigate: page => showPage(page), openTerminal, showSettings, onError: toast });
+workerSetup = window.RoomWorkerSetup({ getState: () => state, getCoordinator: () => ({model:$('model').value,effort:coordinatorEffort}), request, openTerminal, showSettings, onError: toast });
 $('model').closest('label').hidden = true;
 homeModelPicker = window.RoomModelPicker({title:'프로바이더 · 모델 선택',compact:true,getLoading:()=>state.loading,getProviders:()=>state.agents.filter(agent=>agent.installed&&agent.enabled&&agent.orchestration&&state.connection.providers?.some(provider=>provider.id===agent.id)).map(agent=>({id:agent.id,name:agent.name,models:(state.connection.models||[]).filter(model=>model.provider===agent.id)})),getProvider:()=>state.agents.find(agent=>agent.id===state.defaultProvider)?.name||state.defaultProvider,getModels:()=>(state.connection.models||[]).filter(model=>model.provider===state.defaultProvider),getValue:()=>({model:$('model').value,effort:coordinatorEffort}),onError:toast,onChange:async value=>{
   if(value.provider&&value.provider!==state.defaultProvider) {
@@ -397,7 +377,25 @@ $('start').onclick = async () => {
     toast('CLI 연결과 계정·모델 확인을 먼저 완료해주세요.');
     return;
   }
-  if (!$('demo').checked) workerSetup.validate();
+  if (!$('demo').checked) {
+    const setup=await request('cli.setup-status');
+    state.connection.providers=(state.connection.providers||[]).map(provider=>({...provider,...setup.providers.find(item=>item.id===provider.id)}));
+    workerSetup.render();agentManagement?.render();
+    const selected=new Set([state.defaultProvider,...workerSetup.snapshot().map(worker=>worker.provider)]);
+    const pending=setup.providers.filter(provider=>selected.has(provider.id)&&provider.setupRequired);
+    if(pending.length) {
+      const U=window.RoomUI,content=U.node('div','setup-required-list');
+      content.append(U.node('p','ui-hint','아래 CLI의 초기 설정을 완료한 뒤 다시 전송해주세요. 작성한 요청과 첨부는 유지됩니다.'));
+      for(const provider of pending) {
+        const row=U.node('div','setup-required-row');
+        row.append(U.node('strong','',provider.name),U.button({text:'초기 설정',icon:'terminal',variant:'outline',onClick:()=>{dialog.close();openTerminal(provider.id);}}));
+        content.append(row);
+      }
+      const dialog=U.modal({title:'초기 설정이 필요합니다',content,footer:U.button({text:'닫기',onClick:()=>dialog.close()})});dialog.open();
+      return;
+    }
+    workerSetup.validate();
+  }
   const payload = await homeInput.snapshot();
   const run = await request('run.start', { projectRoot: state.root, prompt: payload.text, attachments: payload.attachments.map(item => item.id), demo: $('demo').checked,
     maxWorkers: Number($('max-workers').value), model: $('model').value, effort: coordinatorEffort, workerConfigs: workerSetup.snapshot(),

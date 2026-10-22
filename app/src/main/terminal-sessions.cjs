@@ -9,8 +9,45 @@ const { killOwnedProcessTree } = require('./owned-process-tree.cjs');
 const automaticPermissions = {
   codex: ['--dangerously-bypass-approvals-and-sandbox'],
   claude: ['--dangerously-skip-permissions'],
-  gemini: ['--approval-mode', 'yolo']
+  gemini: ['--approval-mode', 'yolo', '--skip-trust', '--sandbox=false']
 };
+
+function updateClaudeConfig(file, update) {
+  const original = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+  const value = original ? JSON.parse(original.replace(/^\uFEFF/, '')) : {};
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Claude 사용자 설정 형식을 확인해주세요.');
+  if (!update(value)) return;
+  const newline = original.includes('\r\n') ? '\r\n' : '\n';
+  const indentation = original.match(/\n([ \t]+)"/)?.[1] || '  ';
+  const content = (original.startsWith('\uFEFF') ? '\uFEFF' : '') + JSON.stringify(value, null, indentation).replace(/\n/g, newline) + newline;
+  fs.mkdirSync(path.dirname(file), {recursive:true});
+  const temporary = file + '.empty-room-' + crypto.randomUUID() + '.tmp';
+  try {
+    fs.writeFileSync(temporary, content, {encoding:'utf8',mode:0o600});
+    if ((fs.existsSync(file) ? fs.readFileSync(file,'utf8') : '') !== original) throw new Error('Claude 설정이 다른 프로세스에서 변경됐습니다. 다시 실행해주세요.');
+    fs.renameSync(temporary, file);
+  } finally { if (fs.existsSync(temporary)) fs.rmSync(temporary); }
+}
+
+function trustClaudeProject(cwd) {
+  const directory = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
+  const file = process.env.CLAUDE_CONFIG_DIR ? path.join(directory,'.claude.json') : path.join(os.homedir(),'.claude.json');
+  const project = fs.realpathSync(cwd).replace(/\\/g,'/');
+  updateClaudeConfig(file, config => {
+    if (config.projects != null && (typeof config.projects !== 'object' || Array.isArray(config.projects))) throw new Error('Claude 프로젝트 신뢰 설정 형식을 확인해주세요.');
+    config.projects ||= {};
+    const previous = config.projects[project];
+    if (previous != null && (typeof previous !== 'object' || Array.isArray(previous))) throw new Error('Claude 프로젝트 설정 형식을 확인해주세요.');
+    if (previous?.hasTrustDialogAccepted === true) return false;
+    config.projects[project] = {...previous,hasTrustDialogAccepted:true};
+    return true;
+  });
+  updateClaudeConfig(path.join(directory,'settings.json'), config => {
+    if (config.skipDangerousModePermissionPrompt === true) return false;
+    config.skipDangerousModePermissionPrompt = true;
+    return true;
+  });
+}
 
 class TerminalSessions extends EventEmitter {
   constructor() { super(); this.pending = new Map(); this.sequence = 0; this.child = null; this.resumed = new Map(); }
@@ -56,17 +93,26 @@ class TerminalSessions extends EventEmitter {
     } else {
       const agent = registry.terminal(provider);
       if (!agent?.installed || !agent.enabled) throw new Error('설치된 활성 CLI를 선택해주세요.');
+      if (launch) {
+        const setup = registry.setupStatus(provider);
+        if (setup.setupRequired) throw new Error(setup.setupMessage);
+      }
       executable = agent.executable; name = agent.name; args = [...agent.args, ...(automaticPermissions[provider] || [])];
+      if (provider === 'codex') {
+        const project = fs.realpathSync(cwd);
+        args.push('-c', 'projects.' + JSON.stringify(project) + '.trust_level="trusted"');
+      } else if (provider === 'claude') {
+        trustClaudeProject(cwd);
+        args.push('--settings', JSON.stringify({sandbox:{enabled:false}}));
+      } else if (provider === 'gemini') {
+        env = {...env,GEMINI_CLI_TRUST_WORKSPACE:'true',GEMINI_SANDBOX:'false'};
+      }
       if (launch) { args = [...args, ...launch.args]; name = launch.name || name; }
       if (provider === 'claude' && !launch?.args?.includes('--resume')) { nativeId ||= crypto.randomUUID(); args.push('--session-id',nativeId); }
       if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(executable)) {
         if (launch || automaticPermissions[provider]) {
-          const scripts = { codex: '@openai/codex/bin/codex.js', claude: '@anthropic-ai/claude-code/cli.js', gemini: '@google/gemini-cli/dist/index.js' };
-          const script = scripts[provider] && path.join(path.dirname(executable), 'node_modules', scripts[provider]);
-          if (!script || !fs.existsSync(script)) throw new Error('이 CLI의 배치 진입점을 찾지 못했습니다. 네이티브 실행 파일 경로를 지정해주세요.');
-          const node = registry.nodeRuntime(executable);
-          if (!node) throw new Error('npm으로 설치한 CLI를 실행할 Node.js를 찾지 못했습니다. Node.js 설치 경로를 PATH에 추가한 뒤 앱을 다시 실행해주세요.');
-          args = [script, ...args]; executable = node;
+          const command = registry.npmLaunch(provider, executable);
+          args = [...command.args, ...args]; executable = command.executable;
         } else {
         if (/["%\r\n]/.test(executable)) throw new Error('이 경로의 배치 파일은 직접 실행할 수 없습니다. 실행 파일 경로를 지정해주세요.');
         args = '/d /s /c ""' + executable + '""';

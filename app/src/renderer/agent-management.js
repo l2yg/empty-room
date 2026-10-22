@@ -39,10 +39,11 @@ window.RoomAgentManagement = ({ container, hasActiveRun, onChange, onConnect, on
     }
     const command = U.node('code', '', agent.command); command.title = agent.executable || agent.command;
     name.append(U.badge({ text: agent.installed ? '설치 감지됨' : '설치 확인 필요', status: agent.installed ? 'completed' : 'pending' }));
+    const setup = getConnection?.()?.providers?.find(provider=>provider.id===agent.id);
     if (agent.orchestration) {
       const connection = getConnection?.() || {};
       const ready = connection.providers?.some(provider=>provider.id===agent.id);
-      name.append(U.badge({ text: ready ? '터미널 실행 가능' : '연결 필요', status: ready ? 'completed' : 'pending' }));
+      name.append(U.badge({ text: setup?.setupRequired ? '초기 설정 필요' : ready ? '터미널 실행 가능' : '연결 필요', status: ready && !setup?.setupRequired ? 'completed' : 'pending' }));
     }
     identity.append(name, command, U.node('small', '', agent.installed ? agent.orchestration ? '구조화 실행 연결 지원' : '실행 파일 감지됨 · 구조화 실행 어댑터 미연동' : agent.executable ? '저장된 실행 파일을 찾지 못했습니다.' : '설치 또는 경로 지정 필요'));
     const actions = U.node('div', 'agent-manager-actions');
@@ -56,7 +57,7 @@ window.RoomAgentManagement = ({ container, hasActiveRun, onChange, onConnect, on
     toggle.onclick = () => perform(() => window.room.agents('save', { id: agent.id, enabled: !agent.enabled }));
     const defaultButton = U.button({ text: snapshot.defaultProvider === agent.id ? '기본 도구' : '기본으로 선택', variant: 'outline', size: 'sm', disabled: busy || hasActiveRun() || !agent.installed || !agent.enabled || snapshot.defaultProvider === agent.id, onClick: () => perform(() => window.room.agents('save', { id: agent.id, setDefault: true })) });
     const settings = U.button({ text: '연결 설정', icon: 'settings', size: 'sm', variant: 'ghost', disabled: busy || hasActiveRun(), onClick: () => configure(agent) });
-    primaryActions.append(toggle,U.button({ text: 'CLI 열기', icon: 'terminal', size: 'sm', variant: 'outline', disabled: busy || !agent.installed || !agent.enabled, onClick: () => onTerminal(agent.id) }),settings);
+    primaryActions.append(toggle,U.button({ text: setup?.setupRequired ? '초기 설정' : 'CLI 열기', icon: 'terminal', size: 'sm', variant: 'outline', disabled: busy || !agent.installed || !agent.enabled, onClick: () => onTerminal(agent.id) }),settings);
     secondaryActions.append(defaultButton);
     if (agent.docs) secondaryActions.append(U.button({ text: '설치 안내', icon: 'arrow_forward', size: 'sm', variant: 'ghost', disabled: busy, onClick: () => perform(() => window.room.agents('docs', { id: agent.id })) }));
     actions.append(primaryActions,secondaryActions); result.append(emblem, identity, actions); return result;
