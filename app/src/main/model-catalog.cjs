@@ -3,9 +3,10 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const readline = require('node:readline');
+const { killOwnedProcessTree } = require('./owned-process-tree.cjs');
 
 class ModelCatalog {
-  constructor(registry) { this.registry = registry; this.cache = new Map(); this.pending = new Map(); }
+  constructor(registry) { this.registry = registry; this.cache = new Map(); this.pending = new Map(); this.probes = new Map(); this.closing = false; }
   fallback(agent) {
     return { id: agent.id + ':default', name: agent.name + ' CLI 기본 모델', provider: agent.id, default: false, defaultEffort: null, efforts: [], source: 'cli-default' };
   }
@@ -25,6 +26,7 @@ class ModelCatalog {
     return { models, source: 'cli-cache', fetchedAt: Number.isFinite(fetched) ? fetched : null, stale: !Number.isFinite(fetched) || Date.now() - fetched > 86400000 };
   }
   probe(agent, kind) {
+    if (this.closing) return Promise.reject(new Error('앱 종료 중에는 모델 정보를 조회할 수 없습니다.'));
     return new Promise((resolve, reject) => {
       const entry = this.registry.terminal(agent.id);
       let executable = entry.executable, prefix = [];
@@ -32,17 +34,27 @@ class ModelCatalog {
       if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(executable)) {
         const script = path.join(path.dirname(executable), 'node_modules', kind === 'claude' ? '@anthropic-ai/claude-code/cli.js' : '@google/gemini-cli/dist/index.js');
         if (!fs.existsSync(script)) { reject(new Error('CLI 메타데이터 진입점을 찾지 못했습니다.')); return; }
-        executable = process.execPath; prefix = [script]; env.ELECTRON_RUN_AS_NODE = '1';
+        const node = this.registry.nodeRuntime(executable);
+        if (!node) { reject(new Error('npm CLI의 모델 정보를 조회할 Node.js를 찾지 못했습니다.')); return; }
+        executable = node; prefix = [script];
       }
       const args = kind === 'claude' ? ['--print', '--verbose', '--input-format', 'stream-json', '--output-format', 'stream-json', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}'] : ['--acp'];
       const child = spawn(executable, [...prefix, ...args], { cwd: os.homedir(), env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
       const lines = readline.createInterface({ input: child.stdout });
-      let settled = false, bytes = 0;
+      let settled = false, bytes = 0, cleanup;
       const finish = (error, result) => {
-        if (settled) return; settled = true; clearTimeout(timer); lines.close(); child.stdin.destroy(); child.kill();
-        if (error) reject(error); else resolve(result);
+        if (settled) return cleanup;
+        settled = true; clearTimeout(timer); lines.close(); child.stdin.destroy();
+        cleanup = (async () => {
+          try { if (child.pid && child.exitCode === null && child.signalCode === null) await killOwnedProcessTree(child.pid); }
+          catch (failure) { error ||= failure; }
+          finally { child.kill(); this.probes.delete(child); }
+          if (error) reject(error); else resolve(result);
+        })();
+        return cleanup;
       };
       const timer = setTimeout(() => finish(new Error('CLI 모델 정보 조회 시간이 초과되었습니다.')), 8000);
+      this.probes.set(child, () => finish(new Error('앱 종료로 모델 정보 조회를 중단했습니다.')));
       const send = value => child.stdin.write(JSON.stringify(value) + '\n');
       child.stdin.on('error', () => finish(new Error('CLI 모델 정보 연결이 종료되었습니다.')));
       child.on('error', () => finish(new Error('CLI 모델 정보 프로세스를 실행하지 못했습니다.')));
@@ -77,10 +89,15 @@ class ModelCatalog {
     });
   }
   load(agent, force = false) {
+    if (this.closing) return Promise.reject(new Error('앱 종료 중에는 모델 정보를 조회할 수 없습니다.'));
     const key = agent.id + '\0' + agent.executable;
     if (this.pending.has(key)) return this.pending.get(key);
     const task = this.read(agent, force).finally(() => this.pending.delete(key));
     this.pending.set(key, task); return task;
+  }
+  async close() {
+    this.closing = true;
+    await Promise.allSettled([...this.probes.values()].map(stop => stop()));
   }
   async read(agent, force = false) {
     const previous = this.cache.get(agent.id);

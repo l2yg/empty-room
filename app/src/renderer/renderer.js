@@ -1,5 +1,5 @@
 const $ = id => document.getElementById(id);
-const state = { runs: new Map(), selected: null, root: '', connection: {}, defaultProvider: 'codex', agents: [], agentsReady: false };
+const state = { runs: new Map(), selected: null, page: 'home', root: '', connection: {}, defaultProvider: 'codex', agents: [], agentsReady: false, loading: true, loadError: null, selectingProject: false };
 const labels = { planning: '계획 중', pending: '대기', starting: '준비 중', running: '작업 중', waiting: '응답 대기', completed: '완료', failed: '실패', stopped: '중단', blocked: '차단' };
 let cliConnection;
 let agentManagement;
@@ -14,6 +14,31 @@ let pageTransition = 0;
 let pageAnimation;
 let homeInput, roomInput;
 let sendingOpinion = false;
+let settingsSection = 'agents', navigationIndex = 0, navigationBusy = false;
+const navigationEntries = [{ page:'home', selected:null, settings:'agents' }];
+
+function updateNavigation() {
+  $('navigation-back').disabled = navigationBusy || navigationIndex === 0;
+  $('navigation-forward').disabled = navigationBusy || navigationIndex === navigationEntries.length - 1;
+}
+
+async function navigateHistory(delta) {
+  const index = navigationIndex + delta;
+  if (navigationBusy || index < 0 || index >= navigationEntries.length) return;
+  navigationBusy = true; navigationIndex = index; updateNavigation();
+  const entry = navigationEntries[index];
+  state.selected = entry.selected; settingsSection = entry.settings;
+  try { render(); await showPage(entry.page, { record:false }); }
+  finally { navigationBusy = false; updateNavigation(); }
+}
+
+$('navigation-back').onclick = () => navigateHistory(-1).catch(toast);
+$('navigation-forward').onclick = () => navigateHistory(1).catch(toast);
+document.addEventListener('keydown', event => {
+  if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || !['ArrowLeft','ArrowRight'].includes(event.key)) return;
+  if (event.defaultPrevented || event.isComposing || event.target.closest?.('.terminal-surface, dialog[open]') || document.querySelector('dialog[open]')) return;
+  event.preventDefault(); navigateHistory(event.key === 'ArrowLeft' ? -1 : 1).catch(toast);
+});
 
 function element(tag, className, text) {
   const node = document.createElement(tag);
@@ -60,23 +85,56 @@ function connection(raw) {
   homeModelPicker?.update();roomModelPicker?.update();
 }
 
+function relativeTime(timestamp, now = Date.now()) {
+  const seconds = Math.max(0, Math.floor((now - Number(timestamp) * 1000) / 1000));
+  if (!Number.isFinite(seconds)) return '시간 정보 없음';
+  if (seconds <= 60) return '방금';
+  for (const [duration, label] of [[31536000,'년'],[604800,'주'],[86400,'일'],[3600,'시간']]) {
+    if (seconds >= duration) return Math.floor(seconds / duration) + label + ' 전';
+  }
+  return Math.max(2, Math.floor(seconds / 60)) + '분 전';
+}
+function refreshHistoryTimes() {
+  if (document.visibilityState !== 'visible') return;
+  for (const time of $('history').querySelectorAll('time[data-created-at]')) time.textContent = relativeTime(time.dataset.createdAt);
+}
+setInterval(refreshHistoryTimes, 30000);
+document.addEventListener('visibilitychange', refreshHistoryTimes);
+let historySignature = '';
 function history() {
-  if (!state.runs.size) return;
+  $('history').setAttribute('aria-busy', String(state.loading));
   const items = [...state.runs.values()].sort((a, b) => b.createdAt - a.createdAt);
+  const signature = JSON.stringify([state.loading, !!state.loadError, state.page === 'workspace' ? state.selected : null, items.map(run => [run.id, run.prompt, run.status, run.demo, run.createdAt])]);
+  if (signature === historySignature) return;
+  historySignature = signature;
+  if (state.loading) { $('history').replaceChildren(window.RoomUI.loading({text:'작업 기록 불러오는 중…',compact:true})); return; }
+  if (state.loadError) { $('history').replaceChildren(element('p','empty-history','작업 기록을 불러오지 못했습니다. 다시 시도해주세요.')); return; }
+  if (!state.runs.size) { $('history').replaceChildren(element('p','empty-history','아직 작업이 없어요. 새로운 아이디어를 남겨보세요.')); return; }
+  const scrollTop = $('history').scrollTop;
   $('history').replaceChildren(...items.map(run => {
-    const button = element('button', 'history-item' + (run.id === state.selected ? ' active' : ''));
-    const time = new Date(run.createdAt * 1000).toLocaleTimeString('ko', { hour: '2-digit', minute: '2-digit' });
-    button.append(element('span', '', run.prompt), element('small', '', (run.demo ? 'DEMO · ' : '') + (labels[run.status] || run.status) + ' · ' + time));
+    const selected = state.page === 'workspace' && run.id === state.selected;
+    const button = element('button', 'history-item' + (selected ? ' active' : ''));
+    if (selected) button.setAttribute('aria-current','page');
+    const time = element('time','',relativeTime(run.createdAt)); time.dataset.createdAt = run.createdAt;
+    const date = new Date(run.createdAt * 1000);
+    if (Number.isFinite(date.getTime())) { time.dateTime = date.toISOString(); time.title = date.toLocaleString('ko-KR'); }
+    const detail = element('small','',(run.demo ? 'DEMO · ' : '') + (labels[run.status] || run.status) + ' · '); detail.append(time);
+    button.append(element('span', '', run.prompt), detail);
     button.onclick = () => { state.selected = run.id; render(); showPage('workspace'); };
     return button;
   }));
+  $('history').scrollTop = scrollTop;
 }
 
 function render() {
+  terminalWorkspace?.setWorkspace(state.page === 'workspace' ? state.selected : null);
   roomModelPicker?.update();
   history();
   cliConnection?.render();
   agentManagement?.render();
+  if (state.loading || state.loadError) {
+    $('approval-panel').hidden = true; $('room-empty').hidden = true; $('room-layout').hidden = true; return;
+  }
   const run = state.runs.get(state.selected);
   messageQueue?.update(run);
   if (!run) {
@@ -93,7 +151,6 @@ function render() {
   }
   $('approval-panel').hidden = !pending.length;
   workspace?.render(run);
-  if (sendingOpinion) $('message-send').disabled = true;
 }
 
 function renderApproval(run, approval) {
@@ -121,7 +178,7 @@ function renderApproval(run, approval) {
   $('approval-panel').append(container);
 }
 
-async function showPage(page, terminalOptions = {}) {
+async function showPage(page, { record = true } = {}) {
   const transition = ++pageTransition;
   pageAnimation?.cancel();
   const previous = document.querySelector('main > section:not([hidden])');
@@ -139,33 +196,52 @@ async function showPage(page, terminalOptions = {}) {
     if (transition !== pageTransition) return;
   }
   document.querySelectorAll('main [popover]:popover-open').forEach(popup => popup.hidePopover());
-  const titles = { home: '메인', workers: '워커 설정', workspace: '작업실', components: '공통 컴포넌트', samples: '페이지 샘플', settings: '설정', terminal: 'CLI 터미널' };
+  const titles = { home: '메인', workers: '워커 설정', workspace: '작업실', components: '공통 컴포넌트', settings: '설정' };
   document.title = titles[page] + ' · empty-room';
-  for (const name of ['home', 'workspace', 'components', 'samples', 'settings', 'terminal']) {
+  state.page = page;
+  if (record) {
+    const entry = { page, selected:state.selected, settings:settingsSection };
+    if (JSON.stringify(navigationEntries[navigationIndex]) !== JSON.stringify(entry)) {
+      navigationEntries.splice(navigationIndex + 1); navigationEntries.push(entry); navigationIndex++;
+    }
+    updateNavigation();
+  }
+  if (page === 'settings') applySettingsSection();
+  terminalWorkspace?.setWorkspace(page === 'workspace' ? state.selected : null);
+  for (const name of ['home', 'workspace', 'components', 'settings']) {
     const id = name + '-link', active = name === page || name === 'home' && page === 'workers';
     $(name + '-view').hidden = name !== page;
-    $(id).classList.toggle('active', active);
-    if (active) $(id).setAttribute('aria-current', 'page');
-    else $(id).removeAttribute('aria-current');
+    const link = $(id);
+    if (link) {
+      link.classList.toggle('active', active);
+      if (active) link.setAttribute('aria-current', 'page');
+      else link.removeAttribute('aria-current');
+    }
   }
   $('workers-view').hidden = page !== 'workers';
-  window.scrollTo(0, 0);
-  if (page === 'terminal') terminalWorkspace?.show({ projectRoot: state.root, ...terminalOptions });
+  history();
+  document.querySelector('main').scrollTo(0, 0);
+  if (page === 'workspace') document.dispatchEvent(new Event('room:workspace-visible'));
   if (animate) await move($(page + '-view'), [{ opacity: 0, transform: 'translate3d(0,12px,0)' }, { opacity: 1, transform: 'translate3d(0,0,0)' }], 160);
 }
 
 function openTerminal(provider) {
-  showPage('terminal', { provider });
+  terminalWorkspace.openProvider(provider, state.root);
 }
 
+
 function showSettings(section = 'agents') {
+  settingsSection = section;
   showPage('settings');
-  $('connection-panel').hidden = section !== 'agents';
-  $('settings-appearance-panel').hidden = section !== 'appearance';
+}
+
+function applySettingsSection() {
+  $('connection-panel').hidden = settingsSection !== 'agents';
+  $('settings-appearance-panel').hidden = settingsSection !== 'appearance';
   for (const name of ['agents', 'appearance']) {
     const button = $('settings-' + name + '-link');
-    button.classList.toggle('active', name === section);
-    if (name === section) button.setAttribute('aria-current', 'page');
+    button.classList.toggle('active', name === settingsSection);
+    if (name === settingsSection) button.setAttribute('aria-current', 'page');
     else button.removeAttribute('aria-current');
   }
 }
@@ -181,7 +257,7 @@ function syncWindowAppearance() {
     for (const backdrop of backdrops) { context.fillStyle = backdrop; context.fillRect(0, 0, 1, 1); }
     return '#' + [...context.getImageData(0, 0, 1, 1).data].slice(0, 3).map(channel => channel.toString(16).padStart(2, '0')).join('');
   }
-  window.room.appearance({ background: composite(colors.getPropertyValue('--bg').trim()), foreground: composite(colors.getPropertyValue('--text').trim()) }).catch(toast);
+  window.room.appearance({ background: composite(colors.getPropertyValue('--sidebar').trim()), foreground: composite(colors.getPropertyValue('--text').trim()) }).catch(toast);
 }
 
 document.addEventListener('room:modal-change', syncWindowAppearance);
@@ -206,23 +282,12 @@ document.querySelector('.glow').addEventListener('animationend', () => {
   document.documentElement.classList.add('lamp-lit');
 }, { once: true });
 window.RoomShowcase($('components-view'));
-const samplesLink = element('button', 'page-link');
-samplesLink.id = 'samples-link';
-const samplesIcon = element('span', 'ui-icon ui-icon-content_copy');
-samplesIcon.setAttribute('aria-hidden', 'true');
-samplesLink.append(samplesIcon, document.createTextNode('페이지 샘플'));
-$('settings-link').before(samplesLink);
-samplesLink.onclick = () => showPage('samples');
-const terminalLink = element('button', 'page-link'); terminalLink.id = 'terminal-link';
-const terminalIcon = element('span', 'ui-icon ui-icon-terminal'); terminalIcon.setAttribute('aria-hidden', 'true');
-terminalLink.append(terminalIcon, document.createTextNode('CLI 터미널')); $('settings-link').before(terminalLink);
-terminalLink.onclick = () => showPage('terminal');
-terminalWorkspace = window.RoomTerminalWorkspace({ container: $('terminal-view'), onError: toast });
+terminalWorkspace = window.RoomTerminalSessions({ onError: toast });
 const homeComposer = document.querySelector('#home-view .composer');
 homeInput = window.RoomUI.chatInput({ textarea: $('prompt'), submit: $('start'), header: homeComposer.querySelector('.project-row'), controls: $('home-settings-trigger'), label: '에이전트에게 맡길 작업' });
 homeComposer.replaceWith(homeInput.element);
 roomInput = window.RoomUI.chatInput({ element: $('message-form'), textarea: $('message-body'), submit: $('message-send'), status: $('message-delivery'), label: '코디네이터에게 메시지', maxLength: 16000 });
-workspace = window.RoomWorkspace({ getRun: () => state.runs.get(state.selected), terminals: terminalWorkspace, labels, input: roomInput });
+workspace = window.RoomWorkspace({ getRun: () => state.runs.get(state.selected), getModels: () => state.connection.models || [], terminals: terminalWorkspace, labels, input: roomInput, onStop: confirmStop });
 $('workspace-view').querySelector('.room-header-actions').append($('room-chat-actions'));
 messageQueue = window.RoomMessageQueue({ input: roomInput, getRun: () => state.runs.get(state.selected), onError: toast, send: async item => {
   const message = await request('run.message', { runId: item.runId, target: 'coordinator', body: item.text, attachments: item.attachments.map(attachment => attachment.id), clientOperationId: item.id });
@@ -232,7 +297,7 @@ messageQueue = window.RoomMessageQueue({ input: roomInput, getRun: () => state.r
 workspace.render(null);
 workerSetup = window.RoomWorkerSetup({ getState: () => state, getCoordinator: () => ({model:$('model').value,effort:coordinatorEffort}), request, navigate: page => showPage(page), openTerminal, showSettings, onError: toast });
 $('model').closest('label').hidden = true;
-homeModelPicker = window.RoomModelPicker({title:'프로바이더 · 모델 선택',compact:true,getProviders:()=>state.agents.filter(agent=>agent.installed&&agent.enabled&&agent.orchestration&&state.connection.providers?.some(provider=>provider.id===agent.id)).map(agent=>({id:agent.id,name:agent.name,models:(state.connection.models||[]).filter(model=>model.provider===agent.id)})),getProvider:()=>state.agents.find(agent=>agent.id===state.defaultProvider)?.name||state.defaultProvider,getModels:()=>(state.connection.models||[]).filter(model=>model.provider===state.defaultProvider),getValue:()=>({model:$('model').value,effort:coordinatorEffort}),onError:toast,onChange:async value=>{
+homeModelPicker = window.RoomModelPicker({title:'프로바이더 · 모델 선택',compact:true,getLoading:()=>state.loading,getProviders:()=>state.agents.filter(agent=>agent.installed&&agent.enabled&&agent.orchestration&&state.connection.providers?.some(provider=>provider.id===agent.id)).map(agent=>({id:agent.id,name:agent.name,models:(state.connection.models||[]).filter(model=>model.provider===agent.id)})),getProvider:()=>state.agents.find(agent=>agent.id===state.defaultProvider)?.name||state.defaultProvider,getModels:()=>(state.connection.models||[]).filter(model=>model.provider===state.defaultProvider),getValue:()=>({model:$('model').value,effort:coordinatorEffort}),onError:toast,onChange:async value=>{
   if(value.provider&&value.provider!==state.defaultProvider) {
     const snapshot=await window.room.agents('save',{id:value.provider,setDefault:true});state.defaultProvider=snapshot.defaultProvider;state.agents=snapshot.agents;
   }
@@ -249,7 +314,6 @@ roomModelPicker = window.RoomModelPicker({title:'코디네이터 모델',compact
 roomInput.element.querySelector('.ui-chat-footer').insertBefore(roomModelPicker.element, $('message-send'));
 $('home-link').onclick = () => showPage('home');
 $('room-start-new').onclick = () => showPage('home');
-$('workspace-link').onclick = () => showPage('workspace');
 $('components-link').onclick = () => showPage('components');
 $('settings-link').onclick = () => showSettings();
 $('connection-toggle').onclick = () => showSettings();
@@ -280,14 +344,36 @@ agentManagement = window.RoomAgentManagement({ container: $('agent-management'),
   onConnect: openConnectionSettings,
   onTerminal: openTerminal
 });
+const homeLoading = element('div','bootstrap-state'), roomLoading = element('div','bootstrap-state');
+homeInput.element.before(homeLoading); $('room-empty').before(roomLoading);
+function renderBootstrap() {
+  for (const area of [homeLoading, roomLoading]) {
+    const showLoading = state.loading && area !== homeLoading;
+    area.hidden = !showLoading && !state.loadError;
+    area.replaceChildren();
+    if (showLoading) area.append(window.RoomUI.loading({text:'작업 기록과 프로젝트 폴더를 불러오고 있습니다…'}));
+    else if (state.loadError) area.append(element('p','ui-hint','작업실 정보를 불러오지 못했습니다.'),window.RoomUI.button({text:'다시 불러오기',icon:'refresh',variant:'outline',onClick:loadApp}));
+  }
+  homeInput.setDisabled(state.loading || !!state.loadError);
+  homeModelPicker.update();
+  $('choose-project').disabled = state.loading || !!state.loadError || state.selectingProject;
+  renderProject(); render();
+}
 function renderProject() {
   const root=state.root;
-  $('project-path').textContent=root||'작업할 폴더를 선택해주세요';
+  const waiting = state.loading || state.selectingProject;
+  $('project-path').replaceChildren(...(waiting?[window.RoomUI.loading({text:state.loading?'프로젝트 폴더 불러오는 중…':'프로젝트 폴더 선택 중…',compact:true})]:[document.createTextNode(state.loadError?'프로젝트 정보를 불러오지 못했습니다.':root||'작업할 폴더를 선택해주세요')]));
+  $('choose-project').setAttribute('aria-busy',String(waiting));
   $('choose-project').title=root||'작업할 프로젝트 폴더 선택';
   $('choose-project').setAttribute('aria-label',root?'프로젝트 폴더 변경: '+root:'작업할 프로젝트 폴더 선택');
 }
-$('choose-project').onclick = () => action($('choose-project'), async () => { const root = await window.room.chooseProject(); if (root) { state.root = root; renderProject(); } });
+$('choose-project').onclick = () => action($('choose-project'), async () => {
+  state.selectingProject=true;renderProject();
+  try { const root = await window.room.chooseProject(); if (root) state.root=root; }
+  finally { state.selectingProject=false;renderProject(); }
+});
 $('start').onclick = async () => {
+  if (state.loading || state.loadError) return;
   homeInput.setBusy(true);
   try { await action($('start'), async () => {
   if (!state.root) { toast('프로젝트 폴더를 먼저 선택해주세요.'); return; }
@@ -322,7 +408,29 @@ $('start').onclick = async () => {
   state.selected = run.id; render(); showPage('workspace');
   }); } finally { homeInput.setBusy(false); }
 };
-$('stop').onclick = () => action($('stop'), () => request('run.stop', { runId: state.selected }));
+let stopPending = false;
+async function confirmStop() {
+  const run = state.runs.get(state.selected);
+  if (stopPending || !run || ['completed','failed','stopped','blocked'].includes(run.status)) return;
+  stopPending = true;
+  try {
+    const accepted = await window.RoomUI.confirm({title:'모든 작업을 중단할까요?',message:'코디네이터와 모든 워커의 현재 응답을 취소하고 배정·메시지 전달을 중단합니다. CLI 화면과 프로세스는 유지됩니다.',confirmText:'모든 작업 중단',cancelText:'계속 작업',clickOnly:true});
+    if (!accepted) return;
+    const current = state.runs.get(run.id);
+    if (!current || (current.round||0)!==(run.round||0) || current.orchestrationStartedAt !== run.orchestrationStartedAt || ['completed','failed','stopped','blocked'].includes(current.status)) return;
+    const updated = await request('run.stop',{runId:run.id});
+    const latest = state.runs.get(updated.id);
+    if (!latest || latest.sequence <= updated.sequence) state.runs.set(updated.id,updated);
+    render();
+  } catch(error) {toast(error);} finally {stopPending=false;}
+}
+document.addEventListener('keydown',event=>{
+  if(event.key!=='Escape'||event.isComposing||event.repeat||event.defaultPrevented||state.page!=='workspace')return;
+  if(document.querySelector('dialog[open],[popover]:popover-open')||event.target.closest?.('.terminal-surface'))return;
+  const run=state.runs.get(state.selected);
+  if(!run||['completed','failed','stopped','blocked'].includes(run.status))return;
+  event.preventDefault();confirmStop();
+});
 $('message-form').onsubmit = async event => {
   event.preventDefault();
   if (sendingOpinion) return;
@@ -333,9 +441,11 @@ $('message-form').onsubmit = async event => {
   try { payload = await roomInput.snapshot(); } catch (error) { sendingOpinion = false; roomInput.setBusy(false); toast(error); return; }
   try {
     const run = state.runs.get(runId);
-    messageQueue.enqueue(runId, payload);
+    const running = run && !['completed','failed','stopped','blocked'].includes(run.status);
+    if (running) await request('run.message',{runId,target:'coordinator',body:payload.text,attachments:payload.attachments.map(item=>item.id),clientOperationId:crypto.randomUUID()});
+    else messageQueue.enqueue(runId, payload);
     roomInput.clearSubmitted(payload);
-    if (state.selected === runId) $('message-delivery').textContent = '전송 대기에 추가했습니다. 완료 후 순서대로 전달합니다.';
+    if (state.selected === runId) $('message-delivery').textContent = running ? '진행 중인 코디네이터 수신함에 전달했습니다.' : '전송 대기에 추가했습니다. 순서대로 전달합니다.';
     messageQueue.update(run);
   } catch (error) { toast(error); }
   finally { sendingOpinion = false; roomInput.setBusy(false); render(); }
@@ -365,20 +475,26 @@ window.room.subscribe(event => {
   }
 });
 
-window.room.bootstrap().then(value => {
-  $('backend-dot').classList.add('online'); $('backend-state').textContent = '작업실 준비됨';
-  state.root = value.settings.projectRoot || '';
-  renderProject();
-  for (const run of value.runs) state.runs.set(run.id, run);
-  coordinatorModel = value.settings.model || '';
-  coordinatorEffort = value.settings.effort || null;
-  try {
-    const saved=JSON.parse(localStorage.getItem('empty-room.coordinator-model')||'null');
-    if(saved&&typeof saved.model==='string') {coordinatorModel=saved.model;coordinatorEffort=typeof saved.effort==='string'?saved.effort:null;}
-  } catch(error) {toast(new Error('저장된 모델 설정을 읽지 못했습니다. CLI 기본값을 사용합니다.'));}
-  connection(value.connection);
-  cliConnection.bootstrap(value.settings.executable, value.detectedCli, value.connection);
-  agentManagement.load();
-  homeModelPicker.update();workerSetup.render();
-  render();
-}).catch(error => { $('backend-state').textContent = '준비 실패'; cliConnection.disconnected(error.message); });
+function loadApp() {
+  state.loading=true;state.loadError=null;renderBootstrap();
+  return window.room.bootstrap().then(value => {
+    $('backend-dot').classList.add('online'); $('backend-state').textContent = '작업실 준비됨';
+    state.root = value.settings.projectRoot || '';
+    for (const run of value.runs) state.runs.set(run.id, run);
+    coordinatorModel = value.settings.model || '';
+    coordinatorEffort = value.settings.effort || null;
+    try {
+      const saved=JSON.parse(localStorage.getItem('empty-room.coordinator-model')||'null');
+      if(saved&&typeof saved.model==='string') {coordinatorModel=saved.model;coordinatorEffort=typeof saved.effort==='string'?saved.effort:null;}
+    } catch(error) {toast(new Error('저장된 모델 설정을 읽지 못했습니다. CLI 기본값을 사용합니다.'));}
+    connection(value.connection);
+    cliConnection.bootstrap(value.settings.executable, value.detectedCli, value.connection);
+    agentManagement.load();
+    homeModelPicker.update();workerSetup.render();
+    state.loading=false;renderBootstrap();
+  }).catch(error => {
+    state.loading=false;state.loadError=error.message||String(error);renderBootstrap();
+    $('backend-state').textContent = '준비 실패'; cliConnection.disconnected(error.message);
+  });
+}
+loadApp();

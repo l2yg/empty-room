@@ -13,7 +13,7 @@ window.RoomCliConnection = ({ request, onConnection, hasActiveRun }) => {
     const badge = $('cli-connection-status'); badge.textContent = ready ? status : error ? '연결 불가' : '준비 중';
     badge.dataset.status = error ? 'failed' : usable() ? 'completed' : busy || pending ? 'running' : 'pending';
     $('cli-dot').classList.toggle('online', usable());
-    $('cli-state').textContent = '기본 · '+(value.providers?.find(provider=>provider.id===value.defaultProvider)?.name||'CLI');
+    $('cli-state').textContent = value.providers?.find(provider=>provider.id===value.defaultProvider)?.name||'CLI';
     $('connection-toggle').title = !ready ? 'CLI 준비 중' : usable() ? '연결됨' : pending ? '로그인 대기' : value.connected ? '연결 확인 필요' : 'CLI 연결하기';
     $('cli-summary').textContent = usable() ? '설치된 CLI '+value.providers.length+'개 · 작업 시작 시 실제 터미널을 실행합니다.' : '설치된 활성 CLI를 등록해주세요.';
     $('cli-guidance').textContent = !ready ? '앱 실행 엔진을 준비하고 있습니다.' : busy ? status + '… 잠시만 기다려주세요.' : pending ? '브라우저에서 로그인을 완료하세요. 이 화면에서 완료 여부를 자동 확인합니다.' : changing ? '경로가 변경되었습니다. 다시 연결하면 새 경로를 사용합니다.' : locked ? '작업이 진행 중입니다. 계정 상태는 확인할 수 있고 연결 경로는 작업 종료 후 바꿀 수 있습니다.' : usable() ? '이제 프로젝트와 요청을 선택해 작업을 시작할 수 있습니다.' : value.connected ? authenticated() ? '상태 새로고침으로 모델 목록을 다시 확인하세요.' : '기존 CLI 인증을 사용할 수 없으면 ChatGPT로 로그인하세요.' : path ? '연결하기를 눌러 CLI 실행과 계정 상태를 확인하세요.' : 'Codex CLI를 설치했거나 확장을 설치했다면 설치 다시 확인을 누르세요. 파일 경로를 직접 지정해도 됩니다.';

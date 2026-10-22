@@ -1,0 +1,11 @@
+{
+  "automation": {
+    "memory": true,
+    "routing": true,
+    "maxParallel": 4,
+    "perProviderLimit": 2,
+    "context7": true,
+    "workflow": "auto",
+    "profiles": {}
+  }
+}

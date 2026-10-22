@@ -68,6 +68,7 @@ class TerminalClient:
             raise ValueError("터미널 실행 맥락을 찾을 수 없습니다.")
         if method == "turn/start":
             turn_id = uuid.uuid4().hex
+            session.pop("pendingOutput", None)
             session.update(turnId=turn_id, schema=params.get("outputSchema"), active=True)
             await self.on_event("turn/started", {"threadId": params["threadId"], "turn": {"id": turn_id}})
             packet = {**session["instructions"], **params, "turnId": turn_id, "history": session["history"][-12:]}
@@ -83,18 +84,30 @@ class TerminalClient:
             # New opinions remain in the bounded inbox and are read through MCP.
             raise ValueError("진행 중 의견은 MCP 수신함으로 전달합니다.")
         if method == "turn/interrupt":
+            if params.get("turnId") and params["turnId"] != session.get("turnId"):
+                return {}
             session["active"] = False
-            return await self.command("interrupt", {"threadId": params["threadId"]})
+            session.pop("pendingOutput", None)
+            return await self.command("interrupt", {"threadId": params["threadId"], "turnId": params.get("turnId")})
         raise ValueError("지원하지 않는 터미널 동작입니다.")
 
-    async def complete(self, thread_id, turn_id, output):
+    def prepare_completion(self, thread_id, turn_id, output):
         session = self.sessions.get(thread_id)
         if not session or not session.get("active") or session["turnId"] != turn_id:
             raise ValueError("현재 진행 중인 턴이 아닙니다.")
         if not isinstance(output, str) or not output.strip() or len(output) > 80000:
             raise ValueError("결과는 1~80,000자 문자열이어야 합니다.")
+        if "pendingOutput" in session and session["pendingOutput"] != output:
+            raise ValueError("전달 확인 중인 완료 보고를 변경할 수 없습니다.")
         if session.get("schema"):
             validate_output(json.loads(output), session["schema"])
+        session["pendingOutput"] = output
+        return {"prepared": True, "turnId": turn_id}
+
+    async def complete(self, thread_id, turn_id, output):
+        self.prepare_completion(thread_id, turn_id, output)
+        session = self.sessions[thread_id]
+        session.pop("pendingOutput", None)
         session["active"] = False
         session["history"].append({"output": output})
         session["history"] = session["history"][-12:]

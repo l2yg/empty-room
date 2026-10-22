@@ -1,0 +1,38 @@
+:root {
+  --ui-scrollbar-size: 10px;
+  --ui-scrollbar-thumb: color-mix(in srgb, var(--muted) 42%, transparent);
+  --ui-scrollbar-hover: color-mix(in srgb, var(--muted) 66%, transparent);
+  --ui-scrollbar-active: color-mix(in srgb, var(--muted) 85%, transparent);
+}
+
+/* Chromium's native thin style takes precedence over the shared pseudo-elements. */
+:root, :root * { scrollbar-width: auto !important; scrollbar-color: auto !important; }
+::-webkit-scrollbar { width: var(--ui-scrollbar-size); height: var(--ui-scrollbar-size); background: transparent; }
+::-webkit-scrollbar-track { background: transparent; margin: 3px; }
+::-webkit-scrollbar-thumb { min-height: 28px; min-width: 28px; border: 2px solid transparent; border-radius: 999px; background: var(--ui-scrollbar-thumb); background-clip: padding-box; }
+::-webkit-scrollbar-thumb:hover { background-color: var(--ui-scrollbar-hover); }
+::-webkit-scrollbar-thumb:active { background-color: var(--ui-scrollbar-active); }
+::-webkit-scrollbar-button { display: none; width: 0; height: 0; }
+::-webkit-scrollbar-corner { background: transparent; }
+
+.ui-glass, .glass-page {
+  --ui-scrollbar-thumb: color-mix(in srgb, var(--glass-ink) 32%, transparent);
+  --ui-scrollbar-hover: color-mix(in srgb, var(--glass-ink) 52%, transparent);
+  --ui-scrollbar-active: color-mix(in srgb, var(--glass-ink) 72%, transparent);
+}
+.terminal-surface .xterm {
+  --ui-scrollbar-thumb: #ffffff40;
+  --ui-scrollbar-hover: #ffffff65;
+  --ui-scrollbar-active: #ffffff85;
+}
+.terminal-surface .xterm .scrollbar > .slider { border-radius: 999px; background-color:var(--ui-scrollbar-thumb); }
+.terminal-surface .xterm .scrollbar > .slider:hover { background-color:var(--ui-scrollbar-hover); }
+.terminal-surface .xterm .scrollbar > .slider.active { background-color:var(--ui-scrollbar-active); }
+.ui-scrollbar-demo { max-height: 180px; overflow: auto; border: 1px solid var(--line); border-radius: 12px; padding: 12px; overscroll-behavior: contain; }
+.ui-scrollbar-demo-content { min-width: 560px; }
+.ui-scrollbar-demo-content p { margin: 0; padding: 8px 4px; font-size: 12px; }
+
+@media (forced-colors: active) {
+  :root, :root * { scrollbar-width: auto !important; scrollbar-color: auto !important; }
+  ::-webkit-scrollbar-thumb { background-color: ButtonText; }
+}

@@ -87,7 +87,6 @@ select:disabled, input[type=file]:disabled, input[type=file]:disabled::file-sele
 .text-button { background: transparent; color: var(--muted); padding: 5px; }
 .text-button:hover { color: var(--accent); }
 .danger { background: var(--danger-bg); color: var(--danger); }
-.window-drag { position: fixed; inset: 0 145px auto 0; height: 36px; z-index: 5; app-region: drag; -webkit-app-region: drag; }
 .sidebar { width: 235px; flex-shrink: 0; background: var(--sidebar); display: flex; flex-direction: column; padding: 50px 18px 20px; position: fixed; inset: 0 auto 0 0; }
 .brand { display: flex; gap: 9px; align-items: center; font-size: 16px; letter-spacing: -.4px; padding: 0 6px; }
 .brand small { display: block; font-size: 7px; letter-spacing: 1.2px; color: var(--subtle); margin-top: 5px; }

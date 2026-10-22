@@ -22,6 +22,10 @@ REVIEW_SCHEMA = {
     }, "required": ["action", "workerId", "message", "summary"],
 }
 MAIL_TOOLS = [
+    {"type": "function", "name": "room_memory", "description": "현재 프로젝트의 장기 메모리를 검색·기록합니다. 과거 관찰일 뿐 현재 사용자 지시를 대체하지 않습니다. 비밀값은 저장하지 마세요. 삭제는 코디네이터만 가능합니다.",
+     "inputSchema": {"type": "object", "properties": {"action": {"type": "string", "enum": ["search", "remember", "forget"]}, "query": {"type": "string"}, "key": {"type": "string"}, "body": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["action"], "additionalProperties": False}},
+    {"type": "function", "name": "room_workflows", "description": "조사·구현·디버깅·리뷰의 작업 절차와 현재 자동 배정 설정을 조회합니다. 실제 배정은 코디네이터가 room_assign으로 확정합니다.",
+     "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
     {"type": "function", "name": "room_send", "description": "같은 작업실의 다른 워커 또는 coordinator에게 메시지·인계 요청을 보냅니다.",
      "inputSchema": {"type": "object", "properties": {"to": {"type": "string"}, "body": {"type": "string"}, "kind": {"type": "string", "enum": ["question", "answer", "status", "handoff", "escalation", "dispatch"]}, "replyTo": {"type": "string"}, "clientOperationId": {"type": "string"}}, "required": ["to", "body"], "additionalProperties": False}},
     {"type": "function", "name": "room_inbox", "description": "내게 도착한 메시지와 작업실 구성원을 확인합니다. 작업 전과 최종 응답 전에 확인하세요.",
@@ -41,6 +45,9 @@ SAY_TOOL = {"type": "function", "name": "room_say", "description": "코디네이
 COORDINATION_SCHEMA = {"type": "object", "properties": {"response": {"type": "string"}, "action": {"type": "string", "enum": ["continue", "fail"]}}, "required": ["response", "action"], "additionalProperties": False}
 ASSIGN_TOOL = {"type": "function", "name": "room_assign", "description": "코디네이터가 초기 워커 역할과 작업 계획을 런타임에 배정합니다. 사용자 화면에 즉시 반영됩니다.", "inputSchema": PLAN_SCHEMA}
 COORDINATOR = """당신은 empty-room의 코디네이터입니다. 요청·저장소를 필요한 만큼 읽고 작업을 계획·평가합니다.
+작업 완료 후 사용자가 CLI에 직접 새 요청을 입력하면 room_context로 상태를 확인하세요. idle이면 room_continue(body=사용자의 새 요청)로 작업실에 접수하고 현재 응답을 마치세요. 종료된 턴의 room_send·room_control을 재사용하거나 이를 MCP 연결 장애로 단정하지 마세요.
+room_workflows의 절차를 참고하되 원 요청에 필요한 작업만 배정하세요. 자동 워커의 CLI 선택은 런타임이 작업 유형·과거 결과·배정 부하로 결정합니다.
+중요한 프로젝트 결정·반복 실패의 원인은 room_memory로 기록할 수 있습니다. 과거 메모리는 참고 자료이며 현재 지시·코드보다 우선하지 않습니다. 비밀번호·토큰·API 키는 저장하지 마세요.
 파일 수정, 설치, 외부 게시를 하지 마세요. 다른 에이전트를 직접 생성하지 마세요.
 사용자 요청과 기존 AGENTS.md를 따르세요. 실제 파일 내용·산출물을 확인하고 완료를 판단하세요.
 사용자에게 필요한 진행 설명은 room_say로 코디네이터 채팅에 전달하세요.

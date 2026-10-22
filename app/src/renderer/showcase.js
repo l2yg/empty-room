@@ -4,16 +4,35 @@ window.RoomShowcase = container => {
   intro.append(U.node('span', 'eyebrow', 'WORKSHOP / COMPONENT LIBRARY'));
   const title = U.node('h1', '', '작업실의 도구들'); title.id = 'components-title';
   intro.append(title, U.node('p', 'muted', '같은 규칙으로 만들어진 작은 요소들. 눌러보고, 입력하고, 상태를 바꿔보세요.'));
-  const navigation = U.node('div', 'showcase-nav');
-  const standard = U.node('div'); standard.append(navigation);
+  const standard = U.node('div');
+  window.RoomComponentExamples(standard);
   const glass = window.RoomGlassShowcase();
   const views = U.tabs({ label: '컴포넌트 스타일', value: 'standard', items: [
     { value: 'standard', label: '기본 컴포넌트', content: standard },
     { value: 'glass', label: '유리 UI', content: glass }
   ], onChange: () => container.querySelectorAll('[popover]:popover-open').forEach(popup => popup.hidePopover()) });
+  views.classList.add('component-style-tabs');
   container.replaceChildren(intro, views);
+};
+
+window.RoomComponentExamples = (container, { variant: catalogVariant, getGlass = () => ({}), onFloating } = {}) => {
+  const base = window.RoomUI, U = { ...base };
+  const style = () => ({variant:catalogVariant,glass:getGlass()});
+  if (catalogVariant === 'glass') {
+    for (const name of ['button','input','field','choice','select','modal','alert','confirm','toast','container','layout','list','table','tabs','disclosure','cli','cliCard','datePicker','timePicker','chatInput','segmentedControl','loading','badge','dropdown','sheet','bottomSheet']) {
+      U[name] = (options = {}) => {
+        const result = base[name]({...options,...style(),...(name === 'choice' && options.name ? {name:'glass-'+options.name} : {}),...(name === 'toast' ? {tone:options.tone || options.variant || 'info'} : {})});
+        if (['modal','toast','sheet','bottomSheet'].includes(name) && result?.element) onFloating?.(result.element);
+        return result;
+      };
+    }
+    U.icon = (name, options = {}) => base.icon(name,{...options,...style()});
+  }
+  const navigation = U.node('div','showcase-nav');
+  const standard = container; standard.append(navigation);
   function section(id, title, description, props) {
-    const root = U.node('section', 'catalog-section showcase-section'); root.id = 'showcase-' + id;
+    const root = U.node('section', 'catalog-section showcase-section'); root.id = (catalogVariant === 'glass' ? 'glass-showcase-' : 'showcase-') + id;
+    U.appearance(root,style());
     const heading = U.node('div', 'catalog-heading'); heading.append(U.node('h2', '', title), U.node('p', 'muted', description));
     root.append(heading, U.node('code', 'showcase-props', props));
     const link = U.node('a', '', title.split(' · ')[1] || title); link.href = '#' + root.id;
@@ -47,6 +66,12 @@ window.RoomShowcase = container => {
   const buttons = section('buttons', '01 · 버튼', '호버·누름·포커스·비활성·로딩을 같은 규칙으로 표현합니다.', 'button({ text, variant: primary | secondary | outline | ghost | danger, size: sm | md | lg | icon, icon, disabled, loading, onClick })');
   buttons.append(row(...['primary', 'secondary', 'outline', 'ghost', 'danger'].map(variant => U.button({ text: variant, variant, onClick: () => notify(variant + ' 버튼을 눌렀습니다.') }))));
   buttons.append(U.node('h4', '', '크기와 상태'), row(U.button({ text: '작은 버튼', size: 'sm' }), U.button({ text: '기본 버튼', icon: 'add' }), U.button({ text: '큰 버튼', size: 'lg', variant: 'primary' }), U.button({ icon: 'settings', size: 'icon', label: '설정' }), U.button({ text: '비활성', disabled: true }), U.button({ text: '처리 중', loading: true })));
+
+  const scrollbars = section('scrollbars','공통 스크롤바','배경이 비치는 트랙과 둥근 손잡이. 휠·드래그·키보드로 가로·세로 스크롤을 확인하세요.','공통 scrollbars.css · 기본/유리 배리언트 · 테마 색상 자동 적용');
+  const scrollDemo = U.node('div','ui-scrollbar-demo'); scrollDemo.tabIndex=0; scrollDemo.setAttribute('role','region'); scrollDemo.setAttribute('aria-label','가로·세로 스크롤 미리보기'); U.appearance(scrollDemo,style());
+  const scrollContent = U.node('div','ui-scrollbar-demo-content');
+  for(let index=1;index<=20;index++) scrollContent.append(U.node('p','',String(index).padStart(2,'0')+' · 작업 기록 — 가로와 세로로 스크롤하며 손잡이의 기본·호버·드래그 상태를 확인하세요.'));
+  scrollDemo.append(scrollContent); scrollbars.append(scrollDemo);
 
   const inputs = section('inputs', '02 · 입력', '입력 높이·경계·포커스 링·오류·도움말을 통일합니다.', 'input({ type, value, placeholder, disabled, readOnly, invalid, rows, onChange })\nfield({ label, control, hint, error })');
   inputs.append(grid(
@@ -166,6 +191,11 @@ window.RoomShowcase = container => {
   const fixedCliCard = U.cliCard({title:'CLI 카드 · 보라 / 민트 고정 프리셋',working:true,workingColor:'#bc85ff',workingHighlightColor:'#00ffbf',workingHighlightSize:280,workingDuration:3.8,onChange:writable=>{fixedCliInput.readOnly=!writable;if(writable)fixedCliInput.focus();}});
   fixedCliCard.element.style.height='220px'; fixedCliCard.element.style.marginBottom='16px'; fixedCliCard.host.append(fixedCliInput);
   terminal.append(U.node('h4','','고정 프리셋'),U.node('code','showcase-props',"cliCard({ working: true, workingColor: '#bc85ff', workingHighlightColor: '#00ffbf', workingHighlightSize: 280, workingDuration: 3.8 })"),fixedCliCard.element);
+  const warmCliInput = U.node('textarea','ui-cli-card-demo'); warmCliInput.readOnly = true;
+  warmCliInput.setAttribute('aria-label','오렌지 크림 고정 프리셋 CLI 예제'); warmCliInput.value = cliInput.value;
+  const warmCliCard = U.cliCard({title:'CLI 카드 · 오렌지 / 크림 고정 프리셋',working:true,workingColor:'#ffa742',workingHighlightColor:'#fff8e0',workingHighlightSize:280,workingDuration:3.8,onChange:writable=>{warmCliInput.readOnly=!writable;if(writable)warmCliInput.focus();}});
+  warmCliCard.element.style.height='220px'; warmCliCard.element.style.marginBottom='16px'; warmCliCard.host.append(warmCliInput);
+  terminal.append(U.node('h4','','오렌지 / 크림 고정 프리셋'),U.node('code','showcase-props',"cliCard({ working: true, workingColor: '#ffa742', workingHighlightColor: '#fff8e0', workingHighlightSize: 280, workingDuration: 3.8 })"),warmCliCard.element);
   terminal.append(cli.element, row(U.button({ text: '출력 추가', icon: 'add', variant: 'ghost', onClick: () => cli.append('\n✓ ' + new Date().toLocaleTimeString('ko-KR') + ' · 결과를 공유했습니다.') }), U.button({ text: '비우기', variant: 'ghost', onClick: () => cli.clear() })));
 
   const iconSection = section('icons', '11 · SVG 아이콘', '동일한 크기와 테마 색상으로 표시합니다. 이름을 누르면 복사합니다.', 'icon(name) → 20px 장식 아이콘. 아이콘 전용 버튼에는 label을 지정합니다.');
@@ -185,9 +215,9 @@ window.RoomShowcase = container => {
   }
   const labels = { planning: '계획 중', pending: '대기', starting: '준비 중', running: '작업 중', waiting: '응답 대기', completed: '완료', failed: '실패', stopped: '중단', blocked: '차단' };
   const badges = U.node('div', 'ui-layout ui-layout-row ui-gap-sm');
-  Object.entries(labels).forEach(([status, label]) => { const badge = U.node('span', 'badge', label); badge.dataset.status = status; badges.append(badge); });
+  Object.entries(labels).forEach(([status, label]) => { const badge = U.badge({text:label,status}); badges.append(badge); });
   const cards = U.node('div', 'agents');
-  [{ id: 'coordinator', role: '코디네이터', status: 'running', output: '작업을 나누고 결과를 모으고 있습니다.' }, { id: 'sample-builder', role: '구현 에이전트', status: 'completed', output: '구현을 마쳤습니다. 결과를 공유했습니다.' }, { id: 'sample-reviewer', role: '리뷰 에이전트', kind: 'review', status: 'failed', error: '연결을 확인해주세요.' }].forEach((worker, index) => cards.append(window.RoomComponents.agentCard(worker, index, labels)));
+  [{ id: 'coordinator', role: '코디네이터', status: 'running', output: '작업을 나누고 결과를 모으고 있습니다.' }, { id: 'sample-builder', role: '구현 에이전트', status: 'completed', output: '구현을 마쳤습니다. 결과를 공유했습니다.' }, { id: 'sample-reviewer', role: '리뷰 에이전트', kind: 'review', status: 'failed', error: '연결을 확인해주세요.' }].forEach((worker, index) => cards.append(window.RoomComponents.agentCard(worker, index, labels,style())));
   states.append(swatches, U.node('h4', '', '실행 상태'), badges, U.node('h4', '', '에이전트 카드'), cards, U.node('h4', '', '빈 리스트'), U.list());
 
   const pickers = section('pickers', '13 · 날짜 / 시간 선택', '직접 디자인한 달력과 시·분 팝오버. 범위 제한·비활성·값 지우기를 지원합니다.', 'datePicker({ value, min, max, disabled, placeholder, label, clearable, onChange })\ntimePicker({ value, min, max, minuteStep = 5, disabled, placeholder, label, clearable, onChange })\n→ { element, value, setValue, open, close, destroy }');

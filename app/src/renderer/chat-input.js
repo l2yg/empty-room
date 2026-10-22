@@ -94,6 +94,10 @@
     const feedback = status || U.node('span', 'ui-chat-feedback'); feedback.setAttribute('role', 'status');
     feedback.classList.add('ui-chat-feedback');
     let draft = { text: textarea.value, attachments: [], pending: 0 }, busy = false, disabled = false, traySignature = '';
+    let running = false, onStop;
+    const stop = U.button({text:'중단',variant:'outline',size:'sm',onClick:()=>{if(running && !disabled)onStop?.();}});
+    stop.classList.add('ui-chat-stop'); stop.hidden = true; stop.title = '작업 중단 · Esc';
+    const stopMark = U.node('span','ui-chat-stop-mark'); stopMark.setAttribute('aria-hidden','true'); stop.prepend(stopMark);
     let attachmentFeedback = null, previousFeedback = feedback.textContent;
     function resize() { textarea.style.height = '0px'; textarea.style.height = Math.min(220, Math.max(64, textarea.scrollHeight)) + 'px'; }
     function refresh() {
@@ -104,6 +108,7 @@
       }
       tray.hidden = !draft.attachments.length;
       submit.disabled = disabled || busy || !!draft.pending;
+      stop.disabled = disabled; stop.hidden = !running;
       textarea.disabled = disabled;
       attach.disabled = disabled || busy;
       root.dataset.busy = String(busy || !!draft.pending);
@@ -135,7 +140,7 @@
     const attach = U.button({ label:'파일 첨부',icon:'add',variant:'ghost',size:'icon',onClick:()=>work(()=>window.room.attachments('choose')) });
     attach.classList.add('ui-chat-add');
     tools.append(attach); if (controls) tools.append(controls);
-    footer.append(tools, feedback, submit);
+    footer.append(tools, feedback, stop, submit);
     root.replaceChildren();
     if (header) { const slot = U.node('div', 'ui-chat-header'); slot.append(header); root.append(slot); }
     root.append(tray, textarea, footer);
@@ -168,7 +173,10 @@
       work(() => window.room.attachDroppedFiles(files));
     });
     textarea.addEventListener('keydown', event => {
-      if (!event.isComposing && (event.ctrlKey || event.metaKey) && event.key === 'Enter') { event.preventDefault(); if (!submit.disabled) submit.click(); }
+      if (!event.isComposing && (event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+        event.preventDefault();
+        if (!submit.disabled) submit.click();
+      }
     });
     if (onSubmit) {
       submit.onclick = async event => { event.preventDefault(); if (busy || disabled || draft.pending) return; setBusy(true); try { const payload = await snapshot(); if (!payload.text.trim() && !payload.attachments.length) return; await onSubmit(payload); clearSubmitted(payload); } catch (error) { U.toast({ title: error.message || String(error), variant: 'error' }); } finally { setBusy(false); } };
@@ -198,7 +206,12 @@
     function setBusy(value) { busy = !!value; refresh(); }
     const observer = new ResizeObserver(() => { if (root.clientWidth) resize(); }); observer.observe(root);
     refresh(); requestAnimationFrame(resize);
-    return { element: root, textarea, submit, snapshot, clearSubmitted, setBusy, setDisabled(value) { disabled = !!value; refresh(); },
+    return { element: root, textarea, submit, snapshot, clearSubmitted, setBusy,
+      setRunning(value, stop) {
+        onStop = stop;
+        running = !!value;
+        submit.setAttribute('aria-label','메시지 보내기'); submit.title='메시지 보내기'; refresh();
+      }, setDisabled(value) { disabled = !!value; refresh(); },
       getDraft() { draft.text = textarea.value; return draft; }, setDraft(value) { draft = value || { text: '', attachments: [], pending: 0 }; textarea.value = draft.text; refresh(); resize(); },
       destroy() { observer.disconnect(); root.remove(); } };
   }

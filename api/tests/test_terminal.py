@@ -45,3 +45,17 @@ class TerminalTransportTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             await self.client.request("turn/steer", {"threadId": thread["thread"]["id"], "input": []})
         self.assertEqual(self.commands, [])
+
+    async def test_prepared_report_waits_for_transport_delivery(self):
+        thread = await self.client.request("thread/start", {})
+        key = thread["thread"]["id"]
+        turn = await self.client.request("turn/start", {"threadId": key, "input": []})
+        self.events.clear()
+        receipt = self.client.prepare_completion(key, turn["turn"]["id"], "최종 결과")
+        self.assertTrue(receipt["prepared"])
+        self.assertTrue(self.client.sessions[key]["active"])
+        self.assertEqual(self.events, [])
+        self.assertNotIn({"output": "최종 결과"}, self.client.sessions[key]["history"])
+        await self.client.complete(key, turn["turn"]["id"], self.client.sessions[key]["pendingOutput"])
+        self.assertFalse(self.client.sessions[key]["active"])
+        self.assertEqual([method for method, _ in self.events], ["item/completed", "turn/completed"])

@@ -49,4 +49,14 @@
 .glass-stage::after { width: 500px; height: 700px; right: -260px; bottom: 100px; background: linear-gradient(150deg, #d9d2ee80, #6087a950); transform: rotate(25deg); }
 .glass-stage-heading { font-size: 11px; letter-spacing: 2px; margin-bottom: 24px; }.glass-section { position: relative; margin-bottom: 28px; }.glass-section:last-child { margin-bottom: 0; }.glass-section>h3 { font-size: 13px; font-weight: 500; margin: 0 0 14px; }.glass-page .ui-layout { align-items: stretch; }.glass-page .ui-layout-row { align-items: center; }.glass-stage .ui-button { font-weight: 500; }.glass-stage .ui-container { height: 100%; }.glass-stage .ui-list { padding: 4px; }.glass-stage .ui-hint { margin-block: 10px; }.glass-stage .ui-list-row { box-shadow: none; border-color: transparent; }
 .glass-note { font-size: 11px; line-height: 1.8; margin: 16px 0 0; color: var(--muted); }
+.glass-stage .showcase-nav a, .glass-stage .showcase-props { color:var(--glass-ink); background:color-mix(in srgb,var(--glass-color) 20%,transparent); }
+.glass-stage .showcase-section { margin-bottom:24px; }
+.ui-segmented-control.ui-glass { border-radius:10px; }
+.ui-segmented-control.ui-glass .ui-button[aria-pressed=true] { background:color-mix(in srgb,var(--glass-color) 45%,transparent); color:var(--glass-ink); }
+.ui-cli-card.ui-glass .ui-cli-card-header { color:var(--glass-ink); background:color-mix(in srgb,var(--glass-color) 12%,transparent); }
+.ui-cli-card.ui-glass .ui-cli-card-body { border-color:color-mix(in srgb,var(--glass-color) 22%,transparent); background:transparent; }
+.ui-cli-card.ui-glass :is(.ui-cli-card-viewport,.ui-cli-card-footer) { background:transparent; }
+.ui-cli-card.ui-glass .ui-cli-card-demo { color:var(--glass-ink); }
+.ui-cli-card.ui-glass .ui-cli-card-state { color:var(--glass-ink); }
+.ui-cli-card.ui-glass .ui-cli-card-input-state.ui-button, .ui-cli-card.ui-glass .ui-cli-card-input-state.ui-button:is(:hover,:active):not(:disabled) { background:color-mix(in srgb,var(--glass-color) 35%,transparent); color:var(--glass-ink); border:0; box-shadow:none; backdrop-filter:none; }
 @media(max-width: 1100px) { .glass-controls { grid-template-columns: repeat(2, minmax(0, 1fr)); }.glass-stage { padding: 24px; } }

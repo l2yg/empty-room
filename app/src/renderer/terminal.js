@@ -1,133 +1,346 @@
-window.RoomTerminalWorkspace = ({ container, onError }) => {
+window.RoomTerminalSessions = ({ onError }) => {
   const U = window.RoomUI;
   const sessions = new Map();
-  let active = null, cwd = '', providers = [], creating = false;
-  const header = U.node('header', 'terminal-heading');
-  header.append(U.node('h1', '', 'CLI 터미널'), U.node('p', 'ui-hint', '각 CLI의 원본 화면을 직접 조작합니다. 페이지를 이동해도 실행은 유지됩니다.'));
-  const toolbar = U.node('div', 'terminal-toolbar');
-  const provider = U.node('select', 'ui-input'); provider.setAttribute('aria-label', '실행할 CLI');
-  const project = U.button({ text: '프로젝트 선택', icon: 'folder', variant: 'outline', onClick: async () => {
-    try { const selected = await window.room.chooseProject(); if (selected) { cwd = selected; path.textContent = selected; path.title = selected; } }
-    catch (error) { onError(error); }
-  } });
-  const start = U.button({ text: '터미널 열기', icon: 'add', variant: 'primary', onClick: () => create(provider.value) });
-  const path = U.node('span', 'terminal-path', '작업 폴더를 선택해주세요');
-  toolbar.append(provider, project, start, path);
-  const tabs = U.node('div', 'terminal-tabs'); tabs.setAttribute('role', 'tablist'); tabs.setAttribute('aria-label', '실행 세션');
-  const stage = U.node('div', 'terminal-stage');
-  const empty = U.node('div', 'terminal-empty'); empty.append(U.icon('terminal'), U.node('h2', '', '도구를 골라 작업을 시작하세요'), U.node('p', '', 'Codex, Claude, Gemini 또는 셸을 같은 공간에서 실행할 수 있습니다.'));
-  stage.append(empty);
-  const status = U.node('p', 'ui-hint terminal-status', 'CLI의 로그인·권한 확인은 해당 CLI 화면에서 직접 진행합니다.'); status.setAttribute('role', 'status');
-  container.append(header, toolbar, tabs, stage, status);
-  async function loadProviders() {
-    const registry = await window.room.agents('list');
-    providers = registry.agents.filter(agent => agent.installed && agent.enabled);
-    const previous = provider.value;
-    provider.replaceChildren(...providers.map(agent => { const option = U.node('option', '', agent.name); option.value = agent.id; return option; }));
-    const shell = U.node('option', '', '셸 · Git Bash / PowerShell'); shell.value = 'shell'; provider.append(shell);
-    provider.value = [...provider.options].some(option => option.value === previous) ? previous : providers.some(agent => agent.id === registry.defaultProvider) ? registry.defaultProvider : 'shell';
+  const registry = new Map();
+  let workspaceRun = null;
+  function visible(entry) {
+    return !document.hidden && entry.intersecting === true && !entry.panel.hidden && (!entry.info.runId || entry.info.runId === workspaceRun);
   }
-  function fit(entry) {
-    if (!entry || entry.info.exited || container.hidden && !entry.inSheet || entry.panel.hidden || !entry.ready) return;
-    entry.fit.fit();
-    const cols = Math.min(500, Math.max(2, entry.terminal.cols)), rows = Math.min(300, Math.max(1, entry.terminal.rows));
-    if (entry.cols === cols && entry.rows === rows) return;
-    entry.cols = cols; entry.rows = rows;
-    window.room.terminal('resize', { id: entry.info.id, cols, rows }).catch(onError);
+  function remember(info) {
+    const metadata = { ...registry.get(info.id), ...info }; delete metadata.snapshot;
+    registry.set(info.id, metadata);
   }
-  function select(id) {
-    active = id;
-    for (const entry of sessions.values()) {
-      const selected = entry.info.id === id;
-      entry.panel.hidden = !selected; entry.tab.setAttribute('aria-selected', String(selected)); entry.tab.tabIndex = selected ? 0 : -1;
+  function setWorkspace(runId) {
+    if (workspaceRun === runId) return;
+    workspaceRun = runId;
+    for (const entry of sessions.values()) updateVisibility(entry);
+  }
+  const visibility = new IntersectionObserver(changes => {
+    for (const change of changes) {
+      const entry = sessions.get(change.target.dataset.terminalId);
+      if (entry) { entry.intersecting = change.isIntersecting; updateVisibility(entry); }
     }
-    const entry = sessions.get(id);
-    status.textContent = entry ? entry.info.name + ' · ' + entry.info.cwd + (entry.info.exited ? ' · 종료 (' + entry.info.exitCode + ')' : ' · 실행 중') : '열린 세션이 없습니다.';
-    requestAnimationFrame(() => { fit(entry); entry?.terminal.focus(); });
+  }, { threshold: 0 });
+  document.addEventListener('visibilitychange', () => { for (const entry of sessions.values()) updateVisibility(entry); });
+  let opening = false;
+  const parking = U.node('div'); parking.hidden = true; document.body.append(parking);
+  function fit(entry) {
+    if (!entry) return;
+    clearTimeout(entry.resizeTimer);
+    entry.resizeTimer = setTimeout(() => resizeEntry(entry), 150);
+  }
+  function resizeEntry(entry) {
+    if (!sessions.has(entry.info.id)) return;
+    if (!visible(entry)) return;
+    if (!entry || entry.panel.hidden || !entry.ready || !entry.panel.getClientRects().length || entry.panel.clientWidth < 20 || entry.panel.clientHeight < 20) return;
+    const dimensions = entry.fit.proposeDimensions();
+    if (!dimensions) return;
+    const cols = Math.min(500, Math.max(2, dimensions.cols)), rows = Math.min(300, Math.max(1, dimensions.rows));
+    if (entry.terminal.cols === cols && entry.terminal.rows === rows && entry.cols === cols && entry.rows === rows) return;
+    entry.terminal.resize(cols, rows);
+    if (entry.cols === cols && entry.rows === rows) return;
+    if (entry.info.exited) return;
+    window.room.terminal('resize', { id: entry.info.id, cols, rows }).then(() => { entry.cols = cols; entry.rows = rows; }).catch(onError);
   }
   function data(entry, event) {
+    if (!visible(entry)) return;
     if (!entry.ready) { entry.queue.push(event); return; }
     if (event.sequence <= entry.sequence) return;
     entry.sequence = event.sequence;
-    entry.terminal.write(event.data, () => { window.room.terminal('ack', { id: entry.info.id, sequence: event.sequence }).catch(() => {}); });
+    entry.output.push(event.data); entry.outputBytes += event.data.length; entry.outputSequence = event.sequence;
+    if (entry.outputBytes >= 65536) flushOutput(entry);
+    else if (!entry.outputTimer) entry.outputTimer = setTimeout(() => flushOutput(entry), 33);
+  }
+  function flushOutput(entry) {
+    clearTimeout(entry.outputTimer); entry.outputTimer = null;
+    if (!visible(entry)) { entry.output = []; entry.outputBytes = 0; return; }
+    if (!entry.output.length) return;
+    const value = entry.output.join(''), sequence = entry.outputSequence;
+    entry.output = []; entry.outputBytes = 0;
+    entry.terminal.write(value, () => { window.room.terminal('ack', { id: entry.info.id, sequence }).catch(() => {}); });
+  }
+  function updateVisibility(entry) {
+    clearTimeout(entry.visibilityTimer);
+    if (!visible(entry)) {
+      clearTimeout(entry.outputTimer); entry.outputTimer = null;
+      clearTimeout(entry.resizeTimer);
+      entry.output = []; entry.outputBytes = 0; entry.queue = [];
+      entry.terminal.options.cursorBlink = false;
+    }
+    entry.visibilityTimer = setTimeout(() => {
+      entry.visibilityWork = (entry.visibilityWork || Promise.resolve()).then(async () => {
+        if (!sessions.has(entry.info.id) || !entry.ready) return;
+        const shown = visible(entry);
+        if (entry.streaming === shown) return;
+        if (!shown) {
+          await window.room.terminal('detach', { id: entry.info.id });
+          await new Promise(resolve => entry.terminal.write('', resolve));
+          if (!sessions.has(entry.info.id)) return;
+          const buffer = entry.terminal.buffer.active;
+          entry.savedScroll = { line: buffer.viewportY, atBottom: buffer.viewportY >= buffer.baseY };
+          entry.streaming = false; entry.terminal.options.cursorBlink = false;
+          return;
+        }
+        entry.ready = false;
+        let failed = false;
+        try {
+          const snapshot = await window.room.terminal('attach', { id: entry.info.id });
+          flushOutput(entry);
+          await new Promise(resolve => entry.terminal.write('', resolve));
+          if (!sessions.has(entry.info.id)) return;
+          if (!visible(entry)) {
+            await window.room.terminal('detach', { id: entry.info.id });
+            entry.streaming = false;
+            return;
+          }
+          if (entry.info.exited) { snapshot.exited = true; snapshot.exitCode = entry.info.exitCode; }
+          entry.terminal.reset();
+          entry.terminal.resize(snapshot.cols, snapshot.rows);
+          entry.cols = snapshot.cols; entry.rows = snapshot.rows;
+          entry.info = snapshot; entry.sequence = snapshot.sequence;
+          remember(snapshot); updateState(entry);
+          await new Promise(resolve => entry.terminal.write(snapshot.snapshot, resolve));
+          if (entry.savedScroll?.atBottom === false) entry.terminal.scrollToLine(Math.min(entry.savedScroll.line, entry.terminal.buffer.active.baseY));
+          else entry.terminal.scrollToBottom();
+          await window.room.terminal('ack', { id: entry.info.id, sequence: snapshot.sequence });
+          entry.streaming = true;
+        } catch (error) {
+          failed = true;
+          await window.room.terminal('detach', { id: entry.info.id }).catch(() => {});
+          entry.streaming = false; entry.queue = []; entry.output = []; entry.outputBytes = 0;
+          throw error;
+        }
+        finally {
+          if (sessions.has(entry.info.id)) {
+            entry.ready = true;
+            for (const event of entry.queue) data(entry, event);
+            entry.queue = []; fit(entry);
+            entry.terminal.options.cursorBlink = visible(entry) && entry.card.writable && entry.panel.contains(document.activeElement) && !entry.info.exited;
+            if (!failed) updateVisibility(entry);
+          }
+        }
+      }).catch(error => { if (sessions.has(entry.info.id)) onError(error); });
+    }, 0);
+  }
+  function updateState(entry) {
+    entry.card.setDisabled(entry.info.exited);
+    entry.card.setInterrupted(entry.info.interrupted);
+    entry.panel.setAttribute('aria-label', entry.info.name + (entry.info.exited ? ' · 종료된 CLI' : entry.info.interrupted ? ' · 작업 중단, CLI 유지' : ' · 실행 중'));
   }
   async function attach(info) {
-    if (sessions.has(info.id)) { select(info.id); return; }
-    const panel = U.node('div', 'terminal-surface'); panel.id = 'terminal-panel-' + info.id; panel.setAttribute('role', 'tabpanel');
-    const terminal = new Terminal({ cols: info.cols, rows: info.rows, cursorBlink: true, scrollback: 5000, fontFamily: 'Consolas, "Cascadia Mono", monospace', fontSize: 14, lineHeight: 1.2, theme: { background: '#181818', foreground: '#e4e4e4', cursor: '#f0d7b5', selectionBackground: '#6a554980' } });
+    remember(info);
+    if (sessions.has(info.id)) return sessions.get(info.id).readyPromise;
+    const panel = U.node('div', 'terminal-surface'); panel.id = 'terminal-panel-' + info.id; panel.setAttribute('role', 'region');
+    panel.hidden = true;
+    panel.dataset.terminalId = info.id;
+    const terminal = new Terminal({ cols: info.cols, rows: info.rows, disableStdin: true, cursorBlink: false, scrollback: 5000, fontFamily: 'Consolas, "Cascadia Mono", monospace', fontSize: 14, lineHeight: 1.2, theme: { background: '#181818', foreground: '#e4e4e4', cursor: '#f0d7b5', selectionBackground: '#6a554980' } });
+    let scrollPixels = 0, wheelEncoding = 0;
+    for (const [final, enabled] of [['h',true],['l',false]]) terminal.parser.registerCsiHandler({prefix:'?',final},modes=>{
+      for (const mode of modes) if (mode === 1006 || mode === 1016) wheelEncoding = enabled ? mode : 0;
+      return false;
+    });
+    terminal.parser.registerEscHandler({final:'c'},()=>{wheelEncoding=0;return false;});
+    const card = U.cliCard({title:info.name,disabled:info.exited,onWheel:event=>{
+      const lineHeight = terminal.options.fontSize * terminal.options.lineHeight;
+      scrollPixels += event.deltaY * (event.deltaMode === 1 ? lineHeight : event.deltaMode === 2 ? terminal.rows * lineHeight : 1);
+      const lines = Math.trunc(scrollPixels / lineHeight);
+      if (!lines) return;
+      scrollPixels -= lines * lineHeight;
+      const entry = sessions.get(info.id), buffer = terminal.buffer.active;
+      const tracksMouse = terminal.modes.mouseTrackingMode !== 'none';
+      if (entry?.ready && !entry.info.exited && tracksMouse && (buffer.type === 'alternate' || buffer.baseY === 0 && lines < 0 || buffer.viewportY === buffer.baseY && lines > 0)) {
+        const screen = terminal.element.querySelector('.xterm-screen').getBoundingClientRect();
+        if (!screen.width || !screen.height) return;
+        const column = Math.max(1,Math.min(terminal.cols,Math.floor((event.clientX-screen.left)/screen.width*terminal.cols)+1));
+        const row = Math.max(1,Math.min(terminal.rows,Math.floor((event.clientY-screen.top)/screen.height*terminal.rows)+1));
+        const direction = lines < 0 ? 64 : 65;
+        const x = wheelEncoding === 1016 ? Math.max(1,Math.min(Math.ceil(screen.width),Math.floor(event.clientX-screen.left)+1)) : column;
+        const y = wheelEncoding === 1016 ? Math.max(1,Math.min(Math.ceil(screen.height),Math.floor(event.clientY-screen.top)+1)) : row;
+        const wheel = wheelEncoding ? '\x1b[<' + direction + ';' + x + ';' + y + 'M' : '\x1b[M' + String.fromCharCode(direction+32,Math.min(223,column)+32,Math.min(223,row)+32);
+        window.room.terminal('write',{id:info.id,data:wheel.repeat(Math.min(30,Math.abs(lines)))}).catch(onError);
+      } else terminal.scrollLines(lines);
+    },onChange:writable=>{
+      terminal.options.disableStdin = !writable;
+      terminal.options.cursorBlink = writable;
+      if (writable) terminal.focus(); else terminal.blur();
+    }});
+    panel.append(card.element);
     const fitAddon = new FitAddon.FitAddon(); terminal.loadAddon(fitAddon);
-    const tab = U.node('button', 'terminal-tab', info.name); tab.type = 'button'; tab.id = 'terminal-tab-' + info.id; tab.setAttribute('role', 'tab'); tab.setAttribute('aria-controls', panel.id);
-    panel.setAttribute('aria-labelledby', tab.id);
-    const close = U.button({ icon: 'close', size: 'icon', variant: 'ghost', label: info.name + ' 세션 닫기', onClick: async () => {
-      const content = U.node('p', 'ui-hint', '실행 중인 CLI와 작업이 종료됩니다. 화면만 닫으려면 다른 페이지로 이동하세요.');
-      const confirm = U.modal({ title: '터미널 세션을 종료할까요?', content, footer: U.layout({ children: [U.button({ text: '취소', onClick: () => confirm.close() }), U.button({ text: '세션 종료', variant: 'danger', onClick: async () => {
-        try { await window.room.terminal('close', { id: info.id }); entry.observer.disconnect(); entry.terminal.dispose(); entry.group.remove(); panel.remove(); sessions.delete(info.id); empty.hidden = sessions.size > 0; if (active === info.id) select(sessions.keys().next().value); document.dispatchEvent(new Event('room:terminal-list')); confirm.close(); }
-        catch (error) { onError(error); }
-      } })] }) }); confirm.open();
-    } });
-    const group = U.node('div', 'terminal-tab-group'); group.append(tab, close); tabs.append(group); stage.append(panel); empty.hidden = true;
-    const entry = { info, terminal, fit: fitAddon, panel, tab, group, ready: false, queue: [], sequence: 0 };
+    parking.append(panel);
+    const entry = { info, terminal, card, fit: fitAddon, panel, ready: true, queue: [], sequence: 0, output: [], outputBytes: 0, streaming: false, intersecting: false };
+    entry.readyPromise = new Promise(resolve => { entry.finishReady = resolve; });
     sessions.set(info.id, entry);
-    entry.observer = new ResizeObserver(() => fit(entry)); entry.observer.observe(panel);
-    terminal.open(panel);
-    panel.addEventListener('focusin', () => window.room.terminalFocus(true));
-    panel.addEventListener('focusout', () => { queueMicrotask(() => window.room.terminalFocus(!!document.activeElement?.closest('.terminal-surface'))); });
-    terminal.onData(value => { if (entry.ready && !entry.info.exited) window.room.terminal('write', { id: info.id, data: value }).catch(onError); });
-    terminal.onBinary(value => { if (entry.ready && !entry.info.exited) window.room.terminal('write', { id: info.id, data: value, binary: true }).catch(onError); });
-    tab.onclick = () => select(info.id);
-    tab.onkeydown = event => {
-      if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
-      event.preventDefault(); const ids = [...sessions.keys()], index = ids.indexOf(info.id);
-      select(ids[event.key === 'Home' ? 0 : event.key === 'End' ? ids.length - 1 : (index + (event.key === 'ArrowRight' ? 1 : -1) + ids.length) % ids.length]);
-    };
-    try {
-      const snapshot = await window.room.terminal('attach', { id: info.id });
-      entry.info = snapshot; entry.sequence = snapshot.sequence;
-      await new Promise(resolve => terminal.write(snapshot.snapshot, resolve));
-      await window.room.terminal('ack', { id: info.id, sequence: snapshot.sequence });
-      entry.ready = true; for (const event of entry.queue) data(entry, event); entry.queue = [];
-      select(info.id);
-      document.dispatchEvent(new Event('room:terminal-list'));
-    } catch (error) { status.textContent = error.message; onError(error); }
-  }
-  async function create(id) {
-    if (creating) return;
-    creating = true; start.disabled = true;
-    try {
-      if (!cwd) { const selected = await window.room.chooseProject(); if (!selected) return; cwd = selected; path.textContent = cwd; path.title = cwd; }
-      const info = await window.room.terminal('create', { provider: id, cwd }); await attach(info);
-    } catch (error) { onError(error); }
-    finally { creating = false; start.disabled = false; }
+    visibility.observe(panel);
+    entry.observer = new ResizeObserver(() => fit(entry)); entry.observer.observe(card.host);
+    terminal.open(card.host);
+    panel.addEventListener('pointerdown', event => {
+      if (event.button === 0 && card.writable && entry.ready && !entry.info.exited && card.host.contains(event.target)) terminal.focus();
+    });
+    panel.addEventListener('focusin', () => { terminal.options.cursorBlink = card.writable && !entry.info.exited; window.room.terminalFocus(card.writable); });
+    panel.addEventListener('focusout', () => { terminal.options.cursorBlink = false; queueMicrotask(() => window.room.terminalFocus(!!document.activeElement?.closest('.terminal-surface'))); });
+    terminal.onData(value => { if (card.writable && entry.ready && !entry.info.exited) window.room.terminal('write', { id: info.id, data: value }).catch(onError); });
+    terminal.onBinary(value => { if (card.writable && entry.ready && !entry.info.exited) window.room.terminal('write', { id: info.id, data: value, binary: true }).catch(onError); });
+    updateState(entry);
+    entry.finishReady(entry);
+    return entry;
   }
   window.room.subscribeTerminal(event => {
-    if (event.type === 'created') { attach(event).catch(onError); return; }
-    if (event.type === 'disconnected') { for (const entry of sessions.values()) entry.info.exited = true; status.textContent = '터미널 호스트가 종료되었습니다. 앱을 다시 실행해주세요.'; document.dispatchEvent(new Event('room:terminal-list')); return; }
-    const entry = sessions.get(event.id); if (!entry) return;
-    if (event.type === 'data') data(entry, event);
-    if (event.type === 'exit') { entry.info.exited = true; entry.info.exitCode = event.exitCode; entry.tab.textContent = entry.info.name + ' · 종료'; if (active === event.id) select(event.id); document.dispatchEvent(new Event('room:terminal-list')); }
-  });
-  const resize = new ResizeObserver(() => fit(sessions.get(active))); resize.observe(stage);
-  container.addEventListener('focusin', event => { window.room.terminalFocus(!!event.target.closest('.terminal-surface')); });
-  container.addEventListener('focusout', () => { queueMicrotask(() => window.room.terminalFocus(!!document.activeElement?.closest('.terminal-surface'))); });
-  async function show({ provider: id, projectRoot } = {}) {
-    try {
-      await loadProviders();
-      if (projectRoot && !cwd) { cwd = projectRoot; path.textContent = cwd; path.title = cwd; }
-      if (id) { provider.value = id; const existing = [...sessions.values()].find(entry => entry.info.provider === id && !entry.info.exited); if (existing) select(existing.info.id); else await create(id); }
-      else if (active) select(active);
-    } catch (error) { onError(error); }
-  }
-  window.room.terminal('list').then(async list => { for (const info of list) await attach(info); }).catch(onError);
-  async function openSheet(id) {
-    if (!sessions.has(id)) {
-      const list=await window.room.terminal('list');const info=list.find(session=>session.id===id);
-      if(!info)throw new Error('워커 원본 터미널 세션을 찾을 수 없습니다.');await attach(info);
+    if (event.type === 'history-error') { onError(new Error(event.message)); return; }
+    if (event.type === 'created') { remember(event); document.dispatchEvent(new Event('room:terminal-list')); return; }
+    if (event.type === 'disconnected') { for (const info of registry.values()) info.exited = true; for (const entry of sessions.values()) { entry.info.exited = true; updateState(entry); } onError(new Error('터미널 호스트가 종료되었습니다. 앱을 다시 실행해주세요.')); document.dispatchEvent(new Event('room:terminal-list')); return; }
+    if (event.type === 'exit') {
+      const info = registry.get(event.id);
+      if (info) remember({ ...info, exited: true, exitCode: event.exitCode, nativeSessionId: event.nativeSessionId || info.nativeSessionId, records: event.records || info.records });
     }
-    const entry = sessions.get(id); if (!entry || entry.inSheet) return;
+    if (event.type === 'state' && registry.has(event.id)) remember(event);
+    const entry = sessions.get(event.id); if (!entry) { if (event.type === 'exit' || event.type === 'state') document.dispatchEvent(new Event('room:terminal-list')); return; }
+    if (event.type === 'state') { entry.info = {...entry.info,...event}; updateState(entry); document.dispatchEvent(new Event('room:terminal-list')); return; }
+    if (event.type === 'data') data(entry, event);
+    if (event.type === 'exit') { entry.info.exited = true; entry.info.exitCode = event.exitCode; entry.info.nativeSessionId = event.nativeSessionId || entry.info.nativeSessionId; entry.info.records = event.records || entry.info.records; updateState(entry); document.dispatchEvent(new Event('room:terminal-list')); }
+  });
+  async function openProvider(id, projectRoot) {
+    if (opening) return;
+    opening = true;
+    try {
+      const list = await window.room.terminal('list');
+      const existing = list.find(info => info.provider === id && !info.runId && !info.exited && (!projectRoot || info.cwd === projectRoot));
+      if (existing) { await openSheet(existing.id); return; }
+      const cwd = projectRoot || await window.room.chooseProject();
+      if (!cwd) return;
+      const info = await window.room.terminal('create', { provider: id, cwd });
+      await openSheet(info.id);
+    } catch (error) { onError(error); }
+    finally { opening = false; }
+  }
+  window.room.terminal('list').then(list => { for (const info of list) if (!registry.has(info.id)) remember(info); document.dispatchEvent(new Event('room:terminal-list')); }).catch(onError);
+  async function ensure(id) {
+    if (sessions.has(id)) {
+      const entry = await sessions.get(id).readyPromise;
+      if (!entry) throw new Error('CLI 화면을 불러오지 못했습니다.');
+      return entry;
+    }
+    const info = registry.get(id) || (await window.room.terminal('list')).find(session => session.id === id);
+    if (!info) throw new Error('CLI 세션을 찾을 수 없습니다.');
+    const entry = await attach(info); if (!entry) throw new Error('CLI 화면을 불러오지 못했습니다.'); return entry;
+  }
+  function restore(entry, host) {
+    if (!sessions.has(entry.info.id)) return;
+    if (host?.isConnected && (!entry.info.runId || host.dataset.runId === entry.info.runId) && (!host.dataset.sessionId || host.dataset.sessionId === entry.info.id)) {
+      host.replaceChildren(entry.panel); entry.mountHost = host; entry.panel.hidden = false;
+    } else {
+      parking.append(entry.panel); entry.mountHost = null; entry.panel.hidden = true;
+    }
+    updateVisibility(entry);
+    requestAnimationFrame(() => fit(entry));
+    queueMicrotask(() => document.dispatchEvent(new Event('room:terminal-placement')));
+  }
+  function release(host) {
+    for (const entry of sessions.values()) if (entry.mountHost === host && !entry.inSheet) restore(entry, null);
+  }
+  async function load(id) {
+    return ensure(id);
+  }
+  async function mount(id, host, fallback = {}) {
+    const workerId = host.dataset.workerId;
+    const entry = await load(id, fallback);
+    if (host.dataset.workerId !== workerId) return false;
+    if (!host.isConnected || !host.getClientRects().length || host.dataset.sessionId && host.dataset.sessionId !== id || host.dataset.runId && entry.info.runId && host.dataset.runId !== entry.info.runId) return false;
+    if (entry.inSheet) return false;
+    if (entry.mountHost !== host || entry.panel.parentElement !== host) { release(host); host.replaceChildren(entry.panel); entry.mountHost = host; }
+    host.dataset.sessionId = entry.info.id;
+    entry.panel.hidden = false; requestAnimationFrame(() => fit(entry)); return true;
+  }
+  async function openSheet(id, fallback = {}) {
+    const entry = await load(id, fallback); if (entry.inSheet) return;
+    updateState(entry);
+    const previousHost = entry.mountHost;
     entry.inSheet = true; entry.panel.hidden = false;
     const content = U.node('div', 'terminal-sheet-content'); content.append(entry.panel);
-    const sheet = U.bottomSheet({ title: entry.info.name + ' · CLI', size: 'lg', content, onClose: () => { entry.inSheet = false; stage.append(entry.panel); entry.panel.hidden = active !== id; fit(entry); } });
-    sheet.open(); select(id); requestAnimationFrame(() => { fit(entry); entry.terminal.focus(); });
+    document.dispatchEvent(new Event('room:terminal-placement'));
+    const sheet = U.bottomSheet({ title: entry.info.name + ' · CLI' + (entry.info.exited ? ' · 종료됨' : ''), size: 'lg', content, onClose: () => { entry.inSheet = false; restore(entry, previousHost); } });
+    sheet.open(); requestAnimationFrame(() => { fit(entry); if (entry.card.writable) entry.terminal.focus(); });
   }
-  return { show, openSheet, sessions: () => [...sessions.values()].map(entry => ({ ...entry.info })) };
+  let overview = null;
+  async function openAll(runId, sessionIds = [], { container: overviewHost, origins = new Map(), getSlots = () => [], onClose, onReady } = {}) {
+    if (overview) return;
+    if (!overviewHost) throw new Error('CLI를 표시할 페이지 영역이 필요합니다.');
+    const list = await window.room.terminal('list');
+    const latest = new Map();
+    for (const info of [...list].sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0))) if (info.runId === runId || sessionIds.includes(info.id)) latest.set(info.workerId || info.id, info);
+    for (const slot of getSlots()) if (!latest.has(slot.workerId)) latest.set(slot.workerId, { ...slot, id: 'slot:' + slot.workerId, placeholder: true });
+    const selected = [...latest.values()].sort((a, b) => Number(b.workerId === 'coordinator') - Number(a.workerId === 'coordinator') || (a.workerId || a.id).localeCompare(b.workerId || b.id, undefined, { numeric: true }));
+    if (!selected.length) throw new Error('이 작업실의 CLI 세션이 아직 없습니다.');
+    const grid = U.node('div', 'terminal-overview-grid'), mounted = [], seen = new Set(), knownIds = new Set(list.map(info => info.id));
+    const editor = window.RoomCliLayout({grid,storageKey:'empty-room-cli-layout:'+runId,initialOrder:selected.map(info=>info.workerId||info.id)});
+    let closed = false;
+    const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
+    function resizeGrid() {
+      editor.refresh();
+    }
+    async function close({ animate = true } = {}) {
+      if (closed) return;
+      closed = true;
+      editor.destroy();
+      if (animate && !reducedMotion) await Promise.all([...grid.children].map(card => {
+        const origin = origins.get(card.dataset.workerId), rect = card.getBoundingClientRect();
+        if (!origin || !rect.width || !rect.height) return;
+        return card.animate([{ transform: 'none', opacity: 1 }, { transform: `translate(${origin.left - rect.left}px, ${origin.top - rect.top}px) scale(${origin.width / rect.width}, ${origin.height / rect.height})`, opacity: 0 }], { duration: 240, easing: 'cubic-bezier(.4,0,1,1)', fill: 'forwards' }).finished.catch(() => {});
+      }));
+      for (const { entry, previousHost } of mounted) { entry.inSheet = false; restore(entry, previousHost); }
+      grid.remove(); overview = null; onClose?.();
+    }
+    async function addCard(info) {
+      if (closed || seen.has(info.id)) return; seen.add(info.id);
+      const previousCard = [...grid.children].find(card => card.dataset.workerId === (info.workerId || info.id));
+      if (previousCard && previousCard.dataset.placeholder !== 'true') return;
+      const card = U.node('section', 'terminal-overview-card'), heading = U.node('header');
+      card.dataset.sessionId = info.id;
+      card.dataset.workerId = info.workerId || info.id;
+      card.dataset.placeholder = String(!!info.placeholder);
+      heading.append(U.icon('terminal'), U.node('strong', '', info.workerId === 'coordinator' ? '코디네이터' : info.name), U.node('span', 'ui-hint', info.placeholder ? info.waiting || 'CLI 대기' : info.exited ? '종료됨' : '실행 중'));
+      const host = U.node('div', 'terminal-overview-host'), loading = U.node('p', 'ui-hint', info.placeholder ? '배정되면 이 자리에 CLI가 연결됩니다.' : 'CLI 불러오는 중…'); host.append(loading); card.append(heading, host);
+      if (previousCard) { seen.delete(previousCard.dataset.sessionId); previousCard.replaceWith(card); } else grid.append(card);
+      editor.add(card); editor.title(card,heading);
+      resizeGrid();
+      requestAnimationFrame(() => {
+        if (closed || reducedMotion) return;
+        const origin = origins.get(card.dataset.workerId), rect = card.getBoundingClientRect();
+        const start = origin && rect.width && rect.height ? { transform: `translate(${origin.left - rect.left}px, ${origin.top - rect.top}px) scale(${origin.width / rect.width}, ${origin.height / rect.height})`, opacity: .3 } : { transform: 'translateY(18px)', opacity: 0 };
+        card.animate([start, { transform: 'none', opacity: 1 }], { duration: 420, delay: Math.min([...grid.children].indexOf(card) * 35, 210), easing: 'cubic-bezier(.2,.8,.2,1)', fill: 'backwards' });
+      });
+      if (info.placeholder) {
+        const emptyCard = U.cliCard({title:info.workerId === 'coordinator' ? '코디네이터' : info.name,disabled:true,empty:true,emptyMessage:info.workerId === 'coordinator' ? '코디네이터 CLI를 준비하고 있습니다.' : '아직 역할이 배정되지 않았습니다.\n배정되면 이곳에 CLI가 표시됩니다.'});
+        host.replaceChildren(emptyCard.element); card.dataset.mounted = 'true'; editor.title(card,emptyCard.element.querySelector('header')); return;
+      }
+      try {
+        const entry = await load(info.id); if (closed) return;
+        knownIds.add(entry.info.id); seen.delete(info.id); seen.add(entry.info.id); card.dataset.sessionId = entry.info.id;
+        heading.querySelector('span:last-child').textContent = entry.info.exited ? '종료됨' : '실행 중';
+        if (entry.inSheet) { loading.textContent = '다른 CLI 창에서 열려 있습니다.'; return; }
+        mounted.push({ entry, previousHost: entry.mountHost }); entry.inSheet = true; entry.panel.hidden = false;
+        card.dataset.mounted = 'true';
+        host.replaceChildren(entry.panel); document.dispatchEvent(new Event('room:terminal-placement')); requestAnimationFrame(() => fit(entry));
+        editor.title(card,entry.card.element.querySelector('header'));
+      } catch (error) { loading.textContent = error.message; }
+    }
+    const update = () => {
+      if (closed) return;
+      for (const slot of getSlots()) {
+        const card = [...grid.children].find(card => card.dataset.workerId === slot.workerId);
+        if (!card) addCard({ ...slot, id: 'slot:' + slot.workerId, placeholder: true });
+        else if (card.dataset.placeholder === 'true') { card.querySelector('header > strong').textContent = slot.name; card.querySelector('header > span:last-child').textContent = slot.waiting || 'CLI 대기'; }
+      }
+      for (const info of registry.values()) if (info.runId === runId && !knownIds.has(info.id) && !seen.has(info.id) && ![...grid.children].some(card => card.dataset.workerId === (info.workerId || info.id) && card.dataset.placeholder !== 'true')) addCard(info);
+      grid.querySelectorAll('.terminal-overview-card').forEach(card => {
+        const info = registry.get(card.dataset.sessionId);
+        if (info) card.querySelector('header > span:last-child').textContent = info.exited ? '종료됨' : '실행 중';
+      });
+    };
+    overview = { update, close }; overviewHost.append(editor.toolbar,grid);
+    onReady?.(overview);
+    await Promise.all(selected.map(addCard));
+    return overview;
+  }
+  document.addEventListener('room:terminal-list', () => overview?.update());
+  return { setWorkspace, openProvider, openSheet, openAll, mount, release, sessions: () => [...registry.values()].map(info => ({ ...info })) };
 };

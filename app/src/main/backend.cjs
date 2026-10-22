@@ -3,6 +3,7 @@ const { EventEmitter } = require('node:events');
 const path = require('node:path');
 const fs = require('node:fs');
 const readline = require('node:readline');
+const { killOwnedProcessTree } = require('./owned-process-tree.cjs');
 
 class Backend extends EventEmitter {
   constructor(app) {
@@ -77,17 +78,18 @@ class Backend extends EventEmitter {
 
   async close() {
     this.closing = true;
-    if (!this.child || this.child.exitCode !== null) return;
-    this.child.stdin.end(JSON.stringify({ id: 0, method: 'runtime.shutdown', params: {} }) + '\n');
+    const child = this.child;
+    if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
     await new Promise(resolve => {
-      const timer = setTimeout(() => {
-        if (process.platform === 'win32') {
-          const killer = spawn('taskkill', ['/PID', String(this.child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
-          killer.once('exit', resolve); killer.once('error', resolve);
-        } else { this.child.kill('SIGKILL'); resolve(); }
-      }, 7000);
-      this.child.once('exit', () => { clearTimeout(timer); resolve(); });
+      const done = () => { clearTimeout(timer); child.off('exit', done); resolve(); };
+      const timer = setTimeout(done, 7000);
+      child.once('exit', done);
+      try {
+        if (child.stdin.writable) child.stdin.end(JSON.stringify({ id: 0, method: 'runtime.shutdown', params: {} }) + '\n');
+        else done();
+      } catch { done(); }
     });
+    if (child.exitCode === null && child.signalCode === null) await killOwnedProcessTree(child.pid);
   }
 }
 module.exports = { Backend };

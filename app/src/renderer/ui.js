@@ -18,7 +18,7 @@ window.RoomUI = (() => {
     if (text !== undefined) result.textContent = text;
     return result;
   }
-  function loading({ text = '불러오는 중…', compact = false } = {}) {
+  function loading({ text = '불러오는 중…', compact = false, variant, glass } = {}) {
     const root = node(compact ? 'span' : 'div', 'ui-loading' + (compact ? ' is-compact' : ''));
     root.setAttribute('role', 'status'); root.setAttribute('aria-live', 'polite');
     const heading = node('span', 'ui-loading-heading'), spinner = node('span', 'ui-spinner');
@@ -27,7 +27,7 @@ window.RoomUI = (() => {
       const lines = node('div', 'ui-loading-lines'); lines.setAttribute('aria-hidden', 'true');
       lines.append(node('span'), node('span'), node('span')); root.append(lines);
     }
-    return root;
+    return appearance(root,{variant,glass});
   }
   function appearance(element, { variant, glass = {} } = {}) {
     if (variant !== 'glass') return element;
@@ -67,7 +67,7 @@ window.RoomUI = (() => {
     if (onClick) result.onclick = onClick;
     return appearance(result, { variant, glass });
   }
-  function segmentedControl({ items = [], value, label = '항목 선택', onChange, disabled = false } = {}) {
+  function segmentedControl({ items = [], value, label = '항목 선택', onChange, disabled = false, variant, glass } = {}) {
     const root = node('div', 'ui-segmented-control'); root.setAttribute('role', 'group'); root.setAttribute('aria-label', label);
     let selected = value;
     const buttons = items.map(item => {
@@ -83,6 +83,7 @@ window.RoomUI = (() => {
       const next = event.key === 'Home' ? 0 : event.key === 'End' ? enabled.length - 1 : (index + (event.key === 'ArrowRight' ? 1 : -1) + enabled.length) % enabled.length;
       const control = enabled[next]; choose(items[buttons.indexOf(control)].value); control.focus();
     });
+    appearance(root,{variant,glass});
     update(); return { element: root, setValue(next) { selected = next; update(); }, get value() { return selected; } };
   }
   function input({ variant, glass, type = 'text', value = '', placeholder = '', disabled = false, readOnly = false, invalid = false, rows = 3, resizable = false, onChange, min, max, step, accept } = {}) {
@@ -411,12 +412,16 @@ window.RoomUI = (() => {
     appearance(root, { variant, glass });
     return { element: root, get open() { return root.open; }, setOpen(value) { if (!disabled) root.open = !!value; } };
   }
-  function cliCard({ title = 'CLI', locked = true, disabled = false, empty = false, interrupted = false, working = false, workingColor = null, workingHighlightColor = '#fff1d6', workingHighlightSize = 160, workingDuration = 4, onChange, onWheel } = {}) {
+  function cliCard({ title = 'CLI', locked = true, disabled = false, empty = false, emptyMessage = '', interrupted = false, working = false, workingColor = null, workingHighlightColor = '#fff1d6', workingHighlightSize = 160, workingDuration = 4, variant, glass, onChange, onWheel } = {}) {
     const element = node('section', 'ui-cli-card'), header = node('header', 'ui-cli-card-header');
     const state = node('span', 'ui-cli-card-state'); state.setAttribute('role', 'status');
     const footer = node('div', 'ui-cli-card-footer'), inputState = button({text:'수동 작성 잠금',variant:'ghost',onClick:()=>{if(locked)unlock();else setLocked(true);}});
     inputState.classList.add('ui-cli-card-input-state'); footer.append(inputState);
     const viewport = node('div', 'ui-cli-card-viewport'), host = node('div', 'ui-cli-card-host');
+    if (empty && emptyMessage) {
+      const notice = node('div','ui-cli-card-empty'); notice.setAttribute('role','status');
+      notice.append(icon('terminal'),node('p','',emptyMessage)); host.append(notice);
+    }
     const cover = node('div', 'ui-cli-card-cover'); cover.tabIndex = 0; cover.setAttribute('role', 'button');
     let asking = false;
     const lock = button({text:'잠금',icon:'lock',size:'sm',variant:'ghost',onClick:()=>setLocked(true)});
@@ -457,7 +462,9 @@ window.RoomUI = (() => {
       if (asking || disabled || !locked) return;
       asking = true;
       try {
-        const accepted = await confirm({title:'CLI에 직접 작성할까요?',message:'직접 입력한 내용은 CLI에 바로 전달됩니다. 실행 중인 작업에 영향을 줄 수 있습니다.',confirmText:'네',cancelText:'아니요',clickOnly:true});
+        const styles = variant === 'glass' ? getComputedStyle(element) : null;
+        const presentation = styles ? {variant,glass:{color:styles.getPropertyValue('--glass-color').trim(),opacity:Number(styles.getPropertyValue('--glass-opacity')),blur:parseFloat(styles.getPropertyValue('--glass-blur'))}} : {};
+        const accepted = await confirm({...presentation,title:'CLI에 직접 작성할까요?',message:'직접 입력한 내용은 CLI에 바로 전달됩니다. 실행 중인 작업에 영향을 줄 수 있습니다.',confirmText:'네',cancelText:'아니요',clickOnly:true});
         if (accepted && !disabled && element.isConnected) setLocked(false);
       } finally { asking = false; }
     }
@@ -472,6 +479,7 @@ window.RoomUI = (() => {
       event.preventDefault(); event.stopPropagation(); onWheel(event);
     }, {passive:false});
     cover.onkeydown = event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); event.stopPropagation(); unlock(); } };
+    appearance(element,{variant,glass});
     setWorkingColor(workingColor); setWorkingHighlightColor(workingHighlightColor); setWorkingAnimation(); render();
     return {element,host,get writable(){return !locked && !disabled;},setLocked,setWorkingColor,setWorkingHighlightColor,setWorkingAnimation,setWorking(value){working=!!value;render();},setInterrupted(value){interrupted=!!value;render();},setDisabled(value){const previous=!locked&&!disabled;disabled=!!value;if(disabled)locked=true;render();if(previous!==(!locked&&!disabled))onChange?.(!locked&&!disabled);}};
   }

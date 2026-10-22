@@ -12,6 +12,7 @@ let window;
 let backend;
 let startupError = null;
 let closing = false;
+let shutdownComplete = false;
 let agentRegistry;
 let terminals;
 let terminalFocused = false;
@@ -36,6 +37,7 @@ function findCodex() {
 }
 
 function trusted(event) {
+  if (closing) throw new Error('앱 종료 중에는 새 요청을 처리할 수 없습니다.');
   if (!window || event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame) throw new Error('허용되지 않은 요청입니다.');
 }
 
@@ -73,14 +75,15 @@ app.whenReady().then(async () => {
     trusted(event);
     if (!params || typeof params !== 'object') throw new Error('터미널 요청을 확인해주세요.');
     if (action === 'create') { agentRegistry ||= new AgentRegistry(app, findCodex); return terminals.create(params, agentRegistry); }
-    if (!['list', 'attach', 'detach', 'write', 'resize', 'close', 'ack'].includes(action)) throw new Error('허용되지 않은 터미널 요청입니다.');
+    if (!['list', 'attach', 'detach', 'write', 'resize', 'close', 'ack', 'resume'].includes(action)) throw new Error('허용되지 않은 터미널 요청입니다.');
     if (action !== 'list' && (typeof params.id !== 'string' || params.id.length > 80)) throw new Error('터미널 ID를 확인해주세요.');
+    if (action === 'resume') { agentRegistry ||= new AgentRegistry(app, findCodex); return orchestrator.restore(params.id, {provider:params.provider,cwd:params.cwd,runId:params.runId,workerId:params.workerId}, params.sessionId); }
     if (action === 'write' && (typeof params.data !== 'string' || params.data.length > 1048576)) throw new Error('터미널 입력이 너무 큽니다.');
     if (action === 'ack' && (!Number.isSafeInteger(params.sequence) || params.sequence < 0)) throw new Error('터미널 출력 순서를 확인해주세요.');
     if (action === 'resize' && (![params.cols, params.rows].every(Number.isInteger) || params.cols < 2 || params.cols > 500 || params.rows < 1 || params.rows > 300)) throw new Error('터미널 크기를 확인해주세요.');
     return terminals.request(action, params);
   });
-  ipcMain.on('room:terminal-focus', (event, focused) => { trusted(event); terminalFocused = focused === true; });
+  ipcMain.on('room:terminal-focus', (event, focused) => { if (closing) return; trusted(event); terminalFocused = focused === true; });
   backend = new Backend(app);
   agentRegistry ||= new AgentRegistry(app, findCodex);
   orchestrator = new TerminalOrchestrator({ app, terminals, registry: agentRegistry, backend });
@@ -172,7 +175,7 @@ app.whenReady().then(async () => {
   window = new BrowserWindow({ width: 1440, height: 980, minWidth: 1080, minHeight: 720,
     backgroundColor: '#211F1C', title: 'empty-room', autoHideMenuBar: true,
     icon: path.join(__dirname, '../../resources/app-icon.png'),
-    titleBarStyle: 'hidden', titleBarOverlay: { color: '#211F1C', symbolColor: '#EEE8DF', height: 36 },
+    titleBarStyle: 'hidden', titleBarOverlay: { color: '#1B1917', symbolColor: '#EEE8DF', height: 38 },
     webPreferences: { preload: path.join(__dirname, '../preload/index.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true } });
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   window.webContents.on('did-start-loading', () => { if (terminals.child) terminals.request('list').then(sessions => Promise.all(sessions.map(session => terminals.request('detach', { id: session.id })))).catch(() => {}); });
@@ -191,7 +194,15 @@ app.whenReady().then(async () => {
 });
 app.on('window-all-closed', () => app.quit());
 app.on('before-quit', event => {
+  if (shutdownComplete) return;
+  event.preventDefault();
   if (closing) return;
-  event.preventDefault(); closing = true;
-  (async () => { try { await orchestrator?.close(); } finally { try { await backend?.close(); } finally { await terminals?.close(); } } })().finally(() => app.quit());
+  closing = true;
+  (async () => {
+    const failures = [];
+    for (const stop of [() => orchestrator?.close({ terminate: false }), () => terminals?.close(), () => backend?.close()]) {
+      try { await stop(); } catch (error) { failures.push(error.message); }
+    }
+    if (failures.length) console.error('앱 종료 정리 실패:', failures.join('\n'));
+  })().finally(() => { shutdownComplete = true; app.quit(); });
 });

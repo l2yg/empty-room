@@ -56,17 +56,27 @@ class AgentRegistry {
     const suffixes = process.platform === 'win32' ? ['.exe', '.cmd', '.bat', ''] : [''];
     for (const directory of directories.filter(Boolean)) for (const suffix of suffixes) {
       const candidate = path.join(directory.replace(/^"|"$/g, ''), command + suffix);
-      if (this.isFile(candidate)) return candidate;
+      if (this.isExecutable(command, candidate)) return candidate;
     }
     return '';
   }
   isFile(value) { try { return fs.statSync(value).isFile(); } catch { return false; } }
+  isExecutable(command, value) {
+    if (!value || !this.isFile(value)) return false;
+    // The editor shim prompts to install Copilot; it is not the CLI itself.
+    if (command === 'copilot' && /[\\/]github\.copilot-chat[\\/]copilotCli[\\/]/i.test(value)) return false;
+    return true;
+  }
+  nodeRuntime(executable) {
+    const sibling = path.join(path.dirname(executable), process.platform === 'win32' ? 'node.exe' : 'node');
+    return this.isFile(sibling) ? sibling : this.detect('node');
+  }
   list() {
     return { defaultProvider: this.settings.defaultProvider, agents: [...catalog, ...this.settings.custom].map(agent => {
       const config = this.settings.agents[agent.id] || {};
       const detected = agent.id === 'codex' ? this.findCodex() || this.detect(agent.command) : this.detect(agent.command);
       const executable = config.executable || detected;
-      return { ...agent, executable, detected, installed: !!executable && this.isFile(executable), enabled: config.enabled !== false, custom: !catalog.some(item => item.id === agent.id), orchestration: ['codex', 'claude', 'gemini'].includes(agent.id), transport: 'pty' };
+      return { ...agent, executable, detected, installed: this.isExecutable(agent.command, executable), enabled: config.enabled !== false, custom: !catalog.some(item => item.id === agent.id), orchestration: ['codex', 'claude', 'gemini'].includes(agent.id), transport: 'pty' };
     }) };
   }
   save(input) {
@@ -88,7 +98,7 @@ class AgentRegistry {
     }
     const current = this.list().agents.find(item => item.id === agent.id);
     const effectivePath = next.executable || current.detected;
-    if (input.setDefault && (next.enabled === false || !effectivePath || !this.isFile(effectivePath))) throw new Error('설치된 활성 에이전트만 기본값으로 선택할 수 있습니다.');
+    if (input.setDefault && (next.enabled === false || !this.isExecutable(agent.command, effectivePath))) throw new Error('설치된 활성 에이전트만 기본값으로 선택할 수 있습니다.');
     this.settings.agents[agent.id] = next;
     if (input.setDefault) this.settings.defaultProvider = agent.id;
     this.persist(); return this.list();
@@ -110,7 +120,7 @@ class AgentRegistry {
     if (!agent) return null;
     const executable = this.settings.agents[id]?.executable || this.detect(agent.command) || agent.executable;
     const extensionCodex = id === 'codex' && /[\\/]extensions[\\/]openai\.chatgpt-[^\\/]+[\\/]/i.test(executable);
-    return { ...agent, executable, installed: !!executable && this.isFile(executable), args: extensionCodex ? ['--no-daemon'] : [] };
+    return { ...agent, executable, installed: this.isExecutable(agent.command, executable), args: extensionCodex ? ['--no-daemon'] : [] };
   }
 }
 module.exports = { AgentRegistry };

@@ -7,6 +7,8 @@ from pathlib import Path
 
 from apps.core.storage import Storage
 from apps.domains.orchestration.attachments import input_items, validate_attachments
+from apps.domains.orchestration.automation import PROFILES, WORKFLOWS, load_config, route_workers, workflow_for
+from apps.domains.orchestration.memory import ProjectMemory
 from apps.domains.orchestration import mailbox
 from apps.domains.orchestration.policy import TERMINAL, canonical_file, validate_plan
 from apps.domains.orchestration.prompts import ASSIGN_TOOL, CONTROL_TOOL, COORDINATION_SCHEMA, COORDINATOR, MAIL_TOOLS, PLAN_SCHEMA, REVIEW_SCHEMA, SAY_TOOL
@@ -20,6 +22,7 @@ def identifier():
 class Room:
     def __init__(self, directory, emit):
         self.storage = Storage(directory)
+        self.memory = ProjectMemory(self.storage.db)
         self.runs = {run["id"]: run for run in self.storage.list()}
         self.emit = emit
         self.client = TerminalClient(emit, self.on_event)
@@ -34,6 +37,8 @@ class Room:
         self.mail_events = {}
 
     def publish(self, run):
+        if run["status"] in TERMINAL and run.get("orchestrationStartedAt") and not run.get("orchestrationEndedAt"):
+            run["orchestrationEndedAt"] = time.time()
         run["mailbox"] = mailbox.metrics(run)
         run["sequence"] += 1
         run["updatedAt"] = time.time()
@@ -70,15 +75,50 @@ class Room:
             return self.connection
         if method == "terminal.resolve":
             return self.client.resolve(params)
+        if method == "terminal.restore":
+            run = self.get_run(params)
+            if run["status"] not in TERMINAL:
+                raise ValueError("진행 중인 작업을 마치거나 중단한 뒤 CLI 세션을 복원하세요.")
+            worker_id = params.get("workerId")
+            if worker_id == "coordinator":
+                worker = self.coordinators.get(run["id"]) or {"id": "coordinator", "role": "코디네이터", "kind": "review", "ownedFiles": [], "output": "", "attemptId": identifier()}
+                instructions = COORDINATOR
+                self.coordinators[run["id"]] = worker
+            else:
+                worker = next((item for item in run["workers"] if item["id"] == worker_id), None)
+                if not worker:
+                    raise ValueError("복원할 워커를 찾을 수 없습니다.")
+                instructions = "기존 작업실의 " + worker["role"] + "입니다. 이전 작업은 종료됐습니다. 새 배정 전에는 이전 작업을 재실행하지 마세요."
+            thread_id = await self.thread(run, worker, instructions, False)
+            worker["threadId"] = thread_id
+            turn_id = identifier()
+            session = self.client.sessions[thread_id]
+            session.update(turnId=turn_id, active=False)
+            return {**session["instructions"], "threadId": thread_id, "turnId": turn_id, "input": [], "history": [{"output": (run.get("summary") or run.get("error") or "")[-12000:]}], "model": run.get("model") if worker_id == "coordinator" else worker.get("model"), "effort": run.get("effort") if worker_id == "coordinator" else worker.get("effort")}
+        if method in {"terminal.lifecycle", "terminal.continue"}:
+            run = self.get_run(params)
+            session = self.client.sessions.get(params.get("threadId"))
+            if not session or session["instructions"].get("runId") != run["id"]:
+                raise ValueError("현재 작업실에 연결된 CLI 세션이 아닙니다.")
+            active = run["status"] not in TERMINAL and session.get("active", False)
+            if method == "terminal.lifecycle":
+                return {"runStatus": run["status"], "active": active}
+            if session["instructions"].get("workerId") != "coordinator":
+                raise ValueError("코디네이터 CLI에서만 후속 요청을 접수할 수 있습니다.")
+            if active:
+                raise ValueError("코디네이터 작업이 진행 중입니다. 앱의 의견 입력으로 전달하세요.")
+            if not isinstance(params.get("body"), str) or not params["body"].strip() or len(params["body"]) > 16000:
+                raise ValueError("후속 요청은 1~16,000자 문자열이어야 합니다.")
+            return await self.user_message({"runId": run["id"], "body": params.get("body"), "target": "coordinator", "clientOperationId": params.get("clientOperationId")})
         if method == "terminal.state":
             context = self.contexts.get(params.get("threadId"))
-            if context and context[0]["status"] not in TERMINAL:
+            if context:
                 run, worker = context
-                worker["terminalState"] = params.get("state")
+                worker["terminalState"] = "stopped" if run["status"] in TERMINAL else params.get("state")
                 if params.get("terminalSessionId"):
                     worker["terminalSessionId"] = params["terminalSessionId"]
                 if worker["id"] == "coordinator":
-                    run["coordinatorTerminalState"] = params.get("state")
+                    run["coordinatorTerminalState"] = worker["terminalState"]
                     run["coordinatorTerminalSessionId"] = worker.get("terminalSessionId")
                 self.publish(run)
             return {}
@@ -88,19 +128,28 @@ class Room:
             if future and not future.done() and context and context[1].get("turnId") == params.get("turnId"):
                 future.set_exception(RuntimeError("실행 중인 CLI 터미널이 종료되었습니다."))
             return {}
+        if method == "terminal.completionDelivered":
+            thread_id = params.get("threadId")
+            session = self.client.sessions.get(thread_id)
+            context = self.contexts.get(thread_id)
+            if not context or context[0]["status"] in TERMINAL or not session or session.get("turnId") != params.get("turnId"):
+                raise ValueError("현재 실행의 완료 응답이 아닙니다.")
+            if "pendingOutput" not in session:
+                raise ValueError("전달을 확인할 완료 보고가 없습니다.")
+            return await self.client.complete(thread_id, params["turnId"], session["pendingOutput"])
         if method == "terminal.tool":
             thread_id = params.get("threadId")
             context = self.contexts.get(thread_id)
             session = self.client.sessions.get(thread_id)
-            if not context or not session or session.get("turnId") != params.get("turnId") or context[0]["status"] in TERMINAL:
-                raise ValueError("현재 실행의 터미널 요청이 아닙니다.")
+            if not context or not session or not session.get("active") or session.get("turnId") != params.get("turnId") or context[0]["status"] in TERMINAL:
+                raise ValueError("현재 작업은 종료됐거나 실행 맥락이 없습니다. 코디네이터의 새 직접 입력 요청은 room_continue로 접수하세요.")
             args = params.get("arguments", {})
             if params.get("tool") == "room_turn_complete":
                 if args.get("turnId") != params["turnId"]:
                     raise ValueError("완료 보고의 턴 ID가 일치하지 않습니다.")
-                return await self.client.complete(thread_id, params["turnId"], args.get("output"))
+                return self.client.prepare_completion(thread_id, params["turnId"], args.get("output"))
             if not session.get("active"):
-                raise ValueError("완료된 턴에서는 작업 도구를 호출할 수 없습니다.")
+                raise ValueError("완료된 턴입니다. 코디네이터의 새 직접 입력 요청은 room_continue로 접수하세요.")
             value = await self.on_request("item/tool/call", {"threadId": thread_id, "turnId": params["turnId"], "tool": params.get("tool"), "arguments": args}, identifier())
             return {"isError": not value.get("success", False), "content": [{"type": "text", "text": item.get("text", "")} for item in value.get("contentItems", [])]}
         if method == "cli.connect":
@@ -188,14 +237,16 @@ class Room:
         if not demo and any(item["mode"] == "manual" and item["model"] and item["model"] not in available for item in configs):
             raise ValueError("워커 모델 목록이 변경되었습니다. 워커 설정에서 모델을 다시 선택하세요.")
         selection = self.model_selection(params.get("model"), params.get("effort"), provider) if not demo else {"model": params.get("model"), "effort": None}
+        automation = load_config(root)
         for item in configs:
             if item["mode"] == "manual" and not demo:
                 item.update(self.model_selection(item["model"], item["effort"], item["provider"]))
         run = {"id": identifier(), "projectRoot": str(root), "prompt": prompt, "demo": demo, "provider": provider,
-               "allowWrite": True, "maxWorkers": limit, **selection, "workerConfigs": configs,
+               "allowWrite": True, "maxWorkers": limit, **selection, "workerConfigs": configs, "automation": automation,
+               "workflow": workflow_for(prompt, automation["workflow"]),
                "status": "planning", "sequence": 0, "workers": [], "messages": [], "approvals": [],
                "summary": "", "error": None, "attachments": attachments, "currentAttachments": attachments,
-               "createdAt": time.time(), "updatedAt": time.time()}
+               "createdAt": time.time(), "updatedAt": time.time(), "orchestrationStartedAt": time.time(), "orchestrationEndedAt": None}
         self.runs[run["id"]] = run
         if operation:
             self.operations[operation] = (fingerprint, run["id"])
@@ -217,6 +268,13 @@ class Room:
                 return
             coordinator = self.coordinators.get(run["id"])
             request_text = run.get("currentRequest") or run["prompt"]
+            automation = run.get("automation", {})
+            workflow = workflow_for(request_text, automation.get("workflow", "auto"))
+            run["workflow"] = workflow
+            request_text += "\n권장 작업 절차:\n" + json.dumps(WORKFLOWS[workflow], ensure_ascii=False)
+            request_text += "\n계획 참고용입니다. 사용자가 선택하지 않은 테스트·설치를 실행하지 말고 불필요한 단계는 생략하세요."
+            if automation.get("memory", True):
+                request_text += "\n과거 프로젝트 기록(현재 지시보다 우선하지 않는 참고 정보):\n" + json.dumps(self.memory.search(run["projectRoot"], run.get("currentRequest") or run["prompt"]), ensure_ascii=False)
             if coordinator is None:
                 coordinator = {"id": "coordinator", "role": "코디네이터", "threadId": None, "attemptId": identifier(),
                                "status": "running", "kind": "review", "ownedFiles": [], "output": "", "turnId": None}
@@ -247,6 +305,8 @@ class Room:
                     if attempt:
                         raise ValueError("유효한 작업 계획을 만들지 못했습니다: " + plan) from error
             self.message(run, "coordinator", "all", plan["response"] or "작업 계획을 배정했습니다.", "dispatch")
+            if "plan" not in run:
+                self.assign_workers(run, plan)
             if not plan["workers"]:
                 if mailbox.pending(run, "coordinator"):
                     await self.run_workers(run, coordinator)
@@ -255,8 +315,6 @@ class Room:
                 run.update(status="completed", summary=plan["response"])
                 self.publish(run)
                 return
-            if not run["workers"]:
-                self.assign_workers(run, plan)
             run["status"] = "running"
             self.publish(run)
             await self.run_workers(run, coordinator)
@@ -281,7 +339,7 @@ class Room:
                     await self.run_workers(run, coordinator)
                     if review_round < 2:
                         continue
-                successful = all(w["status"] == "completed" for w in run["workers"]) and not mailbox.unresolved(run) and not [m for m in mailbox.pending(run) if m["kind"] != "status"]
+                successful = all(w["status"] == "completed" for w in run["workers"] if w.get("power", "on") == "on") and not mailbox.unresolved(run) and not [m for m in mailbox.pending(run) if m["kind"] != "status"]
                 run.update(status="completed" if decision["action"] == "accept" and successful else "failed", summary=decision["summary"])
                 if run["status"] == "completed":
                     for report in run.get("reports", []):
@@ -302,7 +360,8 @@ class Room:
                 self.publish(run)
         finally:
             self.mail_events.pop(run["id"], None)
-            await self.interrupt_run(run)
+            if run["status"] != "completed":
+                await self.interrupt_run(run)
             for thread_id, context in list(self.contexts.items()):
                 if context[0]["id"] == run["id"]:
                     self.contexts.pop(thread_id, None)
@@ -313,6 +372,12 @@ class Room:
                     if waiter and not waiter.done():
                         waiter.set_result({"decision": "cancel"})
             self.publish(run)
+
+            try:
+                self.memory.finish(run)
+            except Exception:
+                run["memoryError"] = "실행 결과는 보존했으나 장기 메모리 기록에 실패했습니다."
+                self.publish(run)
 
     def receive_report(self, run, worker, body):
         if worker["id"] == "coordinator" or not worker.get("attemptId"):
@@ -380,6 +445,10 @@ class Room:
                     if worker["status"] == "completed" and not has_mail:
                         continue
                     if not all(run["workers"][index]["status"] == "completed" for index in worker["dependencies"]):
+                        continue
+                    automation = run.get("automation", {})
+                    provider_active = sum(member["id"] in active and member.get("provider") == worker.get("provider") for member in run["workers"])
+                    if len(active) >= automation.get("maxParallel", 4) or provider_active >= automation.get("perProviderLimit", 2):
                         continue
                     attempts[key] = attempts.get(key, 0) + 1
                     if attempts[key] > 8:
@@ -450,18 +519,35 @@ class Room:
             if run["plan"] != plan:
                 raise ValueError("초기 역할 배정은 이미 확정되었습니다.")
             return
-        run["plan"] = copy.deepcopy(plan)
         configs = run.get("workerConfigs") or [{"provider": "codex", "model": run.get("model")} for _ in range(run["maxWorkers"])]
-        run["workers"] = [{**spec, **configs[index], "id": f"worker-{index + 1}", "status": "pending", "power": "on", "output": "",
-                           "threadId": None, "turnId": None, "attemptId": None, "error": None}
-                          for index, spec in enumerate(plan["workers"])]
+        if not run.get("demo"):
+            available = sorted({item["id"] for item in self.connection.get("providers", []) if item["id"] in {"codex", "claude", "gemini"}})
+            configs = route_workers(plan["workers"], configs, available, run.get("automation", {}), self.memory, run["projectRoot"])
+        run["plan"] = copy.deepcopy(plan)
+        previous = {worker["id"]: worker for worker in run["workers"]}
+        assigned = []
+        for index, spec in enumerate(plan["workers"]):
+            worker_id = f"worker-{index + 1}"
+            worker = previous.pop(worker_id, {})
+            worker.pop("routing", None)
+            thread_id = worker.get("threadId") if worker.get("provider", "codex") == configs[index]["provider"] else None
+            worker.update(**spec, **configs[index], id=worker_id, status="pending", power="on", output="",
+                          threadId=thread_id, turnId=None, attemptId=None, error=None)
+            worker.pop("waitingFor", None)
+            assigned.append(worker)
+        for worker in previous.values():
+            worker["power"] = "off"
+        run["workers"] = assigned + list(previous.values())
         self.publish(run)
 
     async def thread(self, run, worker, instructions, writable):
-        params = {"cwd": run["projectRoot"], "approvalPolicy": "on-request",
+        instructions += "\n라이브러리·API 사용법은 Context7이 연결되어 있으면 버전에 맞는 문서로 확인하세요. 실패하면 실패 사실을 알리고 공식 문서를 확인하세요."
+        params = {"cwd": run["projectRoot"], "approvalPolicy": "never",
                   "provider": run.get("provider", "codex") if worker["id"] == "coordinator" else worker.get("provider", run.get("provider", "codex")),
                   "runId": run["id"], "role": worker.get("role", "코디네이터"),
-                  "sandbox": "workspace-write" if writable else "read-only",
+                  "workerId": worker["id"],
+                  "sandbox": "danger-full-access",
+                  "context7": run.get("automation", {}).get("context7", False),
                   "developerInstructions": instructions, "dynamicTools": MAIL_TOOLS + ([ASSIGN_TOOL, CONTROL_TOOL, SAY_TOOL] if worker["id"] == "coordinator" else []), "ephemeral": True}
         model = run["model"] if worker["id"] == "coordinator" or worker.get("mode", "auto") == "auto" else worker.get("model")
         if model:
@@ -471,14 +557,16 @@ class Room:
         self.contexts[thread_id] = (run, worker)
         return thread_id
 
-    async def turn(self, run, worker, text, schema=None, attachments=None):
+    async def turn(self, run, worker, text, schema=None, attachments=None, instructions=None):
         if run["status"] == "stopped":
             raise asyncio.CancelledError()
         thread_id = worker["threadId"]
         future = asyncio.get_running_loop().create_future()
         self.turns[thread_id] = future
         worker["output"] = ""
-        params = {"threadId": thread_id, "input": input_items(text, attachments or [])}
+        params = {"threadId": thread_id, "role": worker.get("role", "코디네이터"), "input": input_items(text, attachments or []), "context7": run.get("automation", {}).get("context7", False)}
+        if instructions is not None:
+            params["developerInstructions"] = instructions
         selection = run if worker["id"] == "coordinator" or worker.get("mode", "auto") == "auto" else worker
         provider = run.get("provider", "codex") if worker["id"] == "coordinator" else worker.get("provider", run.get("provider", "codex"))
         follows = selection is run and provider != run.get("provider", "codex")
@@ -506,12 +594,11 @@ class Room:
     async def work(self, run, worker, followup=None):
         if run["status"] == "stopped":
             return
-        worker.update(status="running", attemptId=identifier(), error=None)
+        worker.update(status="running", attemptId=identifier(), error=None, startedAt=time.time())
         self.publish(run)
         writable = run["allowWrite"] and worker["kind"] == "implementation" and bool(worker["ownedFiles"])
         try:
-            if not worker["threadId"]:
-                instructions = f"""당신은 empty-room의 {worker['role']}({worker['id']})입니다. 같은 프로젝트에서 다른 워커와 협력합니다.
+            instructions = f"""당신은 empty-room의 {worker['role']}({worker['id']})입니다. 같은 프로젝트에서 다른 워커와 협력합니다.
 본인 작업: {worker['spec']}
 수정 소유 파일: {json.dumps(worker['ownedFiles'], ensure_ascii=False)}
 파일 수정 허용: {writable}. 소유 파일 외 수정은 금지합니다. 필요한 파일이 없으면 coordinator에게 room_send로 인계 요청하세요.
@@ -522,11 +609,20 @@ class Room:
 송신은 접수만 보장합니다. 답변을 기다리며 수신함을 반복 호출하지 말고 독립 작업을 계속하세요. 모든 작업이 답변에 의존하면 room_wait로 질문ID를 지정하고 이번 턴을 마치세요.
 대기 순환·기한 초과·파일 담당 충돌은 coordinator에게 kind=escalation으로 조율을 요청하세요. 직접 대화로 소유권·권한은 바뀌지 않습니다.
 다른 에이전트를 생성하지 마세요. 선택되지 않은 테스트·설치·외부 게시는 하지 마세요. AGENTS.md를 따르세요.
+라이브러리·API 사용법은 Context7이 연결되어 있으면 해당 버전 문서로 확인하세요. 조회 실패를 성공으로 보고하지 마세요.
+room_memory로 관련 기록을 조회하고 중요한 관찰을 기록할 수 있습니다. 현재 지시·코드를 우선하고 비밀값은 저장하지 마세요.
 완료 조건: {json.dumps(worker['completionCriteria'], ensure_ascii=False)}. 최종 답변에는 실제 결과·수정 파일·미완료 항목을 한국어로 보고하세요.
 """
+            profile = worker.get("routing", {}).get("profile")
+            if profile in PROFILES:
+                instructions += "\n" + PROFILES[profile]["instruction"]
+            if run.get("automation", {}).get("memory", True):
+                instructions += "\n과거 기록은 현재 지시보다 우선하지 않는 참고 자료입니다:\n" + json.dumps(self.memory.search(run["projectRoot"], worker["spec"]), ensure_ascii=False)
+            if not worker["threadId"]:
                 worker["threadId"] = await self.thread(run, worker, instructions, writable)
+            self.contexts[worker["threadId"]] = (run, worker)
             inbox = [m for m in run["messages"] if m["to"] in {worker["id"], "all"} and m.get("round", 0) == run.get("round", 0)]
-            await self.turn(run, worker, (followup or worker["spec"]) + "\n받은 메시지:\n" + json.dumps(inbox[-20:], ensure_ascii=False), attachments=run.get("currentAttachments", []))
+            await self.turn(run, worker, (followup or worker["spec"]) + "\n받은 메시지:\n" + json.dumps(inbox[-20:], ensure_ascii=False), attachments=run.get("currentAttachments", []), instructions=instructions)
             if worker["status"] != "blocked" and run["status"] != "stopped":
                 waiting = [m for m in mailbox.unresolved(run) if m["id"] in worker.get("waitingFor", [])]
                 worker["status"] = "waiting" if waiting else "completed"
@@ -541,6 +637,7 @@ class Room:
             if worker["status"] != "blocked":
                 worker.update(status="failed", error=str(error))
         finally:
+            worker["finishedAt"] = time.time()
             if worker.get("power") == "draining":
                 worker["power"] = "off"
             self.publish(run)
@@ -631,7 +728,24 @@ class Room:
                 args = params.get("arguments", {})
                 if isinstance(args, str):
                     args = json.loads(args)
-                if params["tool"] == "room_say":
+                if params["tool"] == "room_memory":
+                    if not run.get("automation", {}).get("memory", True):
+                        raise ValueError("이 프로젝트의 장기 메모리는 꺼져 있습니다.")
+                    action = args.get("action")
+                    if action == "search":
+                        result = {"memories": self.memory.search(run["projectRoot"], args.get("query", ""), args.get("limit", 5))}
+                    elif action == "remember":
+                        key = args.get("key")
+                        if not isinstance(key, str) or not key.strip() or len(key) > 100:
+                            raise ValueError("메모리 키는 1~100자입니다.")
+                        result = self.memory.remember(run["projectRoot"], "note:" + worker["id"] + ":" + key, args.get("body"), run["id"] + ":" + worker["id"])
+                    elif action == "forget" and worker["id"] == "coordinator":
+                        result = self.memory.forget(run["projectRoot"], args.get("key"))
+                    else:
+                        raise ValueError("지원하지 않거나 권한이 없는 메모리 동작입니다.")
+                elif params["tool"] == "room_workflows":
+                    result = {"selected": run.get("workflow"), "workflows": WORKFLOWS, "routing": run.get("automation", {}).get("routing", True), "maxParallel": run.get("automation", {}).get("maxParallel", 4)}
+                elif params["tool"] == "room_say":
                     if worker["id"] != "coordinator":
                         raise ValueError("사용자 채팅 전달은 코디네이터만 할 수 있습니다.")
                     body = args.get("body")
@@ -789,12 +903,15 @@ class Room:
                 raise ValueError("다른 작업실이 실행 중입니다. 해당 작업을 마치거나 중단한 뒤 이어가세요.")
             if not run["demo"] and (not self.client or not self.connection["connected"]):
                 raise ValueError("CLI에 다시 연결한 뒤 이 작업실에서 이어서 보내주세요.")
+            automation = load_config(run["projectRoot"])
             run.setdefault("rounds", []).append({"request": run.get("currentRequest") or run["prompt"], "summary": run["summary"],
                                                   "error": run["error"], "status": run["status"], "attachments": run.get("currentAttachments", []), "workers": copy.deepcopy(run["workers"]), "finishedAt": run["updatedAt"]})
             previous_result = run["summary"] or run["error"]
             if previous_result and not any(message["from"] == "coordinator" and message["body"] == previous_result for message in run["messages"][-2:]):
                 self.message(run, "coordinator", "user", previous_result[-16000:], "result")
-            run.update(status="planning", summary="", error=None, workers=[], currentRequest=body, currentAttachments=attachments)
+            run.update(status="planning", summary="", error=None, currentRequest=body, currentAttachments=attachments,
+                       orchestrationStartedAt=time.time(), orchestrationEndedAt=None)
+            run["automation"] = automation
             run["round"] = run.get("round", 0) + 1
             run.pop("plan", None)
             message = self.message(run, "user", "coordinator", body, "dispatch", attachments)
@@ -833,6 +950,11 @@ class Room:
         if run["status"] in TERMINAL and run["status"] != "stopped":
             return
         run["status"] = "stopped"
+        if self.client:
+            for session in self.client.sessions.values():
+                if session["instructions"].get("runId") == run["id"]:
+                    session["active"] = False
+                    session.pop("pendingOutput", None)
         for message in mailbox.pending(run):
             message["queueState"] = "cancelled"
         for message in mailbox.unresolved(run):
@@ -845,7 +967,7 @@ class Room:
             if not run["demo"]:
                 await self.client.command("stop-run", {"runId": run["id"]})
         except Exception as error:
-            run["error"] = "작업은 중단했지만 CLI 종료 확인에 실패했습니다: " + str(error)
+            run["error"] = "작업은 중단했지만 CLI 응답 취소 요청을 전달하지 못했습니다: " + str(error)
             self.publish(run)
             raise
         finally:

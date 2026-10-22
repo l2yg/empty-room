@@ -30,7 +30,7 @@ window.RoomWorkerSetup = ({ getState, getCoordinator, request, navigate, openTer
   const reset=U.button({text:'재설정',icon:'refresh',variant:'ghost',onClick:async()=>{
     reset.disabled=true;
     try {
-      const accepted=await U.confirm({title:'워커 설정을 재설정할까요?',message:'워커 4명과 기본 프로바이더로 되돌립니다.\n수동 모델 선택을 해제하고 모두 코디네이터 모델·추론 강도를 자동으로 따릅니다.',confirmText:'네',cancelText:'아니요'});
+      const accepted=await U.confirm({title:'워커 설정을 재설정할까요?',message:'워커 4명과 기본 프로바이더로 되돌립니다.\n수동 선택을 해제하고 작업에 맞는 CLI·모델 자동 배정을 사용합니다.',confirmText:'네',cancelText:'아니요'});
       if(!accepted)return;
       count=4;selected=0;slots.fill(null);persist();render();
       U.toast({title:'워커 설정을 기본값으로 되돌렸습니다.',variant:'success'});
@@ -129,10 +129,8 @@ window.RoomWorkerSetup = ({ getState, getCoordinator, request, navigate, openTer
       if(setting.mode==='manual') {
         const picker=window.RoomModelPicker({title:`워커 ${index+1} 모델`,getModels:()=>(getState().connection.models||[]).filter(item=>item.provider===config(index).provider),getValue:()=>config(index),onError,onChange:value=>{slots[index]={...config(index),mode:'manual',...value};persist();render();}});modelPickers.push(picker);card.append(picker.element);
       } else {
-        const coordinator=getCoordinator(),models=(state.connection.models||[]).filter(item=>item.provider===setting.provider),model=models.find(item=>item.id===coordinator.model)||models.find(item=>item.default)||models[0];
-        const note=U.node('p','worker-auto-model');note.append(U.icon('refresh'),U.node('span','',model?`${model.name||model.id} · 코디네이터 따라가기`:'코디네이터 모델 따라가기'));card.append(note);
-        const effort=model?.provider===state.defaultProvider?coordinator.effort||model?.defaultEffort:model?.defaultEffort;
-        card.append(U.node('p','worker-auto-effort','추론 강도 · '+(effort||'CLI 기본값')+' · 자동'));
+        const note=U.node('p','worker-auto-model');note.append(U.icon('refresh'),U.node('span','','코디네이터 모델·추론 강도 따라가기'));card.append(note);
+        card.append(U.node('p','worker-auto-effort','선택한 프로바이더 유지 · 코디네이터 설정 자동 적용'));
       }
       if(!agent) card.append(U.node('p','worker-warning','연결된 프로바이더가 없습니다. 설치 · 연결 관리에서 연결해주세요.'));
       return card;
@@ -145,7 +143,8 @@ window.RoomWorkerSetup = ({ getState, getCoordinator, request, navigate, openTer
     const list=U.node('div','worker-provider-list');
     if(!available.length) list.append(U.node('p','ui-hint','연결된 프로바이더가 없습니다. 먼저 CLI 연결을 완료해주세요.'));
     for(const agent of [...available].sort((a,b)=>Number(b.id===state.defaultProvider)-Number(a.id===state.defaultProvider))) {
-      const item=U.button({text:agent.name+(agent.id===state.defaultProvider?' · 기본':''),icon:agent.id==='codex'?'openai':'terminal',variant:'outline',onClick:()=>assign(selected,agent.id)});
+      const item=U.button({text:agent.name+(agent.id===state.defaultProvider?' · 기본':''),variant:'outline',onClick:()=>assign(selected,agent.id)});
+      item.prepend(providerIcon(agent.id));
       item.classList.add('worker-provider-item');item.draggable=true;
       item.addEventListener('dragstart',event=>{event.dataTransfer.setData('application/x-room-provider',agent.id);event.dataTransfer.effectAllowed='copy';});list.append(item);
     }
