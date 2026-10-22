@@ -13,10 +13,12 @@
   },
   "devDependencies": {
     "electron": "44.9.2",
-    "electron-builder": "26.15.3"
+    "electron-builder": "^26.5.0"
   },
   "build": {
-    "asarUnpack": ["node_modules/node-pty/**/*"],
+    "asarUnpack": [
+      "node_modules/node-pty/**/*"
+    ],
     "appId": "dev.emptyroom.desktop",
     "productName": "empty-room",
     "directories": {

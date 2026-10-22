@@ -18,8 +18,8 @@ window.RoomWorkspace = ({ getRun, getModels = () => [], labels, terminals, input
     for (const [id, value] of highlights) if (value.until <= now) highlights.delete(id);
     for (const element of document.querySelectorAll('.room-worker-row[data-worker-id], .terminal-overview-card[data-worker-id], #coordinator-cli')) {
       const value = highlights.get(element.dataset.workerId);
-      if (value && !document.hidden) { element.dataset.communication = value.kind; element.dataset.communicationLabel = value.label; }
-      else { delete element.dataset.communication; delete element.dataset.communicationLabel; }
+      if (value && !document.hidden) { element.dataset.communication = value.kind; element.dataset.communicationActive = 'true'; element.dataset.communicationLabel = value.label; }
+      else { delete element.dataset.communicationActive; delete element.dataset.communicationLabel; }
     }
     if (highlights.size) activityTimer = setTimeout(paintActivity, Math.max(16, Math.min(...[...highlights.values()].map(value => value.until - now))));
   }
@@ -32,7 +32,7 @@ window.RoomWorkspace = ({ getRun, getModels = () => [], labels, terminals, input
     for (const message of recent) {
       const before = messageStates.get(message.id), next = message.queueState || (message.readBy || []).join(',') || 'sent';
       if (!changedRun && before !== next && !document.hidden) {
-        const until = Date.now() + 1100;
+        const until = Date.now() + 1800;
         if (before === undefined) highlights.set(message.from, { kind: 'send', until, label: name(message.to) + '에게 전달' });
         const targets = message.to === 'all' ? ['coordinator', ...run.workers.map(worker => worker.id)].filter(id => id !== message.from) : [message.to];
         for (const target of targets) highlights.set(target, { kind: next === 'acknowledged' || message.readBy?.includes(target) ? 'ack' : next === 'delivered' ? 'receive' : 'queued', until, label: name(message.from) + ' · ' + state(message) });

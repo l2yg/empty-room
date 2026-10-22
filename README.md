@@ -30,7 +30,7 @@ npm ci
 npm start
 ```
 
-`npm start`는 동봉 백엔드가 있으면 사용하고, 없으면 개발용 Python으로 `api/apps/main.py`를 실행합니다. 다른 Python을 쓰려면 `EMPTY_ROOM_PYTHON`에 실행 경로를 지정합니다.
+개발용 `npm start`는 Python으로 `api/apps/main.py`를 실행합니다. 동봉 백엔드는 패키징된 앱에서 사용합니다. 다른 Python을 쓰려면 `EMPTY_ROOM_PYTHON`에 실행 경로를 지정합니다. Python 실행 의존성은 없으며, 개발 실행에는 PyInstaller 설치나 패키징이 필요하지 않습니다. 최초 설치 후에는 저장소 루트에서 `npm start`만 실행하면 됩니다.
 
 ```powershell
 python -m pip install pyinstaller==6.21.0
