@@ -2,6 +2,7 @@ const { nativeImage } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { containedFile } = require('./local-files.cjs');
 
 const imageExtensions = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp']);
 const maxImageBytes = 20 * 1024 * 1024;
@@ -77,9 +78,9 @@ class ChatAttachments {
       return { ...item, image: (size.width > 1600 ? image.resize({ width: 1600 }) : image).toDataURL() };
     }
     if (item.kind === 'text') {
-      const relative = path.relative(this.directory, item.path);
-      if (relative.startsWith('..') || path.isAbsolute(relative) || fs.statSync(item.path).size > maxTextBytes) throw new Error('임시 텍스트 경로를 확인해주세요.');
-      return { ...item, text: fs.readFileSync(item.path, 'utf8').slice(0, 30000) };
+      const file = containedFile(this.directory, item.path);
+      if (!file || fs.statSync(file).size > maxTextBytes) throw new Error('임시 텍스트 경로를 확인해주세요.');
+      return { ...item, text: fs.readFileSync(file, 'utf8').slice(0, 30000) };
     }
     return { ...item };
   }

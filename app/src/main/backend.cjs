@@ -4,12 +4,13 @@ const path = require('node:path');
 const fs = require('node:fs');
 const readline = require('node:readline');
 const { killOwnedProcessTree } = require('./owned-process-tree.cjs');
+const { PendingRequests } = require('./pending-requests.cjs');
 
 class Backend extends EventEmitter {
   constructor(app) {
     super();
     this.app = app;
-    this.pending = new Map();
+    this.requests = new PendingRequests();
     this.nextId = 1;
     this.ready = false;
     this.closing = false;
@@ -42,12 +43,8 @@ class Backend extends EventEmitter {
           if (message.event.type === 'runtime.ready') { this.ready = true; this.emit('ready'); }
           this.emit('event', message.event);
         } else {
-          const request = this.pending.get(message.id);
-          if (request) {
-            clearTimeout(request.timer); this.pending.delete(message.id);
-            if (message.error) request.reject(new Error(message.error.message));
-            else request.resolve(message.result);
-          }
+          if (message.error) this.requests.reject(message.id, new Error(message.error.message));
+          else this.requests.resolve(message.id, message.result);
         }
       } catch (error) { this.fail(error); }
     });
@@ -62,17 +59,14 @@ class Backend extends EventEmitter {
   }
 
   fail(error) {
-    for (const request of this.pending.values()) { clearTimeout(request.timer); request.reject(error); }
-    this.pending.clear(); this.emit('failure', error);
+    this.requests.fail(error); this.emit('failure', error);
   }
 
   request(method, params = {}) {
     if (!this.ready || this.closing) return Promise.reject(new Error('백엔드가 준비되지 않았습니다.'));
     const id = this.nextId++;
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => { this.pending.delete(id); reject(new Error('요청 응답 시간이 초과되었습니다.')); }, 65000);
-      this.pending.set(id, { resolve, reject, timer });
-      this.child.stdin.write(JSON.stringify({ id, method, params }) + '\n');
+    return this.requests.create(id, 65000, '요청 응답 시간이 초과되었습니다.', done => {
+      this.child.stdin.write(JSON.stringify({ id, method, params }) + '\n', done);
     });
   }
 

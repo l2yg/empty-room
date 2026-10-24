@@ -14,7 +14,7 @@ from apps.domains.orchestration.service import Room
 
 def worker(role, files=None, deps=None, kind="implementation"):
     return {"role": role, "kind": kind, "spec": "조사하고 결과를 공유하세요.", "ownedFiles": files or [],
-            "dependencies": deps or [], "completionCriteria": ["조사 결과 보고"]}
+            "dependencies": deps or [], "completionCriteria": ["조사 결과 보고"], "power": "on"}
 
 
 class FakeCli:
@@ -22,6 +22,9 @@ class FakeCli:
         self.room = room
         self.counter = 0
         self.interrupted = []
+
+    async def command(self, action, params):
+        return {}
 
     async def request(self, method, params, timeout=45):
         if method == "thread/start":
@@ -35,14 +38,26 @@ class FakeCli:
             run, context = self.room.contexts[thread_id]
             turn_id = "turn-" + thread_id
             await self.room.on_event("turn/started", {"threadId": thread_id, "turn": {"id": turn_id}})
+            inbox = await self.room.on_request("item/tool/call", {"threadId": thread_id, "turnId": turn_id, "tool": "room_inbox", "arguments": {}}, 80)
+            if not inbox["success"]:
+                raise AssertionError(inbox)
+            received = json.loads(inbox["contentItems"][0]["text"])
+            if received["ackableMessageIds"]:
+                acknowledged = await self.room.on_request("item/tool/call", {"threadId": thread_id, "turnId": turn_id, "tool": "room_ack", "arguments": {"messageIds": received["ackableMessageIds"]}}, 82)
+                if not acknowledged["success"]:
+                    raise AssertionError(acknowledged)
             if params.get("outputSchema", {}).get("properties", {}).get("workers"):
                 text = json.dumps({"response": "두 역할을 배정합니다.", "workers": [worker("조사"), worker("검토", deps=[0], kind="review")]})
             elif params.get("outputSchema"):
-                text = json.dumps({"action": "accept", "workerId": "", "message": "", "summary": "실제 보고를 대조했습니다."})
+                if "response" in params["outputSchema"].get("properties", {}):
+                    text = json.dumps({"action": "continue", "response": "인계를 확인했습니다."})
+                else:
+                    text = json.dumps({"action": "accept", "workerId": "", "message": "", "summary": "실제 보고를 대조했습니다."})
             else:
-                await self.room.on_request("item/tool/call", {"threadId": thread_id, "turnId": turn_id, "tool": "room_inbox", "arguments": {}}, 80)
                 if context["id"] == "worker-1":
-                    await self.room.on_request("item/tool/call", {"threadId": thread_id, "turnId": turn_id, "tool": "room_send", "arguments": {"to": "worker-2", "body": "조사 결과입니다."}}, 81)
+                    sent = await self.room.on_request("item/tool/call", {"threadId": thread_id, "turnId": turn_id, "tool": "room_send", "arguments": {"to": "worker-2", "body": "조사 결과입니다.", "kind": "handoff"}}, 81)
+                    if not sent["success"]:
+                        raise AssertionError(sent)
                 text = "조사를 마쳤습니다."
             await self.room.on_event("item/completed", {"threadId": thread_id, "item": {"type": "agentMessage", "text": text}})
             await self.room.on_event("turn/completed", {"threadId": thread_id, "turn": {"id": turn_id, "status": "completed"}})
@@ -86,7 +101,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_plan_workers_mail_and_early_turn_completion(self):
         self.room.client = FakeCli(self.room)
-        self.room.connection = {"connected": True, "account": {"type": "test"}}
+        self.room.connection = {"connected": True, "account": {"type": "test"}, "defaultProvider": "codex",
+                                "providers": [{"id": "codex"}], "models": [{"id": "test", "provider": "codex", "default": True}]}
         run = self.room.start({"projectRoot": self.tmp.name, "prompt": "조사해줘", "maxWorkers": 2})
         await self.room.jobs[run["id"]]
         self.assertEqual(run["status"], "completed", run.get("error"))
@@ -113,10 +129,15 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         await self.room.stop(first)
 
     async def test_failed_connection_is_not_reused(self):
+        client = self.room.client
         with self.assertRaises(ValueError):
-            await self.room.connect(str(Path(self.tmp.name) / "missing.exe"))
-        self.assertIsNone(self.room.client)
+            await self.room.call("cli.connect", {"executable": str(Path(self.tmp.name) / "missing.exe")})
+        self.assertIs(self.room.client, client)
         self.assertFalse(self.room.connection["connected"])
+        self.assertEqual(self.events, [])
+        with self.assertRaises(ValueError):
+            self.room.start({"projectRoot": self.tmp.name, "prompt": "연결 없이 실행"})
+        self.assertEqual(self.room.runs, {})
 
     async def test_mail_rejects_unknown_recipient_and_stale_turn(self):
         run = self.room.start({"projectRoot": self.tmp.name, "prompt": "데모", "demo": True})

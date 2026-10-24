@@ -3,9 +3,9 @@
 import json
 import re
 import time
-from pathlib import Path
 
-from apps.domains.orchestration.memory import SECRET_PATTERNS
+from apps.core.paths import project_identity
+from apps.core.secrets import redact_secrets
 
 
 CATEGORIES = {"decision", "constraint", "progress", "blocker", "next", "verification", "handoff"}
@@ -22,8 +22,7 @@ class RoomContext:
         self.db.commit()
 
     def identity(self, run):
-        root = Path(run["projectRoot"]).resolve()
-        return (str(root).casefold() if root.drive else str(root), run["id"])
+        return (project_identity(run["projectRoot"], resolved_drive=True), run["id"])
 
     def write(self, run, scope, key, category, body, author, source, expected_revision=None):
         if not isinstance(key, str) or not key.strip() or len(key) > 80:
@@ -34,8 +33,7 @@ class RoomContext:
             raise ValueError("맥락 본문은 1~8,000자입니다.")
         if expected_revision is not None and (type(expected_revision) is not int or expected_revision < 0):
             raise ValueError("expectedRevision은 0 이상의 정수입니다.")
-        for pattern, replacement in SECRET_PATTERNS:
-            body = pattern.sub(replacement, body)
+        body = redact_secrets(body)
         identity = (*self.identity(run), scope, key)
         with self.db:
             latest = self.db.execute("SELECT revision,category,body,author,source FROM room_context WHERE project=? AND run=? AND scope=? AND key=? ORDER BY revision DESC LIMIT 1", identity).fetchone()

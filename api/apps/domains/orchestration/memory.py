@@ -1,13 +1,8 @@
 import re
 import time
-from pathlib import Path
 
-
-SECRET_PATTERNS = [
-    (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1[마스킹]"),
-    (re.compile(r"(?i)((?:api[_ -]?key|access[_ -]?token|refresh[_ -]?token|password|secret|비밀번호|토큰)\s*[:=]\s*)[^\s,;]+"), r"\1[마스킹]"),
-    (re.compile(r"\b(?:sk-[A-Za-z0-9_-]{16,}|ctx7sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIza[A-Za-z0-9_-]{30,})\b"), "[마스킹]"),
-]
+from apps.core.paths import project_identity
+from apps.core.secrets import redact_secrets
 
 
 class ProjectMemory:
@@ -18,7 +13,7 @@ class ProjectMemory:
         self.db.commit()
 
     def project(self, root):
-        return str(Path(root).resolve()).casefold() if Path(root).drive else str(Path(root).resolve())
+        return project_identity(root)
 
     def remember(self, root, key, body, source, kind="note"):
         if not isinstance(key, str) or not key.strip() or len(key) > 160:
@@ -27,8 +22,7 @@ class ProjectMemory:
             raise ValueError("메모리는 1~8,000자입니다.")
         if kind not in {"note", "accepted", "failure"}:
             raise ValueError("지원하지 않는 메모리 종류입니다.")
-        for pattern, replacement in SECRET_PATTERNS:
-            body = pattern.sub(replacement, body)
+        body = redact_secrets(body)
         with self.db:
             self.db.execute("INSERT INTO memories VALUES (?,?,?,?,?,?) ON CONFLICT(project,key) DO UPDATE SET body=excluded.body,kind=excluded.kind,source=excluded.source,updated=excluded.updated",
                             (self.project(root), key, body, kind, source, time.time()))

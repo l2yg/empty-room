@@ -1,7 +1,8 @@
 const { app, BrowserWindow, ipcMain, dialog, shell, Menu, clipboard, nativeImage } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
-const os = require('node:os');
+const { findCodex } = require('./cli-discovery.cjs');
+const { validateMethod, validateTerminalRequest, externalUrl } = require('./ipc-policy.cjs');
 const { Backend } = require('./backend.cjs');
 const { AgentRegistry } = require('./agent-registry.cjs');
 const { TerminalSessions } = require('./terminal-sessions.cjs');
@@ -23,23 +24,6 @@ let terminalFocused = false;
 let chatAttachments;
 let orchestrator;
 let embeddedBrowsers;
-const methods = new Set(['runtime.handshake', 'cli.connect', 'cli.status', 'cli.setup-status', 'cli.login', 'mcp.status', 'mcp.reload', 'run.start', 'run.configure', 'run.list', 'run.get', 'run.stop', 'run.message', 'approval.resolve']);
-
-function findCodex() {
-  const candidates = [];
-  if (process.env.EMPTY_ROOM_CODEX) candidates.push(process.env.EMPTY_ROOM_CODEX);
-  for (const directory of (process.env.PATH || '').split(path.delimiter)) candidates.push(path.join(directory, process.platform === 'win32' ? 'codex.exe' : 'codex'));
-  for (const folder of ['.vscode/extensions', '.cursor/extensions']) {
-    const root = path.join(os.homedir(), folder);
-    if (!fs.existsSync(root)) continue;
-    for (const entry of fs.readdirSync(root).filter(name => name.startsWith('openai.chatgpt-')).sort().reverse()) {
-      const bins = path.join(root, entry, 'bin');
-      if (!fs.existsSync(bins)) continue;
-      for (const platform of fs.readdirSync(bins)) candidates.push(path.join(bins, platform, process.platform === 'win32' ? 'codex.exe' : 'codex'));
-    }
-  }
-  return candidates.find(candidate => fs.existsSync(candidate) && fs.statSync(candidate).isFile()) || '';
-}
 
 function trusted(event) {
   if (closing) throw new Error('앱 종료 중에는 새 요청을 처리할 수 없습니다.');
@@ -79,14 +63,9 @@ app.whenReady().then(async () => {
   terminals.on('event', event => { if (window && !window.isDestroyed()) window.webContents.send('room:terminal-event', event); });
   ipcMain.handle('room:terminal', (event, action, params = {}) => {
     trusted(event);
-    if (!params || typeof params !== 'object') throw new Error('터미널 요청을 확인해주세요.');
+    validateTerminalRequest(action, params);
     if (action === 'create') { agentRegistry ||= new AgentRegistry(app, findCodex); return terminals.create(params, agentRegistry); }
-    if (!['list', 'attach', 'detach', 'write', 'resize', 'close', 'ack', 'resume'].includes(action)) throw new Error('허용되지 않은 터미널 요청입니다.');
-    if (action !== 'list' && (typeof params.id !== 'string' || params.id.length > 80)) throw new Error('터미널 ID를 확인해주세요.');
     if (action === 'resume') { agentRegistry ||= new AgentRegistry(app, findCodex); return orchestrator.restore(params.id, {provider:params.provider,cwd:params.cwd,runId:params.runId,workerId:params.workerId}, params.sessionId); }
-    if (action === 'write' && (typeof params.data !== 'string' || params.data.length > 1048576)) throw new Error('터미널 입력이 너무 큽니다.');
-    if (action === 'ack' && (!Number.isSafeInteger(params.sequence) || params.sequence < 0)) throw new Error('터미널 출력 순서를 확인해주세요.');
-    if (action === 'resize' && (![params.cols, params.rows].every(Number.isInteger) || params.cols < 2 || params.cols > 500 || params.rows < 1 || params.rows > 300)) throw new Error('터미널 크기를 확인해주세요.');
     return terminals.request(action, params);
   });
   ipcMain.on('room:terminal-focus', (event, focused) => { if (closing) return; trusted(event); terminalFocused = focused === true; });
@@ -109,7 +88,7 @@ app.whenReady().then(async () => {
   const starting = backend.start().catch(error => { startupError = error.message; });
   ipcMain.handle('room:request', async (event, method, params) => {
     trusted(event);
-    if (!methods.has(method)) throw new Error('허용되지 않은 메서드입니다.');
+    validateMethod(method);
     if (['run.start', 'run.message'].includes(method)) params = { ...params, attachments: chatAttachments.resolve(params?.attachments) };
     await starting;
     if (startupError) throw new Error(startupError);
@@ -161,9 +140,7 @@ app.whenReady().then(async () => {
     if (action === 'docs') {
       const agent = agentRegistry.get(params.id);
       if (!agent?.docs) throw new Error('이 에이전트의 설치 안내는 등록되지 않았습니다.');
-      const url = new URL(agent.docs);
-      if (url.protocol !== 'https:' || !['code.claude.com', 'geminicli.com', 'docs.github.com', 'opencode.ai'].includes(url.hostname)) throw new Error('허용되지 않은 안내 주소입니다.');
-      await shell.openExternal(url.href); return;
+      await shell.openExternal(externalUrl(agent.docs, ['code.claude.com', 'geminicli.com', 'docs.github.com', 'opencode.ai'], '허용되지 않은 안내 주소입니다.')); return;
     }
     if (!['save', 'add'].includes(action)) throw new Error('허용되지 않은 에이전트 작업입니다.');
     await starting;
@@ -187,9 +164,7 @@ app.whenReady().then(async () => {
   });
   ipcMain.handle('room:open-login', async (event, raw) => {
     trusted(event);
-    const url = new URL(raw);
-    if (url.protocol !== 'https:' || !['auth.openai.com', 'chatgpt.com', 'openai.com'].includes(url.hostname)) throw new Error('허용되지 않은 로그인 주소입니다.');
-    await shell.openExternal(url.href);
+    await shell.openExternal(externalUrl(raw, ['auth.openai.com', 'chatgpt.com', 'openai.com'], '허용되지 않은 로그인 주소입니다.'));
   });
   window = new BrowserWindow({ width: 1440, height: 980, minWidth: 1080, minHeight: 720,
     backgroundColor: '#211F1C', title: 'empty-room', autoHideMenuBar: true,

@@ -6,6 +6,7 @@ const os = require('node:os');
 const crypto = require('node:crypto');
 const { nativeSessionId: findNativeSessionId } = require('./cli-session-identity.cjs');
 const { killOwnedProcessTree } = require('./owned-process-tree.cjs');
+const { PendingRequests } = require('./pending-requests.cjs');
 const automaticPermissions = {
   codex: ['--dangerously-bypass-approvals-and-sandbox'],
   claude: ['--dangerously-skip-permissions'],
@@ -50,7 +51,7 @@ function trustClaudeProject(cwd) {
 }
 
 class TerminalSessions extends EventEmitter {
-  constructor() { super(); this.pending = new Map(); this.sequence = 0; this.child = null; this.resumed = new Map(); }
+  constructor() { super(); this.requests = new PendingRequests(); this.sequence = 0; this.child = null; this.resumed = new Map(); }
   start() {
     if (this.child) return;
     if (this.closing) throw new Error('앱 종료 중에는 터미널을 시작할 수 없습니다.');
@@ -59,23 +60,19 @@ class TerminalSessions extends EventEmitter {
     this.child = child;
     child.on('message', message => {
       if (!message.requestId) { this.emit('event', message); return; }
-      const request = this.pending.get(message.requestId);
-      if (!request) return;
-      clearTimeout(request.timer); this.pending.delete(message.requestId);
-      if (message.error) request.reject(new Error(message.error)); else request.resolve(message.result);
+      if (message.error) this.requests.reject(message.requestId, new Error(message.error));
+      else this.requests.resolve(message.requestId, message.result);
     });
     child.on('exit', () => {
       this.child = null;
-      for (const request of this.pending.values()) { clearTimeout(request.timer); request.reject(new Error('터미널 프로세스가 종료되었습니다. 앱을 다시 실행해주세요.')); }
-      this.pending.clear(); this.emit('event', { type: 'disconnected' });
+      this.requests.fail(new Error('터미널 프로세스가 종료되었습니다. 앱을 다시 실행해주세요.'));
+      this.emit('event', { type: 'disconnected' });
     });
   }
   request(action, params = {}) {
     this.start();
-    return new Promise((resolve, reject) => {
-      const requestId = ++this.sequence;
-      const timer = setTimeout(() => { this.pending.delete(requestId); reject(new Error('터미널 응답 시간이 초과되었습니다.')); }, action === 'shutdown' ? 30000 : 20000);
-      this.pending.set(requestId, { resolve, reject, timer });
+    const requestId = ++this.sequence;
+    return this.requests.create(requestId, action === 'shutdown' ? 30000 : 20000, '터미널 응답 시간이 초과되었습니다.', () => {
       this.child.postMessage({ requestId, action, params });
     });
   }

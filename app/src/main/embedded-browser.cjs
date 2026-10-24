@@ -7,6 +7,7 @@ const readline = require('node:readline');
 const { EventEmitter } = require('node:events');
 const { WebSocket, WebSocketServer } = require('ws');
 const { killOwnedProcessTree } = require('./owned-process-tree.cjs');
+const { PendingRequests } = require('./pending-requests.cjs');
 
 class EmbeddedBrowsers extends EventEmitter {
   constructor(app, { executable = process.execPath } = {}) {
@@ -21,7 +22,7 @@ class EmbeddedBrowsers extends EventEmitter {
     const previous = this.sessions.get(packet.threadId);
     if (previous?.closed) { await previous.closing; return this.endpoint(packet); }
     if (previous) return previous.ready;
-    const entry = { runId: packet.runId, workerId: packet.workerId, closed: false, token: crypto.randomBytes(24).toString('hex'), sockets: new Set(), pending: new Map(), nextId: 0 };
+    const entry = { runId: packet.runId, workerId: packet.workerId, closed: false, token: crypto.randomBytes(24).toString('hex'), sockets: new Set(), requests: new PendingRequests(), nextId: 0 };
     this.sessions.set(packet.threadId, entry);
     entry.server = http.createServer(async (request, response) => {
       if (request.method !== 'GET' || request.headers.origin || !['/json/version', '/json/list', '/json', '/json/'].includes(request.url)) {
@@ -112,12 +113,12 @@ class EmbeddedBrowsers extends EventEmitter {
       entry.browserReady = false;
       let launchError = null;
       child.on('error', error => { launchError = error; });
-      child.on('exit', () => { entry.exited = true; for (const pending of entry.pending.values()) pending.reject(new Error('내장 브라우저가 종료되었습니다.')); this.emit('changed'); });
+      child.on('exit', () => { entry.exited = true; entry.requests.fail(new Error('내장 브라우저가 종료되었습니다.')); this.emit('changed'); });
       readline.createInterface({ input: child.stdout }).on('line', line => {
         try {
-          const value = JSON.parse(line), pending = entry.pending.get(value.id);
+          const value = JSON.parse(line);
           if (value.event === 'browser-ready') { entry.browserReady = true; this.emit('changed'); }
-          if (pending) { if (value.error) pending.reject(new Error(value.error)); else pending.resolve(value.result); }
+          if (value.error) entry.requests.reject(value.id, new Error(value.error)); else entry.requests.resolve(value.id, value.result);
         } catch {}
       });
       child.stdin.on('error', () => {});
@@ -158,11 +159,8 @@ class EmbeddedBrowsers extends EventEmitter {
   async request(entry, action, params) {
     if (entry.closed || entry.exited || !entry.child) throw new Error('내장 브라우저가 연결되어 있지 않습니다.');
     const id = ++entry.nextId;
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => { entry.pending.delete(id); reject(new Error('내장 브라우저 요청 시간이 초과되었습니다.')); }, 15000);
-      const finish = callback => value => { clearTimeout(timer); entry.pending.delete(id); callback(value); };
-      entry.pending.set(id, { resolve: finish(resolve), reject: finish(reject) });
-      entry.child.stdin.write(JSON.stringify({ id, action, ...params }) + '\n', error => { if (error) entry.pending.get(id)?.reject(error); });
+    return entry.requests.create(id, 15000, '내장 브라우저 요청 시간이 초과되었습니다.', done => {
+      entry.child.stdin.write(JSON.stringify({ id, action, ...params }) + '\n', done);
     });
   }
   async closeEntry(key, entry) {
@@ -173,7 +171,7 @@ class EmbeddedBrowsers extends EventEmitter {
   async disposeEntry(key, entry) {
     entry.closed = true;
     this.emit('changed');
-    for (const pending of entry.pending.values()) pending.reject(new Error('브라우저 작업이 종료되었습니다.'));
+    entry.requests.fail(new Error('브라우저 작업이 종료되었습니다.'));
     for (const socket of entry.sockets) socket.terminate();
     entry.websockets.close();
     await entry.ready.catch(() => {});
