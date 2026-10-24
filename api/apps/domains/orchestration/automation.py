@@ -96,6 +96,6 @@ def route_workers(specs, configs, available, config, memory, root):
         if selected["provider"] not in available:
             raise ValueError("설정한 워커 CLI가 연결되어 있지 않습니다.")
         if selected.get("mode") != "manual" and config.get("routing", True):
-            selected["routing"] = {"profile": profile, "reason": "지정한 CLI 유지·코디네이터 모델과 추론 강도 따라가기"}
+            selected["routing"] = {"profile": profile, "reason": "지정한 CLI 유지·코디네이터가 작업별 모델과 추론 강도 선택"}
         result.append(selected)
     return result

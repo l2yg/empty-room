@@ -82,6 +82,9 @@
 .room-team > header p { margin: 10px 0 20px; font-size: 11px; color: var(--muted); }
 .room-worker-list { display: grid; gap: 4px; }
 .room-worker-row { display: flex; width: 100%; align-items: center; gap: 10px; text-align: left; padding: 9px 10px; border-radius: 12px; background: transparent; color: var(--text); }
+.room-worker-row[data-generating=true] { position:relative; }
+.room-worker-row[data-generating=true]::after { content:''; position:absolute; inset:0; padding:2px; border-radius:inherit; pointer-events:none; background:conic-gradient(from var(--cli-highlight-angle),transparent 0deg,transparent 200deg,color-mix(in srgb,var(--accent) 35%,transparent) 240deg,var(--accent) 280deg,color-mix(in srgb,var(--accent) 35%,transparent) 320deg,transparent 360deg); mask:linear-gradient(#fff 0 0) content-box,linear-gradient(#fff 0 0); mask-composite:exclude; animation:cli-highlight-travel 3.8s linear infinite; }
+@media(prefers-reduced-motion:reduce) { .room-worker-row[data-generating=true]::after { animation:none; background:var(--accent); } }
 .room-worker-row:not(.is-unassigned):hover { background: var(--surface); }
 .room-worker-row.is-selected, .room-worker-row.is-selected:hover { background: var(--selected); color: var(--text); }
 .room-worker-row.is-unassigned:hover { background: var(--surface); }

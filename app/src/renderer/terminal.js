@@ -3,6 +3,15 @@ window.RoomTerminalSessions = ({ onError }) => {
   const sessions = new Map();
   const registry = new Map();
   let workspaceRun = null;
+  let activityRun = null, activeWorkers = new Set();
+  function syncWorking(entry) {
+    const working = visible(entry) && !entry.info.exited && !entry.info.interrupted && entry.info.runId === activityRun && activeWorkers.has(entry.info.workerId);
+    if (entry.working !== working) { entry.working = working; entry.card.setWorking(working); }
+  }
+  function setActivity(runId, workerIds) {
+    activityRun = runId; activeWorkers = new Set(workerIds);
+    for (const entry of sessions.values()) syncWorking(entry);
+  }
   function visible(entry) {
     return !document.hidden && entry.intersecting === true && !entry.panel.hidden && (!entry.info.runId || entry.info.runId === workspaceRun);
   }
@@ -60,6 +69,7 @@ window.RoomTerminalSessions = ({ onError }) => {
     entry.terminal.write(value, () => { window.room.terminal('ack', { id: entry.info.id, sequence }).catch(() => {}); });
   }
   function updateVisibility(entry) {
+    syncWorking(entry);
     clearTimeout(entry.visibilityTimer);
     if (!visible(entry)) {
       clearTimeout(entry.outputTimer); entry.outputTimer = null;
@@ -123,6 +133,7 @@ window.RoomTerminalSessions = ({ onError }) => {
     }, 0);
   }
   function updateState(entry) {
+    syncWorking(entry);
     entry.card.setDisabled(entry.info.exited);
     entry.card.setInterrupted(entry.info.interrupted);
     entry.panel.setAttribute('aria-label', entry.info.name + (entry.info.exited ? ' · 종료된 CLI' : entry.info.interrupted ? ' · 작업 중단, CLI 유지' : ' · 실행 중'));
@@ -344,5 +355,5 @@ window.RoomTerminalSessions = ({ onError }) => {
     return overview;
   }
   document.addEventListener('room:terminal-list', () => overview?.update());
-  return { setWorkspace, openProvider, openSheet, openAll, mount, release, sessions: () => [...registry.values()].map(info => ({ ...info })) };
+  return { setWorkspace, setActivity, openProvider, openSheet, openAll, mount, release, sessions: () => [...registry.values()].map(info => ({ ...info })) };
 };

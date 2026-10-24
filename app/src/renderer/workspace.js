@@ -12,12 +12,18 @@ window.RoomWorkspace = ({ getRun, getModels = () => [], labels, terminals, input
   host.dataset.workerId = 'coordinator';
   let activityRun = null, messageStates = new Map(), activityTimer;
   const highlights = new Map();
+  function generatingWorkers(run) {
+    if (!run || ['completed', 'failed', 'stopped', 'blocked'].includes(run.status)) return [];
+    return [...(run.coordinatorTurnActive ? ['coordinator'] : []), ...run.workers.filter(worker => worker.turnActive && worker.power !== 'off').map(worker => worker.id)];
+  }
   function paintActivity() {
     clearTimeout(activityTimer);
     const now = Date.now();
+    const active = new Set(document.hidden ? [] : generatingWorkers(getRun()));
     for (const [id, value] of highlights) if (value.until <= now) highlights.delete(id);
     for (const element of document.querySelectorAll('.room-worker-row[data-worker-id], .terminal-overview-card[data-worker-id], #coordinator-cli')) {
       const value = highlights.get(element.dataset.workerId);
+      element.dataset.generating = String(active.has(element.dataset.workerId));
       if (value && !document.hidden) { element.dataset.communication = value.kind; element.dataset.communicationActive = 'true'; element.dataset.communicationLabel = value.label; }
       else { delete element.dataset.communicationActive; delete element.dataset.communicationLabel; }
     }
@@ -175,7 +181,7 @@ window.RoomWorkspace = ({ getRun, getModels = () => [], labels, terminals, input
   }
   function memberModel(run, worker) {
     const provider = worker?.provider || run.provider || 'codex';
-    const follows = worker && worker.mode !== 'manual';
+    const follows = worker && !worker.id && worker.mode !== 'manual';
     const selection = !worker || follows ? run : worker;
     const models = getModels().filter(model => model.provider === provider);
     const otherProvider = follows && provider !== run.provider;
@@ -201,19 +207,23 @@ window.RoomWorkspace = ({ getRun, getModels = () => [], labels, terminals, input
   function renderCoordinatorMember(run) {
     const session = terminals.sessions().findLast(item => item.id === run.coordinatorTerminalSessionId || item.runId === run.id && item.workerId === 'coordinator');
     const model = memberModel(run);
-    const signature = JSON.stringify([run.id, model, run.status, run.demo, session?.id, session?.exited]);
+    const activity = ['completed', 'failed', 'stopped', 'blocked'].includes(run.status) ? run.status : run.coordinatorActivity || run.status;
+    const activityText = { planning: '작업 배정 중', waiting: '워커 대기 중', reviewing: '결과 검토 중', coordinating: '조율 중' }[activity] || memberStatus(activity);
+    const badgeStatus = ['reviewing', 'coordinating'].includes(activity) ? 'running' : activity === 'completed' ? 'waiting' : activity;
+    const signature = JSON.stringify([run.id, model, run.status, activity, run.demo, session?.id, session?.exited]);
     if (coordinatorSignature === signature) return;
     coordinatorSignature = signature;
     const row = U.button({ variant: 'ghost', onClick: () => openWorkerCli({ id: 'coordinator', role: '코디네이터', provider: run.provider, terminalSessionId: session?.id || run.coordinatorTerminalSessionId }) });
     row.className = 'room-worker-row room-coordinator-row'; row.setAttribute('aria-label', '코디네이터 CLI 보기');
     row.dataset.workerId = 'coordinator';
     const copy = U.node('div', 'room-worker-copy'); copy.append(U.node('strong', '', '코디네이터'), memberDetails(model, run.demo));
-    row.append(memberIcon(model.provider), copy, U.badge({ text: session?.exited ? 'CLI 종료' : memberStatus(run.status), status: session?.exited ? 'stopped' : run.status === 'completed' ? 'waiting' : run.status }));
-    row.title = '작업 결과 접수와 CLI 응답 종료는 별개입니다. 전체 작업 상태는 상단에서 확인하세요.';
+    row.append(memberIcon(model.provider), copy, U.badge({ text: session?.exited ? 'CLI 종료' : activityText, status: session?.exited ? 'stopped' : badgeStatus }));
+    row.title = activity === 'waiting' ? '배정을 마치고 워커 결과나 조율 요청을 기다리고 있습니다. CLI 세션은 유지됩니다.' : '코디네이터의 현재 활동입니다. 전체 작업 상태는 상단에서 확인하세요.';
     $('coordinator-member').replaceChildren(row);
     paintSelection();
   }
   function render(run) {
+    terminals.setActivity(run?.id || null, generatingWorkers(run));
     if (displayedRun !== (run?.id || null)) {
       selectedWorkerId = selectedParticipants.get(run?.id) || 'coordinator';
       if (overviewControl) overviewControl.close({ animate: false });
@@ -249,10 +259,10 @@ window.RoomWorkspace = ({ getRun, getModels = () => [], labels, terminals, input
       const copy = U.node('div', 'room-worker-copy');
       copy.append(U.node('strong', '', worker?.role || (run.status === 'planning' ? '미배정' : '미사용')), memberDetails(models[index], run.demo));
       if (worker?.routing) {
-        const route = U.node('small', '', '자동 · 코디네이터 설정 따라가기');
-        route.title = '선택한 프로바이더를 유지하고 코디네이터 모델·추론 강도를 따릅니다.'; copy.append(route);
+        const route = U.node('small', '', '자동 · 코디네이터가 모델 선택');
+        route.title = '설정된 프로바이더 안에서 작업에 맞는 모델·추론 강도를 선택합니다.'; copy.append(route);
       }
-      row.append(copy, U.badge({ text: worker?.power === 'off' ? 'OFF' : worker?.power === 'draining' ? '종료 대기' : worker ? memberStatus(worker.status) : '대기', status: worker?.power === 'off' ? 'stopped' : worker?.power === 'draining' || worker?.status === 'completed' ? 'waiting' : worker?.status || 'pending' }));
+      row.append(copy, U.badge({ text: !worker || worker.power === 'off' ? 'OFF' : worker?.power === 'draining' ? '종료 대기' : memberStatus(worker.status), status: !worker || worker.power === 'off' ? 'stopped' : worker?.power === 'draining' || worker?.status === 'completed' ? 'waiting' : worker?.status || 'pending' }));
       if (worker?.status === 'completed') row.title += ' · 결과 접수됨. CLI 응답 종료나 최종 검토 완료를 의미하지 않습니다.';
       return row;
       }));

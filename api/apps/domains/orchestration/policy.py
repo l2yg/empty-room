@@ -30,6 +30,10 @@ def validate_plan(root, plan, limit):
         if not role or role.casefold() in roles or not worker.get("spec", "").strip():
             raise ValueError("워커 이름은 고유해야 하고 구체적인 작업이 필요합니다.")
         roles.add(role.casefold())
+        if worker.get("power", "off") not in {"on", "off"}:
+            raise ValueError("워커 운영 상태는 on 또는 off여야 합니다.")
+        if any(key in worker and not isinstance(worker[key], str) for key in ("model", "effort")):
+            raise ValueError("워커 모델과 추론 강도는 문자열이어야 합니다.")
         files = [canonical_file(root, value) for value in worker.get("ownedFiles", [])]
         for value in files:
             if value.casefold() in owners:
