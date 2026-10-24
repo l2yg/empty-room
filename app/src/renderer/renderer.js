@@ -94,7 +94,7 @@ function relativeTime(timestamp, now = Date.now()) {
 }
 function refreshHistoryTimes() {
   if (document.visibilityState !== 'visible') return;
-  for (const time of $('history').querySelectorAll('time[data-created-at]')) time.textContent = relativeTime(time.dataset.createdAt);
+  for (const time of document.querySelectorAll('time[data-created-at]')) time.textContent = relativeTime(time.dataset.createdAt);
 }
 setInterval(refreshHistoryTimes, 30000);
 document.addEventListener('visibilitychange', refreshHistoryTimes);
@@ -267,7 +267,7 @@ const homeComposer = document.querySelector('#home-view .composer');
 homeInput = window.RoomUI.chatInput({ textarea: $('prompt'), submit: $('start'), header: homeComposer.querySelector('.project-row'), controls: $('home-settings-trigger'), label: '에이전트에게 맡길 작업' });
 homeComposer.replaceWith(homeInput.element);
 roomInput = window.RoomUI.chatInput({ element: $('message-form'), textarea: $('message-body'), submit: $('message-send'), status: $('message-delivery'), label: '코디네이터에게 메시지', maxLength: 16000 });
-workspace = window.RoomWorkspace({ getRun: () => state.runs.get(state.selected), getModels: () => state.connection.models || [], terminals: terminalWorkspace, labels, input: roomInput, onStop: confirmStop });
+workspace = window.RoomWorkspace({ getRun: () => state.runs.get(state.selected), getModels: () => state.connection.models || [], terminals: terminalWorkspace, labels, relativeTime, input: roomInput, onStop: confirmStop });
 $('workspace-view').querySelector('.room-header-actions').append($('room-chat-actions'));
 messageQueue = window.RoomMessageQueue({ input: roomInput, getRun: () => state.runs.get(state.selected), onError: toast, send: async item => {
   const message = await request('run.message', { runId: item.runId, target: 'coordinator', body: item.text, attachments: item.attachments.map(attachment => attachment.id), clientOperationId: item.id });

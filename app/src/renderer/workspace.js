@@ -1,8 +1,28 @@
-window.RoomWorkspace = ({ getRun, getModels = () => [], labels, terminals, input, onStop }) => {
+window.RoomWorkspace = ({ getRun, getModels = () => [], labels, terminals, relativeTime, input, onStop }) => {
   const U = window.RoomUI, $ = id => document.getElementById(id), host = $('coordinator-cli');
   const drafts = new Map();
   const selectedParticipants = new Map();
   let browserSessions = [];
+  function activityTime(workerId) {
+    const line = U.node('small', 'room-cli-activity'); line.dataset.activityWorker = workerId; line.hidden = true;
+    line.append(document.createTextNode('마지막 활동 · '), U.node('time'));
+    return line;
+  }
+  function refreshActivityTimes() {
+    const run = getRun(), sessions = terminals.sessions();
+    for (const line of document.querySelectorAll('.room-cli-activity')) {
+      const session = sessions.findLast(item => item.runId === run?.id && item.workerId === line.dataset.activityWorker);
+      const timestamp = Number(session?.lastActivityAt);
+      const date = new Date(timestamp * 1000);
+      line.hidden = !Number.isFinite(timestamp) || timestamp <= 0 || !Number.isFinite(date.getTime());
+      const time = line.querySelector('time');
+      if (line.hidden) { delete time.dataset.createdAt; continue; }
+      time.dataset.createdAt = String(timestamp);
+      time.dateTime = date.toISOString();
+      time.title = date.toLocaleString('ko-KR');
+      time.textContent = relativeTime(timestamp);
+    }
+  }
   const memberStatus = status => status === 'completed' ? '응답 완료' : labels[status] || status;
   let selectedWorkerId = 'coordinator';
   const overviewHost = U.node('div', 'room-cli-overview'); overviewHost.id = 'room-cli-overview'; overviewHost.hidden = true; overviewHost.setAttribute('aria-label', '전체 CLI'); host.before(overviewHost);
@@ -50,7 +70,7 @@ window.RoomWorkspace = ({ getRun, getModels = () => [], labels, terminals, input
     paintActivity();
   }
   const elapsed = U.node('span', 'room-elapsed'); elapsed.setAttribute('role', 'timer'); elapsed.setAttribute('aria-live', 'off');
-  document.querySelector('.room-header-actions').prepend(elapsed);
+  document.querySelector('.room-run-meta').append(elapsed);
   function updateElapsed() {
     const run = getRun(); elapsed.hidden = !run; if (!run) return;
     const active = !['completed', 'failed', 'stopped', 'blocked'].includes(run.status);
@@ -216,11 +236,11 @@ window.RoomWorkspace = ({ getRun, getModels = () => [], labels, terminals, input
     const row = U.button({ variant: 'ghost', onClick: () => openWorkerCli({ id: 'coordinator', role: '코디네이터', provider: run.provider, terminalSessionId: session?.id || run.coordinatorTerminalSessionId }) });
     row.className = 'room-worker-row room-coordinator-row'; row.setAttribute('aria-label', '코디네이터 CLI 보기');
     row.dataset.workerId = 'coordinator';
-    const copy = U.node('div', 'room-worker-copy'); copy.append(U.node('strong', '', '코디네이터'), memberDetails(model, run.demo));
+    const copy = U.node('div', 'room-worker-copy'); copy.append(U.node('strong', '', '코디네이터'), memberDetails(model, run.demo), activityTime('coordinator'));
     row.append(memberIcon(model.provider), copy, U.badge({ text: session?.exited ? 'CLI 종료' : activityText, status: session?.exited ? 'stopped' : badgeStatus }));
     row.title = activity === 'waiting' ? '배정을 마치고 워커 결과나 조율 요청을 기다리고 있습니다. CLI 세션은 유지됩니다.' : '코디네이터의 현재 활동입니다. 전체 작업 상태는 상단에서 확인하세요.';
     $('coordinator-member').replaceChildren(row);
-    paintSelection();
+    paintSelection(); refreshActivityTimes();
   }
   function render(run) {
     terminals.setActivity(run?.id || null, generatingWorkers(run));
@@ -262,18 +282,21 @@ window.RoomWorkspace = ({ getRun, getModels = () => [], labels, terminals, input
         const route = U.node('small', '', '자동 · 코디네이터가 모델 선택');
         route.title = '설정된 프로바이더 안에서 작업에 맞는 모델·추론 강도를 선택합니다.'; copy.append(route);
       }
+      copy.append(activityTime(worker?.id || 'worker-' + (index + 1)));
       row.append(copy, U.badge({ text: !worker || worker.power === 'off' ? 'OFF' : worker?.power === 'draining' ? '종료 대기' : memberStatus(worker.status), status: !worker || worker.power === 'off' ? 'stopped' : worker?.power === 'draining' || worker?.status === 'completed' ? 'waiting' : worker?.status || 'pending' }));
       if (worker?.status === 'completed') row.title += ' · 배정된 요청의 응답을 마쳤습니다. 전체 작업의 최종 검토 완료와는 별개입니다.';
       return row;
       }));
     }
-    paintSelection(); renderActivity(run);
+    paintSelection(); renderActivity(run); refreshActivityTimes();
     overviewControl?.update();
   }
   document.addEventListener('room:terminal-list', () => { const run = getRun(); renderSelectedCli(run); if (run) renderCoordinatorMember(run); });
   document.addEventListener('room:terminal-placement', () => renderSelectedCli(getRun()));
   document.addEventListener('room:terminal-placement', paintActivity);
   document.addEventListener('visibilitychange', paintActivity);
+  document.addEventListener('room:terminal-activity', refreshActivityTimes);
+  document.addEventListener('room:terminal-list', refreshActivityTimes);
   document.addEventListener('room:workspace-visible', () => renderSelectedCli(getRun()));
   return { render };
 };

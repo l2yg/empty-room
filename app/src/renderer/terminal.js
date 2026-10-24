@@ -16,7 +16,8 @@ window.RoomTerminalSessions = ({ onError }) => {
     return !document.hidden && entry.intersecting === true && !entry.panel.hidden && (!entry.info.runId || entry.info.runId === workspaceRun);
   }
   function remember(info) {
-    const metadata = { ...registry.get(info.id), ...info }; delete metadata.snapshot;
+    const previous = registry.get(info.id);
+    const metadata = { ...previous, ...info, lastActivityAt:Math.max(previous?.lastActivityAt || 0, info.lastActivityAt || 0) || null }; delete metadata.snapshot;
     registry.set(info.id, metadata);
   }
   function setWorkspace(runId) {
@@ -46,10 +47,11 @@ window.RoomTerminalSessions = ({ onError }) => {
     if (!dimensions) return;
     const cols = Math.min(500, Math.max(2, dimensions.cols)), rows = Math.min(300, Math.max(1, dimensions.rows));
     if (entry.terminal.cols === cols && entry.terminal.rows === rows && entry.cols === cols && entry.rows === rows) return;
-    entry.terminal.resize(cols, rows);
-    if (entry.cols === cols && entry.rows === rows) return;
-    if (entry.info.exited) return;
-    window.room.terminal('resize', { id: entry.info.id, cols, rows }).then(() => { entry.cols = cols; entry.rows = rows; }).catch(onError);
+    if (entry.info.exited) {
+      entry.terminal.resize(cols, rows); entry.cols = cols; entry.rows = rows;
+      return;
+    }
+    updateVisibility(entry, true);
   }
   function data(entry, event) {
     if (!visible(entry)) return;
@@ -68,7 +70,7 @@ window.RoomTerminalSessions = ({ onError }) => {
     entry.output = []; entry.outputBytes = 0;
     entry.terminal.write(value, () => { window.room.terminal('ack', { id: entry.info.id, sequence }).catch(() => {}); });
   }
-  function updateVisibility(entry) {
+  function updateVisibility(entry, resize = false) {
     syncWorking(entry);
     clearTimeout(entry.visibilityTimer);
     if (!visible(entry)) {
@@ -81,7 +83,7 @@ window.RoomTerminalSessions = ({ onError }) => {
       entry.visibilityWork = (entry.visibilityWork || Promise.resolve()).then(async () => {
         if (!sessions.has(entry.info.id) || !entry.ready) return;
         const shown = visible(entry);
-        if (entry.streaming === shown) return;
+        if (entry.streaming === shown && !resize) return;
         if (!shown) {
           await window.room.terminal('detach', { id: entry.info.id });
           await new Promise(resolve => entry.terminal.write('', resolve));
@@ -94,9 +96,11 @@ window.RoomTerminalSessions = ({ onError }) => {
         entry.ready = false;
         let failed = false;
         try {
-          const snapshot = await window.room.terminal('attach', { id: entry.info.id });
           flushOutput(entry);
           await new Promise(resolve => entry.terminal.write('', resolve));
+          const dimensions = entry.fit.proposeDimensions();
+          const size = dimensions && !entry.info.exited ? { cols: Math.min(500, Math.max(2, dimensions.cols)), rows: Math.min(300, Math.max(1, dimensions.rows)) } : {};
+          const snapshot = await window.room.terminal('attach', { id: entry.info.id, ...size });
           if (!sessions.has(entry.info.id)) return;
           if (!visible(entry)) {
             await window.room.terminal('detach', { id: entry.info.id });
@@ -196,6 +200,14 @@ window.RoomTerminalSessions = ({ onError }) => {
     return entry;
   }
   window.room.subscribeTerminal(event => {
+    if (event.type === 'activity') {
+      const info = registry.get(event.id);
+      if (info) remember({ ...info, lastActivityAt:event.lastActivityAt });
+      const entry = sessions.get(event.id);
+      if (entry) entry.info.lastActivityAt = event.lastActivityAt;
+      document.dispatchEvent(new Event('room:terminal-activity'));
+      return;
+    }
     if (event.type === 'history-error') { onError(new Error(event.message)); return; }
     if (event.type === 'created') { remember(event); document.dispatchEvent(new Event('room:terminal-list')); return; }
     if (event.type === 'disconnected') { for (const info of registry.values()) info.exited = true; for (const entry of sessions.values()) { entry.info.exited = true; updateState(entry); } onError(new Error('터미널 호스트가 종료되었습니다. 앱을 다시 실행해주세요.')); document.dispatchEvent(new Event('room:terminal-list')); return; }

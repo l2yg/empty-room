@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { nativeSessionId } = require('./cli-session-identity.cjs');
 const { killOwnedProcessTree } = require('./owned-process-tree.cjs');
+const { withTerminalGrid } = require('./terminal-grid.cjs');
 
 const sessions = new Map();
 const archives = new Map();
@@ -58,7 +59,17 @@ if (historyDirectory && fs.existsSync(historyDirectory)) {
   } catch { send({type:'history-error',message:'CLI 기록 폴더를 읽지 못했습니다. 폴더 권한을 확인해주세요.'}); }
 }
 function info(session) {
-  return { id: session.id, provider: session.provider, name: session.name, cwd: session.cwd, runId: session.runId, workerId: session.workerId, sessionMarker:session.sessionMarker, nativeSessionId: session.nativeSessionId || null, resumedFrom:session.resumedFrom, createdAt:session.createdAt, cols: session.terminal.cols, rows: session.terminal.rows, exited: session.exited, interrupted:!!session.interrupted, exitCode: session.exitCode, records: session.records || [] };
+  return { id: session.id, provider: session.provider, name: session.name, cwd: session.cwd, runId: session.runId, workerId: session.workerId, sessionMarker:session.sessionMarker, nativeSessionId: session.nativeSessionId || null, resumedFrom:session.resumedFrom, createdAt:session.createdAt, lastActivityAt:session.lastActivityAt || null, cols: session.terminal.cols, rows: session.terminal.rows, exited: session.exited, interrupted:!!session.interrupted, exitCode: session.exitCode, records: session.records || [] };
+}
+function markActivity(session) {
+  session.lastActivityAt = Date.now() / 1000;
+  scheduleSave(session);
+  if (session.activityTimer) return;
+  session.activityTimer = setTimeout(() => {
+    session.activityTimer = null;
+    if (!session.disposed) send({ type:'activity', id:session.id, lastActivityAt:session.lastActivityAt });
+  }, 1000);
+  session.activityTimer.unref();
 }
 function find(id) {
   const session = sessions.get(id);
@@ -144,6 +155,7 @@ async function handle(action, params) {
     send({ type: 'created', ...info(session) });
     child.onData(data => {
       if (session.disposed) return;
+      if (data.length) markActivity(session);
       const sequence = ++session.sequence;
       session.pending += data.length;
       terminal.write(data, () => {
@@ -216,8 +228,10 @@ async function handle(action, params) {
     return;
   }
   if (action === 'attach') {
-    session.attached = true;
-    return new Promise(resolve => session.terminal.write('', () => resolve({ ...info(session), sequence: session.parsed, snapshot: session.finalSnapshot || serialize(session) })));
+    return withTerminalGrid(session, params, () => {
+      session.attached = true;
+      return { ...info(session), sequence: session.parsed, snapshot: session.finalSnapshot || serialize(session) };
+    });
   }
   if (action === 'ack') {
     for (const [sequence, length] of session.outstanding) {
@@ -230,15 +244,12 @@ async function handle(action, params) {
   if (action === 'write') {
     if (shuttingDown) throw new Error('앱 종료 중에는 CLI에 입력할 수 없습니다.');
     if (session.exited || session.stopping) throw new Error('종료되었거나 중단 중인 터미널입니다.');
-    session.child.write(params.binary ? Buffer.from(params.data, 'binary') : params.data); return;
+    session.child.write(params.binary ? Buffer.from(params.data, 'binary') : params.data);
+    if (params.data.length) markActivity(session);
+    return;
   }
   if (action === 'resize') {
-    if (session.stopping || session.exited) return;
-    if (!Number.isInteger(params.cols) || params.cols < 2 || params.cols > 500 || !Number.isInteger(params.rows) || params.rows < 1 || params.rows > 300) throw new Error('터미널 크기가 올바르지 않습니다.');
-    if (session.terminal.cols === params.cols && session.terminal.rows === params.rows) return;
-    session.child.resize(params.cols, params.rows);
-    session.terminal.resize(params.cols, params.rows);
-    return;
+    return withTerminalGrid(session, params, () => undefined);
   }
   if (action === 'close') {
     await handle('terminate', { id: session.id });
