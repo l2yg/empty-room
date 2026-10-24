@@ -3,7 +3,7 @@ window.RoomWorkspace = ({ getRun, getModels = () => [], labels, terminals, input
   const drafts = new Map();
   const selectedParticipants = new Map();
   let browserSessions = [];
-  const memberStatus = status => status === 'completed' ? '결과 접수' : labels[status] || status;
+  const memberStatus = status => status === 'completed' ? '응답 완료' : labels[status] || status;
   let selectedWorkerId = 'coordinator';
   const overviewHost = U.node('div', 'room-cli-overview'); overviewHost.id = 'room-cli-overview'; overviewHost.hidden = true; overviewHost.setAttribute('aria-label', '전체 CLI'); host.before(overviewHost);
   let overviewMode = false, overviewControl = null;
@@ -208,7 +208,7 @@ window.RoomWorkspace = ({ getRun, getModels = () => [], labels, terminals, input
     const session = terminals.sessions().findLast(item => item.id === run.coordinatorTerminalSessionId || item.runId === run.id && item.workerId === 'coordinator');
     const model = memberModel(run);
     const activity = ['completed', 'failed', 'stopped', 'blocked'].includes(run.status) ? run.status : run.coordinatorActivity || run.status;
-    const activityText = { planning: '작업 배정 중', waiting: '워커 대기 중', reviewing: '결과 검토 중', coordinating: '조율 중' }[activity] || memberStatus(activity);
+    const activityText = { planning: '작업 배정 중', waiting: '워커 대기 중', reviewing: '결과 검토 중', coordinating: '조율 중', completed: '작업 완료' }[activity] || memberStatus(activity);
     const badgeStatus = ['reviewing', 'coordinating'].includes(activity) ? 'running' : activity === 'completed' ? 'waiting' : activity;
     const signature = JSON.stringify([run.id, model, run.status, activity, run.demo, session?.id, session?.exited]);
     if (coordinatorSignature === signature) return;
@@ -263,7 +263,7 @@ window.RoomWorkspace = ({ getRun, getModels = () => [], labels, terminals, input
         route.title = '설정된 프로바이더 안에서 작업에 맞는 모델·추론 강도를 선택합니다.'; copy.append(route);
       }
       row.append(copy, U.badge({ text: !worker || worker.power === 'off' ? 'OFF' : worker?.power === 'draining' ? '종료 대기' : memberStatus(worker.status), status: !worker || worker.power === 'off' ? 'stopped' : worker?.power === 'draining' || worker?.status === 'completed' ? 'waiting' : worker?.status || 'pending' }));
-      if (worker?.status === 'completed') row.title += ' · 결과 접수됨. CLI 응답 종료나 최종 검토 완료를 의미하지 않습니다.';
+      if (worker?.status === 'completed') row.title += ' · 배정된 요청의 응답을 마쳤습니다. 전체 작업의 최종 검토 완료와는 별개입니다.';
       return row;
       }));
     }
