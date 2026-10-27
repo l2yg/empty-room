@@ -2,6 +2,7 @@ window.RoomTerminalSessions = ({ onError }) => {
   const U = window.RoomUI;
   const sessions = new Map();
   const registry = new Map();
+  const floatingHosts = new Map();
   let workspaceRun = null;
   let activityRun = null, activeWorkers = new Set();
   function syncWorking(entry) {
@@ -266,14 +267,28 @@ window.RoomTerminalSessions = ({ onError }) => {
     return ensure(id);
   }
   async function mount(id, host, fallback = {}) {
+    if(floatingHosts.has(id)&&floatingHosts.get(id)!==host)return false;
     const workerId = host.dataset.workerId;
     const entry = await load(id, fallback);
+    if(floatingHosts.has(id)&&floatingHosts.get(id)!==host)return false;
     if (host.dataset.workerId !== workerId) return false;
     if (!host.isConnected || !host.getClientRects().length || host.dataset.sessionId && host.dataset.sessionId !== id || host.dataset.runId && entry.info.runId && host.dataset.runId !== entry.info.runId) return false;
     if (entry.inSheet) return false;
     if (entry.mountHost !== host || entry.panel.parentElement !== host) { release(host); host.replaceChildren(entry.panel); entry.mountHost = host; }
     host.dataset.sessionId = entry.info.id;
     entry.panel.hidden = false; requestAnimationFrame(() => fit(entry)); return true;
+  }
+  async function pin(id,host,fallback={}) {
+    floatingHosts.set(id,host);
+    try {
+      const mounted=await mount(id,host,fallback);
+      if(!mounted){floatingHosts.delete(id);return false;}
+      document.dispatchEvent(new Event('room:terminal-placement'));return true;
+    }catch(error){floatingHosts.delete(id);throw error;}
+  }
+  function unpin(host) {
+    for(const [id,target] of floatingHosts)if(target===host)floatingHosts.delete(id);
+    release(host);document.dispatchEvent(new Event('room:terminal-placement'));
   }
   async function openSheet(id, fallback = {}, {onClose} = {}) {
     const entry = await load(id, fallback); if (entry.inSheet) return;
@@ -341,7 +356,7 @@ window.RoomTerminalSessions = ({ onError }) => {
         const entry = await load(info.id); if (closed) return;
         knownIds.add(entry.info.id); seen.delete(info.id); seen.add(entry.info.id); card.dataset.sessionId = entry.info.id;
         heading.querySelector('span:last-child').textContent = entry.info.exited ? '종료됨' : '실행 중';
-        if (entry.inSheet) { loading.textContent = '다른 CLI 창에서 열려 있습니다.'; return; }
+        if (entry.inSheet||floatingHosts.has(entry.info.id)) { loading.textContent = '다른 CLI 창에서 열려 있습니다.'; return; }
         mounted.push({ entry, previousHost: entry.mountHost }); entry.inSheet = true; entry.panel.hidden = false;
         card.dataset.mounted = 'true';
         host.replaceChildren(entry.panel); document.dispatchEvent(new Event('room:terminal-placement')); requestAnimationFrame(() => fit(entry));
@@ -367,5 +382,5 @@ window.RoomTerminalSessions = ({ onError }) => {
     return overview;
   }
   document.addEventListener('room:terminal-list', () => overview?.update());
-  return { setWorkspace, setActivity, openProvider, openSheet, openAll, mount, release, sessions: () => [...registry.values()].map(info => ({ ...info })) };
+  return { setWorkspace, setActivity, openProvider, openSheet, openAll, mount, release, pin, unpin, sessions: () => [...registry.values()].map(info => ({ ...info })) };
 };

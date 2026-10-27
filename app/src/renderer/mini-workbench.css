@@ -2,21 +2,26 @@
 :root[data-mini-workbench], :root[data-mini-workbench] body { width: 100%; height: 100%; margin: 0; background: transparent; overflow: hidden; }
 :root[data-mini-workbench] body > :is(.window-titlebar,.sidebar,main) { display: none !important; }
 .floating-workbench { position: fixed; inset: 0; pointer-events: none; }
-.floating-dock { position: absolute; top: 12px; left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 4px; width: 880px; max-width: calc(100% - 16px); height: 44px; max-height: 56px; overflow: hidden; padding: 6px 8px; border: 1px solid #f0d3a536; border-radius: 14px; background: linear-gradient(145deg,#625445bd,#24211ef2); backdrop-filter: blur(24px); box-shadow: 0 5px 16px #0003; pointer-events: auto; container-type: inline-size; }
+.mini-startup { position:fixed; left:24px; top:80px; z-index:300000; width:min(420px,calc(100vw - 48px)); padding:20px; border:1px solid #e9cfaa66; border-radius:16px; background:#292622; color:#f1e8da; pointer-events:auto; }
+.mini-startup-detail { white-space:pre-wrap; overflow-wrap:anywhere; font-size:12px; line-height:1.7; }
+.mini-startup button { margin:8px 8px 0 0; padding:8px 12px; border:1px solid #e9cfaa66; border-radius:8px; background:#39332c; color:#f1e8da; cursor:pointer; }
+.floating-dock { position: absolute; top: 12px; left: 50%; transform: translateX(-50%); display: flex; flex-wrap: wrap; align-items: center; gap: 4px; width: 880px; max-width: calc(100% - 16px); height: auto; overflow: hidden; padding: 6px 8px; border: 1px solid #f0d3a536; border-radius: 14px; background: linear-gradient(145deg,#625445bd,#24211ef2); backdrop-filter: blur(24px); box-shadow: 0 5px 16px #0003; pointer-events: auto; container-type: inline-size; }
 .floating-session { display: block; flex: 1 1 100px; max-width: 160px; min-width: 0; margin: 0 5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--accent); }
-.floating-dock { cursor: grab; touch-action: none; user-select: none; z-index: 100001; min-width: 280px; min-height: 44px; }
+.floating-dock { cursor: grab; touch-action: none; user-select: none; z-index: 100001; min-width: 280px; min-height: 44px; resize: none; }
 .floating-dock.is-moving { cursor: grabbing; }
 .floating-session-time { flex-shrink: 0; color: var(--muted); font-size: 10px; white-space: nowrap; margin-right: 8px; }
-.floating-dock .ui-button { flex: 0 1 auto; min-width: 28px; min-height: 28px; font-size: 10px; padding: 6px 7px; white-space: nowrap; }
+.floating-dock .ui-button { flex: 0 0 auto; min-width: 28px; min-height: 28px; font-size: 10px; padding: 6px 7px; white-space: nowrap; }
 .floating-dock .ui-button > span:not(.ui-icon) { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.floating-dock { width: 720px; }
+.floating-dock .floating-dock-tools-start { margin-left: auto; }
 .floating-dock.is-settled { animation: dock-settle-glow 900ms ease-out; }
-@container(max-width:720px) {
-  .floating-dock .ui-button > span:not(.ui-icon),.floating-session-time { display: none; }
-  .floating-dock .ui-button { flex: 0 0 30px; padding: 6px; }
+@container(max-width:620px) {
+  .floating-session-time { display: none; }
+  .floating-session { max-width: 80px; flex-basis: 60px; }
+  .floating-dock .ui-button { padding: 6px; }
 }
-@container(max-width:400px) {
-  .floating-session { display: none; }
-  .floating-dock .ui-button { flex-basis: 28px; padding: 5px; }
+@container(max-width:520px) {
+  .floating-session { flex-basis: 100%; max-width: none; }
 }
 @keyframes dock-settle-glow {
   0%,100% { border-color: #f0d3a536; box-shadow: 0 5px 16px #0003; }
@@ -29,15 +34,21 @@
 .floating-panel-heading > .ui-icon { color: var(--accent); width: 16px; height: 16px; }
 .floating-panel-heading > strong { font-size: 12px; font-weight: 550; flex: 1; }
 [data-mini-chat] .floating-dock { display: none; }
-[data-mini-chat] .floating-panel:not(#floating-chat) { display: none !important; }
+[data-mini-chat] .floating-panel:not(#floating-chat):not(.floating-cli-panel) { display: none !important; }
+.floating-app-symbol { display:inline-block; width:16px; height:16px; flex-shrink:0; background:currentColor; mask:url('../../resources/brand-symbol.svg') center/contain no-repeat; }
+:root[data-mini-workbench] .ui-toasts[data-position] { left:var(--mini-toast-left,12px); top:var(--mini-toast-top,68px); right:auto; bottom:auto; transform:none; width:var(--mini-toast-width,360px); max-height:var(--mini-toast-height,600px); flex-direction:column; z-index:200000; }
 [data-mini-chat] .floating-panel-heading > strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .floating-panel-heading .ui-button { padding: 5px 7px; font-size: 10px; }
 .floating-panel-heading [aria-pressed="true"] { color: var(--accent); background: var(--selected); }
 .floating-panel.is-moving .floating-panel-heading { cursor: grabbing; }
 .floating-panel-body { padding: 4px 16px 16px; overflow: auto; min-height: 0; flex: 1; scrollbar-width: thin; scrollbar-color: #a9926e66 transparent; }
+.floating-cli-host { display:flex; flex-direction:column; padding:0 8px 8px; overflow:hidden; }
+.floating-cli-host > .terminal-surface { flex:1; width:100%; height:100%; min-height:0; }
+#floating-chat .approval-panel { flex-shrink:0; max-height:180px; overflow:auto; }
 .floating-panel { resize: none; }
-.floating-panel,.floating-dock { filter: opacity(1); transition: filter 320ms cubic-bezier(.22,1,.36,1); }
+.floating-panel,.floating-dock { filter: opacity(1); transition: filter 320ms cubic-bezier(.22,1,.36,1),border-color 180ms ease,box-shadow 180ms ease; }
 .floating-panel[data-occluded="true"],.floating-dock[data-occluded="true"] { filter: opacity(.35); transition-duration: 480ms; }
+.floating-panel[data-occluded="true"]:hover,.floating-dock[data-occluded="true"]:hover { border-color: #ffe7baff; box-shadow: 0 4px 18px #edc78d99; }
 .floating-resize { position: absolute; z-index: 20; touch-action: none; }
 .floating-resize-n,.floating-resize-s { height: 7px; left: 12px; right: 12px; cursor: ns-resize; }
 .floating-resize-e,.floating-resize-w { width: 7px; top: 12px; bottom: 12px; cursor: ew-resize; }

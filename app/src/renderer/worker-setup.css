@@ -1,4 +1,4 @@
-.worker-setup { max-width:1040px; margin:40px auto 0; padding:0 0 32px; scroll-margin-top:24px; }
+.worker-setup { width:100%; max-width:760px; min-width:0; margin:40px auto 0; padding:0 0 32px; scroll-margin-top:24px; container-type:inline-size; }
 .workspace-main { position:relative; max-width:1040px; }
 .workspace-main:has(> .home-composer-section) { display:block; padding-bottom:0; }
 .workspace-main > .composer { width:100%; max-width:760px; margin-inline:auto; }
@@ -11,7 +11,7 @@
 .home-team-summary:hover .home-team-action { color:var(--text); }
 .home-team-action > .ui-icon { width:16px; height:16px; }
 .home-composer-section > .ui-chat-input { width:100%; max-width:760px; margin-inline:auto; }
-.worker-setup-header { display:flex; align-items:flex-end; justify-content:space-between; gap:24px; margin-bottom:32px; }
+.worker-setup-header { display:flex; flex-wrap:wrap; align-items:flex-end; justify-content:space-between; gap:20px; margin-bottom:28px; }
 .worker-setup-header h2 { margin:10px 0; font-size:clamp(23px,2.2vw,30px); font-weight:550; letter-spacing:-.8px; }
 .worker-setup-header p { margin:0; color:var(--muted); font-size:13px; line-height:1.8; }
 .worker-setup-actions { display:flex; align-items:center; gap:12px; flex-wrap:wrap; }
@@ -20,6 +20,11 @@
 .worker-total { min-width:54px; text-align:center; font-size:14px; font-weight:550; font-variant-numeric:tabular-nums; }
 .worker-setup-layout { display:grid; grid-template-columns:minmax(0,1fr); gap:24px; align-items:start; }
 .worker-setup-layout.has-palette { grid-template-columns:minmax(0,1fr) 280px; }
+@container(max-width:700px) {
+  .worker-setup .worker-setup-layout.has-palette { grid-template-columns:minmax(0,1fr); }
+  .worker-setup .worker-card-grid { grid-template-columns:minmax(0,1fr); }
+  .worker-setup .worker-setup-layout > .ui-side-panel { contain:none; max-height:320px; overflow:auto; }
+}
 .worker-setup-layout > .ui-side-panel { height:auto; max-height:none; min-height:0; position:static; align-self:stretch; contain:size; }
 .worker-setup-layout .ui-side-panel-body { display:flex; flex-direction:column; flex:1; min-height:0; overflow:hidden; }
 .worker-setup-layout .ui-side-panel-body > .ui-hint { flex-shrink:0; }

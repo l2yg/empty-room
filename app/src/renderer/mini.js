@@ -58,14 +58,17 @@ function render(state) {
 }
 
 $('pebble').addEventListener('pointerdown',event=>{
-  if(event.button!==0||pressed)return;
+  if(event.button!==0)return;
+  if(pressed&&dragged)return;
   pressed=true;dragged=false;origin={x:event.screenX,y:event.screenY};
   $('pebble').setPointerCapture(event.pointerId);
-  dragReady=window.mini.action('drag-start');dragReady.catch(value=>error(value.message));
+  dragReady=null;
 });
 $('pebble').addEventListener('pointermove',event=>{
   if(!pressed)return;
-  if(Math.hypot(event.screenX-origin.x,event.screenY-origin.y)>5)dragged=true;
+  if(!dragged&&Math.hypot(event.screenX-origin.x,event.screenY-origin.y)>5){
+    dragged=true;dragReady=window.mini.action('drag-start');dragReady.catch(value=>error(value.message));
+  }
   $('pebble').classList.toggle('is-dragging',dragged);
 });
 async function release(event) {
@@ -73,13 +76,18 @@ async function release(event) {
   pressed=false;
   if($('pebble').hasPointerCapture(event.pointerId))$('pebble').releasePointerCapture(event.pointerId);
   $('pebble').classList.remove('is-dragging');
-  try { await dragReady;await window.mini.action('drag-end',{cancelled:event.type!=='pointerup',toggleOnClick:true,reducedMotion:matchMedia('(prefers-reduced-motion: reduce)').matches}); }
+  try {
+    if(dragged){await dragReady;await window.mini.action('drag-end',{cancelled:event.type!=='pointerup',reducedMotion:matchMedia('(prefers-reduced-motion: reduce)').matches});}
+    else if(event.type==='pointerup')await action('toggle');
+  }
   catch(value){error(value.message);}
 }
 $('pebble').addEventListener('pointerup',release);
 $('pebble').addEventListener('pointercancel',release);
-$('pebble').addEventListener('lostpointercapture',event=>{if(pressed)release(event);});
-$('pebble').addEventListener('click',event=>{if(event.detail===0)action('toggle');});
+$('pebble').addEventListener('lostpointercapture',event=>{if(pressed&&dragged)release(event);});
+window.addEventListener('pointerup',release);
+$('pebble').addEventListener('click',event=>event.preventDefault());
+$('pebble').addEventListener('keydown',event=>{if((event.key==='Enter'||event.key===' ')&&!event.repeat){event.preventDefault();action('toggle');}});
 $('pebble').addEventListener('contextmenu',event=>{event.preventDefault();action('full');});
 $('collapse').onclick=()=>action('collapse');
 $('full').onclick=()=>action('full');

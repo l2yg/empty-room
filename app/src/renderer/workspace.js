@@ -105,6 +105,7 @@ window.RoomWorkspace = ({ getRun, getModels = () => [], labels, terminals, relat
   }
   async function openWorkerCli(worker) {
     const run = getRun(); if (!run) return;
+    if(window.roomWorkbench?.openCli){if(overviewControl)await overviewControl.close({animate:false});return window.roomWorkbench.openCli(worker.id);}
     selectedWorkerId = worker.id; selectedParticipants.set(run.id, worker.id);
     if (overviewControl) await overviewControl.close({ animate: false });
     if (getRun()?.id === run.id) render(run);
@@ -298,5 +299,5 @@ window.RoomWorkspace = ({ getRun, getModels = () => [], labels, terminals, relat
   document.addEventListener('room:terminal-activity', refreshActivityTimes);
   document.addEventListener('room:terminal-list', refreshActivityTimes);
   document.addEventListener('room:workspace-visible', () => renderSelectedCli(getRun()));
-  return { render };
+  return { render, closeOverview:()=>overviewControl?.close({animate:false}) };
 };

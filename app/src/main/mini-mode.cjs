@@ -253,6 +253,7 @@ class MiniMode {
       return Math.hypot(x-cx,y-cy)<=radius;
     };
     const icon=inside(iconX-3,iconY-3,62,62,22);
+    if(icon&&Date.now()-(this.lastRaised||0)>160){this.lastRaised=Date.now();this.window.moveTop();}
     const panel=this.expanded&&inside(20,this.vertical==='bottom'?24:88,bounds.width-40,bounds.height-112,22);
     this.ignore(!icon&&!panel);
   }

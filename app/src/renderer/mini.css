@@ -14,7 +14,8 @@ button:disabled { opacity: .5; cursor: default; }
   100% { opacity: 1; transform: scale(1); border-color: #f8dfb540; box-shadow: 0 4px 10px #00000035; filter: brightness(1); }
 }
 .pebble:hover { transform: scale(1.08); border-color: #f5d49c99; }
-.pebble:active,.pebble.is-dragging { transform: scale(1.035); cursor: grabbing; }
+.pebble:active { transform: scale(1.035); }
+.pebble.is-dragging { transform: scale(1.035); cursor: grabbing; }
 .pebble::before { content: ''; position: absolute; inset: 0; border-radius: inherit; background: linear-gradient(145deg,#f1ce8d22,transparent); opacity: 0; pointer-events: none; transition: opacity 180ms ease; }
 .pebble:hover::before,.pebble.is-dragging::before { opacity: 1; }
 .pebble::after { content: ''; position: absolute; inset: -1px; border: 2px solid transparent; border-radius: inherit; pointer-events: none; }
