@@ -1,0 +1,83 @@
+const $=id=>document.getElementById(id);
+const labels={planning:'계획 중',pending:'대기',starting:'준비 중',running:'작업 중',waiting:'응답 대기',completed:'완료',failed:'실패',stopped:'중단',blocked:'차단'};
+const finished=new Set(['completed','failed','stopped','blocked']);
+let snapshot=null,pressed=false,dragReady=null,dragged=false,origin=null,stopRunId=null;
+let desiredExpanded=false,revealFrame=null;
+
+function error(value) { $('error').hidden=!value;$('error').textContent=value||''; }
+async function action(name,params={}) { try { return await window.mini.action(name,params); } catch(value) { error(value.message||String(value)); } }
+function render(state) {
+  snapshot=state;
+  if (state.expanded!==desiredExpanded) {
+    desiredExpanded=state.expanded;
+    if(revealFrame!==null)cancelAnimationFrame(revealFrame);
+    if(state.expanded) {
+      document.body.dataset.expanded='false';
+      revealFrame=requestAnimationFrame(()=>{
+        revealFrame=requestAnimationFrame(()=>{revealFrame=null;if(desiredExpanded)document.body.dataset.expanded='true';});
+      });
+    } else {revealFrame=null;document.body.dataset.expanded='false';}
+  }
+  document.body.dataset.side=state.side;document.body.dataset.vertical=state.vertical;
+  document.body.dataset.running=String(!!state.run&&!finished.has(state.run.status));
+  $('panel').inert=!state.expanded;
+  $('pebble').setAttribute('aria-expanded',String(state.expanded));
+  $('pebble').setAttribute('aria-label',state.expanded?'진행 상황 접기. 드래그하여 이동':'진행 상황 펼치기. 드래그하여 이동');
+  $('notice').hidden=!state.run?.approvals;$('notice').textContent=String(state.run?.approvals||'');
+  $('status').textContent=state.error?'연결 확인 필요':state.run?(labels[state.run.status]||state.run.status):'작업실 대기 중';
+  $('title').textContent=state.run?.title||'함께할 작업을 기다리고 있어요';
+  $('title').title=state.run?.title||'';
+  $('activity-note').textContent=state.run?.approvals?`확인이 필요한 요청 ${state.run.approvals}개 · 전체 앱에서 응답해주세요.`:state.active>1?`총 ${state.active}개 작업 진행 중 · 가장 최근 작업입니다.`:state.run?'현재 작업의 진행 상황입니다.':'전체 앱에서 새 작업을 시작하세요.';
+  $('workers').replaceChildren();
+  for(const worker of state.run?.workers||[]) {
+    const row=document.createElement('div');row.className='worker';row.dataset.status=worker.status;
+    const dot=document.createElement('span');dot.className='worker-dot';
+    const role=document.createElement('strong');role.textContent=worker.role;
+    const status=document.createElement('small');status.textContent=labels[worker.status]||worker.status;
+    row.append(dot,role,status);$('workers').append(row);
+  }
+  if(!$('workers').children.length) { const empty=document.createElement('p');empty.className='empty';empty.textContent='아직 배정된 워커가 없어요.';$('workers').append(empty); }
+  $('activity').replaceChildren();
+  for(const item of state.run?.activity||[]) {
+    const line=document.createElement('p');line.className='activity-item';line.textContent=item.source+' · '+item.body;$('activity').append(line);
+  }
+  if(!$('activity').children.length){const empty=document.createElement('p');empty.className='empty';empty.textContent='새로운 활동이 여기에 표시됩니다.';$('activity').append(empty);}
+  $('stop').hidden=!state.run||finished.has(state.run.status);
+  if($('stop').hidden||!state.expanded||stopRunId!==state.run?.id)$('stop-confirm').hidden=true;
+  error(state.error);
+}
+
+$('pebble').addEventListener('pointerdown',event=>{
+  if(event.button!==0||pressed)return;
+  pressed=true;dragged=false;origin={x:event.screenX,y:event.screenY};
+  $('pebble').setPointerCapture(event.pointerId);
+  dragReady=window.mini.action('drag-start');dragReady.catch(value=>error(value.message));
+});
+$('pebble').addEventListener('pointermove',event=>{
+  if(!pressed)return;
+  if(Math.hypot(event.screenX-origin.x,event.screenY-origin.y)>5)dragged=true;
+  $('pebble').classList.toggle('is-dragging',dragged);
+});
+async function release(event) {
+  if(!pressed)return;
+  pressed=false;
+  if($('pebble').hasPointerCapture(event.pointerId))$('pebble').releasePointerCapture(event.pointerId);
+  $('pebble').classList.remove('is-dragging');
+  try { await dragReady;const result=await window.mini.action('drag-end',{cancelled:event.type!=='pointerup',reducedMotion:matchMedia('(prefers-reduced-motion: reduce)').matches});if(event.type==='pointerup'&&!dragged&&!result.moved)await action('toggle'); }
+  catch(value){error(value.message);}
+}
+$('pebble').addEventListener('pointerup',release);
+$('pebble').addEventListener('pointercancel',release);
+$('pebble').addEventListener('lostpointercapture',event=>{if(pressed)release(event);});
+$('pebble').addEventListener('click',event=>{if(event.detail===0)action('toggle');});
+$('pebble').addEventListener('contextmenu',event=>{event.preventDefault();action('full');});
+$('collapse').onclick=()=>action('collapse');
+$('full').onclick=()=>action('full');
+$('stop').onclick=()=>{stopRunId=snapshot.run?.id;$('stop-confirm').hidden=false;};
+$('cancel-stop').onclick=()=>{$('stop-confirm').hidden=true;};
+$('confirm-stop').onclick=async()=>{
+  $('confirm-stop').disabled=true;await action('stop',{runId:stopRunId});$('confirm-stop').disabled=false;$('stop-confirm').hidden=true;
+};
+document.addEventListener('keydown',event=>{if(event.key==='Escape')action('collapse');});
+window.mini.subscribe(render);
+window.mini.action('snapshot').then(render).catch(value=>error(value.message));

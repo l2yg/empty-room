@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'">
+  <title>empty-room · 미니</title>
+  <link rel="stylesheet" href="../../node_modules/pretendard/dist/web/variable/pretendardvariable.css">
+  <link rel="stylesheet" href="mini.css">
+</head>
+<body>
+  <button id="pebble" class="pebble" type="button" aria-label="진행 상황 펼치기. 드래그하여 이동" aria-expanded="false" aria-controls="panel"><span class="symbol" aria-hidden="true"></span><span id="notice" class="notice" hidden></span></button>
+  <section id="panel" class="panel" aria-label="작업 진행 상황" inert>
+    <header><span class="wordmark">empty-room</span><button id="collapse" type="button" aria-label="접기"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="m5 8 5 5 5-5"/></svg></button></header>
+    <div class="progress" role="status" aria-live="polite"><span id="status-dot"></span><span id="status">작업실 준비 중</span></div>
+    <h1 id="title">함께할 작업을 기다리고 있어요</h1>
+    <div class="details"><p id="activity-note" class="activity-note"></p><h2>함께하는 워커</h2><div id="workers"></div><h2>최근 활동</h2><div id="activity"></div></div>
+    <p id="error" class="error" role="alert" hidden></p>
+    <div id="stop-confirm" class="stop-confirm" hidden><span>현재 작업을 중단할까요?</span><button id="confirm-stop" type="button">중단</button><button id="cancel-stop" type="button">취소</button></div>
+    <footer><button id="full" class="full" type="button">전체 앱 열기 <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 12 12 4M4 4h8v8"/></svg></button><button id="stop" type="button" hidden>작업 중단</button></footer>
+  </section>
+  <script src="mini.js"></script>
+</body>
+</html>

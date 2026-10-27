@@ -14,6 +14,7 @@ contextBridge.exposeInMainWorld('room', {
     return () => ipcRenderer.removeListener('room:terminal-event', listener);
   },
   appearance: colors => ipcRenderer.invoke('room:appearance', colors),
+  displayMode: (mode, params = {}) => ipcRenderer.invoke('room:display-mode', mode, params),
   request: (method, params) => ipcRenderer.invoke('room:request', method, params),
   chooseProject: () => ipcRenderer.invoke('room:choose', 'project'),
   chooseCli: () => ipcRenderer.invoke('room:choose', 'cli'),

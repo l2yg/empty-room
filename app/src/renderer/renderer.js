@@ -32,6 +32,15 @@ async function navigateHistory(delta) {
 
 $('navigation-back').onclick = () => navigateHistory(-1).catch(toast);
 $('navigation-forward').onclick = () => navigateHistory(1).catch(toast);
+function renderMiniAuto(value) {
+  $('mini-auto-toggle').setAttribute('aria-checked',String(value.autoMinimize));
+  $('mini-auto-toggle').title='최소화 시 미니 모드 자동 전환 · '+(value.autoMinimize?'켜짐':'꺼짐');
+}
+window.room.displayMode('settings').then(value=>{renderMiniAuto(value);$('mini-auto-toggle').disabled=false;}).catch(toast);
+$('mini-auto-toggle').onclick=()=>action($('mini-auto-toggle'),async()=>{
+  const enabled=$('mini-auto-toggle').getAttribute('aria-checked')!=='true';
+  renderMiniAuto(await window.room.displayMode('auto-minimize',{enabled}));
+});
 document.addEventListener('keydown', event => {
   if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || !['ArrowLeft','ArrowRight'].includes(event.key)) return;
   if (event.defaultPrevented || event.isComposing || event.target.closest?.('.terminal-surface, dialog[open]') || document.querySelector('dialog[open]')) return;

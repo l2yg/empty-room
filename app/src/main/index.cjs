@@ -9,6 +9,7 @@ const { TerminalSessions } = require('./terminal-sessions.cjs');
 const { ChatAttachments } = require('./chat-attachments.cjs');
 const { TerminalOrchestrator } = require('./terminal-orchestrator.cjs');
 const { EmbeddedBrowsers, prepareBrowserProcess, openBrowserWindow } = require('./embedded-browser.cjs');
+const { MiniMode } = require('./mini-mode.cjs');
 
 const browserProcess = process.argv.includes('--room-browser');
 if (browserProcess) prepareBrowserProcess(app);
@@ -24,6 +25,7 @@ let terminalFocused = false;
 let chatAttachments;
 let orchestrator;
 let embeddedBrowsers;
+let miniMode;
 
 function trusted(event) {
   if (closing) throw new Error('앱 종료 중에는 새 요청을 처리할 수 없습니다.');
@@ -166,11 +168,14 @@ app.whenReady().then(async () => {
     trusted(event);
     await shell.openExternal(externalUrl(raw, ['auth.openai.com', 'chatgpt.com', 'openai.com'], '허용되지 않은 로그인 주소입니다.'));
   });
-  window = new BrowserWindow({ width: 1440, height: 980, minWidth: 1080, minHeight: 720,
+  window = new BrowserWindow({ width: 1280, height: 800, minWidth: 1080, minHeight: 720, show: false,
     backgroundColor: '#211F1C', title: 'empty-room', autoHideMenuBar: true,
     icon: path.join(__dirname, '../../resources/app-icon.png'),
     titleBarStyle: 'hidden', titleBarOverlay: { color: '#1B1917', symbolColor: '#EEE8DF', height: 38 },
-    webPreferences: { preload: path.join(__dirname, '../preload/index.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true } });
+    webPreferences: { preload: path.join(__dirname, '../preload/index.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true, backgroundThrottling: false } });
+  miniMode = new MiniMode({ app, main: window, backend, ready: starting.then(() => { if (startupError) throw new Error(startupError); }) });
+  window.once('ready-to-show', () => window.show());
+  window.on('close', event => { if (!closing) { event.preventDefault(); app.quit(); } });
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   window.webContents.on('did-start-loading', () => { if (terminals.child) terminals.request('list').then(sessions => Promise.all(sessions.map(session => terminals.request('detach', { id: session.id })))).catch(() => {}); });
   window.removeMenu();
@@ -192,6 +197,7 @@ app.on('before-quit', event => {
   event.preventDefault();
   if (closing) return;
   closing = true;
+  miniMode?.close();
   (async () => {
     const failures = [];
     for (const stop of [() => embeddedBrowsers?.close(), () => orchestrator?.close({ terminate: false }), () => terminals?.close(), () => backend?.close()]) {
