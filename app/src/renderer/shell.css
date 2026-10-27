@@ -47,6 +47,7 @@ body { background:var(--sidebar); overflow:hidden; }
 .connection-pill #cli-state { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); font-size: 12px; font-weight: 500; }
 .connection-pill > .ui-icon:last-child { width: 14px; height: 14px; color: var(--subtle); }
 .sidebar-tools .connection-pill > .ui-icon:last-child { margin-left: 0; }
+#connection-toggle > .ui-icon-expand_more { --icon-url: url('../../resources/icons/material/chevron_right.svg'); }
 .theme-picker { min-height: 36px; padding: 0 8px; }
 .theme-toggle { width: 28px; height: 28px; border: 1px solid var(--shell-border); border-radius: 8px; background: var(--surface); color: var(--muted); }
 .theme-toggle:hover { background: var(--shell-hover); }

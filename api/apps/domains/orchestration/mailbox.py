@@ -76,7 +76,9 @@ def send(run, source, target, body, kind="question", reply_to=None, operation=No
 def inbox(run, target, limit=12):
     limit = max(1, min(20, int(limit)))
     batch, size = [], 0
-    for message in pending(run, target):
+    for message in run["messages"]:
+        if message.get("queueState") not in {"queued", "delivered"} or message.get("round", 0) != run.get("round", 0) or (target is not None and message["to"] != target):
+            continue
         cost = len(message["body"].encode("utf-8"))
         if batch and (len(batch) >= limit or size + cost > 32000):
             break
@@ -90,7 +92,14 @@ def inbox(run, target, limit=12):
 def acknowledge(run, target, ids):
     if not isinstance(ids, list) or len(ids) > 20 or any(not isinstance(item, str) for item in ids):
         raise MailError("invalid_ack", "수신 확인은 메시지 ID 20개까지 지정하세요.")
-    messages = [next((m for m in run["messages"] if m["id"] == key and m["to"] == target and m.get("round", 0) == run.get("round", 0)), None) for key in ids]
+    remaining, found = set(ids), {}
+    for message in run["messages"]:
+        if not remaining:
+            break
+        if message["id"] in remaining and message["to"] == target and message.get("round", 0) == run.get("round", 0):
+            found[message["id"]] = message
+            remaining.remove(message["id"])
+    messages = [found.get(key) for key in ids]
     if any(not m or m.get("queueState") not in {"delivered", "acknowledged"} for m in messages):
         raise MailError("invalid_ack", "room_inbox를 조회하고 반환된 ackableMessageIds 중 처리한 ID만 확인하세요. 목록이 비면 room_ack를 호출하지 마세요. history·room_status·본인이 보낸 메시지 ID는 대상이 아닙니다.")
     for message in messages:

@@ -9,6 +9,7 @@ function withTerminalGrid(session, dimensions, capture) {
     });
     await drain();
     if (cols !== undefined && !session.stopping && !session.exited && (session.terminal.cols !== cols || session.terminal.rows !== rows)) {
+      session.cachedSnapshot = undefined;
       session.terminal.resize(cols, rows);
       session.child.resize(cols, rows);
     }

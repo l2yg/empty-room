@@ -97,9 +97,14 @@ function snapshot(session) {
   });
 }
 function serialize(session) {
+  // Pending writes may already have partially changed the buffer or mouse modes.
+  const cacheable = !session.exited && session.sequence === session.parsed;
+  if (cacheable && session.cachedSnapshot !== undefined) return session.cachedSnapshot;
   // SerializeAddon preserves mouse tracking, but omits its wire encoding.
   const encoding = session.mouseEncoding();
-  return session.serialize.serialize() + '\x1b[?1006l\x1b[?1016l' + (encoding ? '\x1b[?' + encoding + 'h' : '');
+  const value = session.serialize.serialize() + '\x1b[?1006l\x1b[?1016l' + (encoding ? '\x1b[?' + encoding + 'h' : '');
+  if (cacheable) session.cachedSnapshot = value;
+  return value;
 }
 async function handle(action, params) {
   if (action === 'shutdown') {
@@ -124,9 +129,10 @@ async function handle(action, params) {
     if (params.managed && sessions.size >= 9) {
       const previous = [...sessions.values()].find(session => session.managed && session.exited);
       if (previous) {
-        await snapshot(previous);
+        await previous.exitSaved;
+        const previousSnapshot = await snapshot(previous);
         save(previous,true);
-        archives.set(previous.id, { ...info(previous), sequence: previous.parsed, snapshot: await snapshot(previous) });
+        archives.set(previous.id, { ...info(previous), sequence: previous.parsed, snapshot: previousSnapshot });
         previous.terminal.dispose(); sessions.delete(previous.id);
       }
     }
@@ -156,6 +162,7 @@ async function handle(action, params) {
     child.onData(data => {
       if (session.disposed) return;
       if (data.length) markActivity(session);
+      session.cachedSnapshot = undefined;
       const sequence = ++session.sequence;
       session.pending += data.length;
       terminal.write(data, () => {
@@ -171,6 +178,7 @@ async function handle(action, params) {
     });
     child.onExit(({ exitCode }) => {
       session.exited = true; session.exitCode = exitCode;
+      session.cachedSnapshot = undefined;
       session.resolveExit?.();
       session.resolveExit = null;
       session.exitSaved = (async () => { if (!session.disposed) {

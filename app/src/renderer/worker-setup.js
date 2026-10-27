@@ -78,12 +78,13 @@ window.RoomWorkerSetup = ({ getState, getCoordinator, request, openTerminal, sho
   const advanced=U.disclosure({title:'실행 옵션',icon:'settings',content:$('run-settings')});
   const details=U.node('div','worker-setup-details');details.append(toolDetails.element,advanced.element);
   root.append(header,layout,details);
-  const trigger=U.button({text:'팀 설정',icon:'arrow_forward',iconPosition:'end',variant:'ghost',size:'sm',onClick:()=>{
+  const teamBar=U.node('button','home-team-summary'),teamCopy=U.node('span','home-team-copy');
+  teamBar.type='button';teamBar.setAttribute('aria-controls',root.id);teamBar.title='팀 설정으로 이동';
+  teamBar.onclick=()=>{
     const reduced=matchMedia('(prefers-reduced-motion: reduce)').matches;
     root.scrollIntoView({behavior:reduced?'instant':'smooth',block:'start'});refresh();
-  }});
-  trigger.setAttribute('aria-controls',root.id);
-  const teamBar=U.node('div','home-team-summary'),teamCopy=U.node('span','home-team-copy');
+  };
+  const trigger=U.node('span','home-team-action','팀 설정');trigger.append(U.icon('arrow_forward'));
   teamBar.append(U.icon('groups'),teamCopy,trigger);intro.querySelector('.ui-chat-input').after(teamBar);
   function connectedProviders() {
     const state=getState(), connection=state.connection;
