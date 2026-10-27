@@ -15,6 +15,7 @@ contextBridge.exposeInMainWorld('room', {
   },
   appearance: colors => ipcRenderer.invoke('room:appearance', colors),
   displayMode: (mode, params = {}) => ipcRenderer.invoke('room:display-mode', mode, params),
+  workbench: (action, params = {}) => ipcRenderer.invoke('room:workbench', action, params),
   request: (method, params) => ipcRenderer.invoke('room:request', method, params),
   chooseProject: () => ipcRenderer.invoke('room:choose', 'project'),
   chooseCli: () => ipcRenderer.invoke('room:choose', 'cli'),

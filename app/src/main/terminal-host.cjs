@@ -182,7 +182,7 @@ async function handle(action, params) {
       session.resolveExit?.();
       session.resolveExit = null;
       session.exitSaved = (async () => { if (!session.disposed) {
-        if (exitCode !== 0) {
+        if (exitCode !== 0 && !session.stopping && !shuttingDown) {
           const message = '\r\n\x1b[31m' + session.name + ' CLI 실행이 종료되었습니다. 종료 코드: ' + exitCode + '\x1b[0m\r\n';
           await new Promise(resolve => terminal.write(message, resolve));
           if (session.attached) send({ type: 'data', id: session.id, sequence: ++session.sequence, data: message });

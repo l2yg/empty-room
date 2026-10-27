@@ -181,6 +181,16 @@ window.RoomWorkerSetup = ({ getState, getCoordinator, request, openTerminal, sho
       if(!agent?.installed||!agent?.enabled||!agent?.orchestration) throw new Error(`${agent?.name||setting.provider} 워커의 자동 실행 연결이 준비되지 않았습니다. 워커 설정에서 연결 가능한 도구를 선택하세요.`);
     }
   }
+  window.addEventListener('storage',event=>{
+    if(event.key!=='empty-room-workers'||!event.newValue)return;
+    try {
+      const value=JSON.parse(event.newValue);
+      if(!value||!Array.isArray(value.slots))return;
+      count=Math.max(1,Math.min(4,Number(value.count)||4));selected=Math.min(selected,count-1);
+      slots.splice(0,slots.length,...Array.from({length:4},(_,index)=>value.slots[index]||null));
+      $('max-workers').value=String(count);renderKey='';render();
+    } catch(error) {onError(error);}
+  });
   persist();render();
   return {render,snapshot,validate};
 };

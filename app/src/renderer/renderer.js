@@ -149,6 +149,7 @@ function history() {
 }
 
 function render() {
+  if(document.documentElement.dataset.miniWorkbench)document.dispatchEvent(new Event('room:render'));
   terminalWorkspace?.setWorkspace(state.page === 'workspace' ? state.selected : null);
   roomModelPicker?.update();
   history();
@@ -201,6 +202,11 @@ function renderApproval(run, approval) {
 }
 
 async function showPage(page, { record = true } = {}) {
+  if(window.roomWorkbench&&!window.roomWorkbench.applying) {
+    if(page==='settings'){window.roomWorkbench.open('settings');applySettingsSection();return;}
+    if(page==='home'){await window.roomWorkbench.newTask();return;}
+    if(page==='workspace'){await window.room.workbench('select',{runId:state.selected});window.roomWorkbench.open('chat');}
+  }
   document.querySelectorAll('main [popover]:popover-open').forEach(popup => popup.hidePopover());
   const titles = { home: '메인', workspace: '작업실', components: '공통 컴포넌트', settings: '설정' };
   document.title = titles[page] + ' · empty-room';
@@ -251,6 +257,7 @@ function applySettingsSection() {
 }
 
 function syncWindowAppearance() {
+  if(document.documentElement.dataset.miniWorkbench)return;
   const colors = getComputedStyle(document.documentElement);
   const backdrops = [...document.querySelectorAll('.ui-modal[open]')].map(dialog => getComputedStyle(dialog, '::backdrop').backgroundColor);
   const canvas = document.createElement('canvas'); canvas.width = 1; canvas.height = 1;
@@ -267,6 +274,7 @@ function syncWindowAppearance() {
 document.addEventListener('room:modal-change', syncWindowAppearance);
 
 function applyTheme(theme) {
+  if(document.documentElement.dataset.miniWorkbench)theme='dark';
   document.documentElement.dataset.theme = theme;
   const dark = theme === 'dark';
   const label = dark ? '라이트 모드로 전환' : '다크 모드로 전환';
@@ -276,7 +284,7 @@ function applyTheme(theme) {
   $('theme-dark-mode').toggleAttribute('hidden', !dark);
   $('theme-light-mode').toggleAttribute('hidden', dark);
   document.querySelectorAll('[data-settings-theme]').forEach(button => button.setAttribute('aria-pressed', String(button.dataset.settingsTheme === theme)));
-  try { localStorage.setItem('empty-room-theme', theme); } catch {}
+  try { if(!document.documentElement.dataset.miniWorkbench)localStorage.setItem('empty-room-theme', theme); } catch {}
   syncWindowAppearance();
 }
 
@@ -457,6 +465,7 @@ async function confirmStop() {
   } catch(error) {toast(error);} finally {stopPending=false;}
 }
 document.addEventListener('keydown',event=>{
+  if(document.documentElement.dataset.miniWorkbench)return;
   if(event.key!=='Escape'||event.isComposing||event.repeat||event.defaultPrevented||state.page!=='workspace')return;
   if(document.querySelector('dialog[open],[popover]:popover-open')||event.target.closest?.('.terminal-surface'))return;
   const run=state.runs.get(state.selected);
@@ -484,6 +493,11 @@ $('message-form').onsubmit = async event => {
 };
 
 window.room.subscribe(event => {
+  if(event.type==='workbench.agents') {agentManagement?.load();return;}
+  if(event.type==='workbench.project') {state.root=event.root;renderProject();return;}
+  if(event.type==='workbench.selection'&&!document.documentElement.dataset.miniWorkbench) {
+    state.selected=event.runId;render();showPage(event.runId?'workspace':'home',{record:false}).catch(toast);return;
+  }
   if (event.type === 'attachment.error') {toast(new Error(event.message));return;}
   if (event.type === 'attachment.add') {
     const target=[...document.querySelectorAll('.ui-chat-input')].find(input=>input.getClientRects().length&&!input.querySelector('textarea')?.disabled);
@@ -524,9 +538,20 @@ function loadApp() {
     agentManagement.load();
     homeModelPicker.update();workerSetup.render();
     state.loading=false;renderBootstrap();
+    document.dispatchEvent(new Event('room:loaded'));
   }).catch(error => {
     state.loading=false;state.loadError=error.message||String(error);renderBootstrap();
     $('backend-state').textContent = '준비 실패'; cliConnection.disconnected(error.message);
+    document.dispatchEvent(new Event('room:loaded'));
   });
 }
 loadApp();
+window.addEventListener('storage',event=>{
+  if(event.key!=='empty-room.coordinator-model'||!event.newValue)return;
+  try {
+    const value=JSON.parse(event.newValue);
+    if(typeof value.model!=='string')return;
+    coordinatorModel=value.model;coordinatorEffort=value.effort||null;$('model').value=value.model;
+    homeModelPicker?.update();workerSetup?.render();
+  } catch {}
+});

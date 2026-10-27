@@ -29,7 +29,21 @@ let miniMode;
 
 function trusted(event) {
   if (closing) throw new Error('앱 종료 중에는 새 요청을 처리할 수 없습니다.');
+  if (miniMode?.workbench.owns(event))return;
   if (!window || event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame) throw new Error('허용되지 않은 요청입니다.');
+}
+
+function publishRoom(channel,value) {
+  if(window&&!window.isDestroyed())window.webContents.send(channel,value);
+  miniMode?.workbench.send(channel,value);
+}
+
+async function nativeDialog(event,open) {
+  const workbench=miniMode?.workbench.owner(event), floating=!!workbench;
+  if(miniMode)miniMode.dialogOpen=true;
+  if(floating)workbench.dialogOpen=true;
+  try {return await open(BrowserWindow.fromWebContents(event.sender));}
+  finally {if(floating)workbench.dialogOpen=false;if(miniMode)miniMode.dialogOpen=false;}
 }
 
 app.whenReady().then(async () => {
@@ -38,7 +52,7 @@ app.whenReady().then(async () => {
   ipcMain.handle('room:attachments', async (event, action, params = {}) => {
     trusted(event);
     if (action === 'choose') {
-      const result = await dialog.showOpenDialog(window, { properties: ['openFile', 'multiSelections'], title: '첨부할 파일', ...(params.imagesOnly ? { filters: [{ name: '이미지', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp'] }] } : {}) });
+      const result = await nativeDialog(event,owner=>dialog.showOpenDialog(owner, { properties: ['openFile', 'multiSelections'], title: '첨부할 파일', ...(params.imagesOnly ? { filters: [{ name: '이미지', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp'] }] } : {}) }));
       return result.canceled ? [] : chatAttachments.register(result.filePaths);
     }
     if (action === 'register') return chatAttachments.register(params.paths);
@@ -50,19 +64,20 @@ app.whenReady().then(async () => {
     if (action === 'context-menu') {
       const item = chatAttachments.get(params.id);
       if (item.kind !== 'image') throw new Error('이미지 첨부를 선택해주세요.');
-      const report = error => { if (window && !window.isDestroyed()) window.webContents.send('room:event', { type: 'attachment.error', message: error.message }); };
+      const owner=BrowserWindow.fromWebContents(event.sender);
+      const report = error => { if (owner && !owner.isDestroyed()) owner.webContents.send('room:event', { type: 'attachment.error', message: error.message }); };
       Menu.buildFromTemplate([
-        { label: 'Add to chat', click: () => { try { window.webContents.send('room:event', { type: 'attachment.add', item: chatAttachments.describe(chatAttachments.get(item.id)) }); } catch (error) { report(error); } } },
+        { label: 'Add to chat', click: () => { try { owner.webContents.send('room:event', { type: 'attachment.add', item: chatAttachments.describe(chatAttachments.get(item.id)) }); } catch (error) { report(error); } } },
         { label: 'Copy image', click: () => { try { const image = nativeImage.createFromPath(chatAttachments.get(item.id).path); if (image.isEmpty()) throw new Error('이미지를 읽을 수 없습니다.'); clipboard.writeImage(image); } catch (error) { report(error); } } },
         { label: 'Open in Explorer', click: () => { try { shell.showItemInFolder(chatAttachments.get(item.id).path); } catch (error) { report(error); } } },
-        { label: 'Download a copy', click: async () => { try { const source = chatAttachments.get(item.id); const result = await dialog.showSaveDialog(window, { defaultPath: source.name }); if (!result.canceled && result.filePath && path.resolve(result.filePath) !== path.resolve(source.path)) await fs.promises.copyFile(source.path, result.filePath); } catch (error) { report(error); } } }
-      ]).popup({ window });
+        { label: 'Download a copy', click: async () => { try { const source = chatAttachments.get(item.id); const result = await nativeDialog(event,parent=>dialog.showSaveDialog(parent, { defaultPath: source.name })); if (!result.canceled && result.filePath && path.resolve(result.filePath) !== path.resolve(source.path)) await fs.promises.copyFile(source.path, result.filePath); } catch (error) { report(error); } } }
+      ]).popup({ window:owner });
       return;
     }
     throw new Error('허용되지 않은 첨부 작업입니다.');
   });
   terminals = new TerminalSessions();
-  terminals.on('event', event => { if (window && !window.isDestroyed()) window.webContents.send('room:terminal-event', event); });
+  terminals.on('event', event => publishRoom('room:terminal-event', event));
   ipcMain.handle('room:terminal', (event, action, params = {}) => {
     trusted(event);
     validateTerminalRequest(action, params);
@@ -74,7 +89,7 @@ app.whenReady().then(async () => {
   backend = new Backend(app);
   agentRegistry ||= new AgentRegistry(app, findCodex);
   embeddedBrowsers = new EmbeddedBrowsers(app);
-  embeddedBrowsers.on('changed', () => { if (window && !window.isDestroyed()) window.webContents.send('room:event', { type: 'browser.changed' }); });
+  embeddedBrowsers.on('changed', () => publishRoom('room:event', { type: 'browser.changed' }));
   ipcMain.handle('room:browser', (event, action, params = {}) => {
     trusted(event);
     if (action === 'list') return embeddedBrowsers.list();
@@ -85,7 +100,7 @@ app.whenReady().then(async () => {
   backend.on('event', event => {
     if (event.type === 'run.updated' && ['completed', 'failed', 'stopped', 'blocked'].includes(event.run?.status)) embeddedBrowsers.closeRun(event.run.id).catch(error => console.error('내장 브라우저 종료 실패:', error.message));
     if (event.type === 'terminal.command') { orchestrator.handle(event).catch(() => {}); return; }
-    if (window && !window.isDestroyed()) window.webContents.send('room:event', event);
+    publishRoom('room:event', event);
   });
   const starting = backend.start().catch(error => { startupError = error.message; });
   ipcMain.handle('room:request', async (event, method, params) => {
@@ -151,15 +166,21 @@ app.whenReady().then(async () => {
     if (runs.some(run => !['completed', 'failed', 'stopped'].includes(run.status))) throw new Error('작업을 마친 뒤 에이전트 설정을 변경하세요.');
     const result = action === 'save' ? agentRegistry.save(params) : agentRegistry.add(params);
     await backend.request('terminal.configure', await orchestrator.capabilities());
+    publishRoom('room:event',{type:'workbench.agents'});
     return result;
   });
   ipcMain.handle('room:choose', async (event, kind) => {
     trusted(event);
-    const result = await dialog.showOpenDialog(window, { properties: [kind === 'project' ? 'openDirectory' : 'openFile'], title: kind === 'project' ? '작업할 프로젝트' : 'CLI 실행 파일' });
+    const result = await nativeDialog(event,owner=>dialog.showOpenDialog(owner, { properties: [kind === 'project' ? 'openDirectory' : 'openFile'], title: kind === 'project' ? '작업할 프로젝트' : 'CLI 실행 파일' }));
+    if(kind==='project'&&!result.canceled&&result.filePaths[0]) {
+      if(miniMode)miniMode.workbench.projectRoot=result.filePaths[0];
+      publishRoom('room:event',{type:'workbench.project',root:result.filePaths[0]});
+    }
     return result.canceled ? null : result.filePaths[0];
   });
   ipcMain.handle('room:appearance', (event, colors) => {
     trusted(event);
+    if(miniMode?.workbench.owns(event))return;
     if (!colors || !/^#[0-9a-f]{6}$/i.test(colors.background) || !/^#[0-9a-f]{6}$/i.test(colors.foreground)) throw new Error('올바르지 않은 테마 색상입니다.');
     window.setBackgroundColor(colors.background);
     if (process.platform === 'win32') window.setTitleBarOverlay({ color: colors.background, symbolColor: colors.foreground });

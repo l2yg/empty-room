@@ -2,6 +2,7 @@ const { BrowserWindow, ipcMain, screen, Tray, Menu } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
 const { miniTransition } = require('./mini-transition.cjs');
+const { MiniWorkbench } = require('./mini-workbench.cjs');
 
 const FINISHED = new Set(['completed', 'failed', 'stopped', 'blocked']);
 
@@ -10,6 +11,13 @@ class MiniMode {
     this.app=app; this.main=main; this.backend=backend; this.ready=ready;
     this.settingsFile=path.join(app.getPath('userData'),'mini-mode.json');
     this.saved={}; this.runs=new Map(); this.mode='full'; this.expanded=false;
+    this.workbench=new MiniWorkbench({main,getRun:id=>this.runs.get(id),getIconBounds:()=>{
+      if(this.mode!=='mini'||!this.window||this.window.isDestroyed())return null;
+      const bounds=this.window.getBounds();
+      return {x:bounds.x+(this.side==='right'?bounds.width-72:8),y:bounds.y+(this.vertical==='bottom'?bounds.height-72:8),width:64,height:64};
+    },onSelect:id=>{
+      this.selectedRunId=id;this.main.webContents.send('room:event',{type:'workbench.selection',runId:id});this.publish();
+    },onVisibility:()=>this.publish(),onFull:()=>this.full()});
     this.anchor=null; this.drag=null; this.error=''; this.pendingClose=null;
     try { const saved=JSON.parse(fs.readFileSync(this.settingsFile,'utf8'));if(saved&&typeof saved==='object')this.saved=saved; } catch {}
     this.autoMinimize=this.saved.autoMinimize!==false;
@@ -29,6 +37,15 @@ class MiniMode {
       try {this.enter({animate:true});} catch(error) {console.error('미니 모드 전환 실패:',error.message);this.full();}
     };
     this.main.on('minimize',this.onMinimize);
+    this.onBlur=()=>{
+      clearTimeout(this.blurTimer);
+      this.blurTimer=setTimeout(()=>{
+        if(this.closed||!this.autoMinimize||this.mode!=='full'||this.main.isDestroyed()||this.main.isFocused()||this.dialogOpen)return;
+        if(BrowserWindow.getFocusedWindow())return;
+        try {this.enter();}catch(error){console.error('미니 모드 전환 실패:',error.message);}
+      },250);
+    };
+    this.main.on('blur',this.onBlur);
     this.fullBounds=this.main.getBounds();
     this.onFullBounds=()=>{if(this.mode==='full'&&!this.main.isMinimized())this.fullBounds=this.main.getBounds();};
     this.main.on('move',this.onFullBounds);this.main.on('resize',this.onFullBounds);
@@ -37,7 +54,11 @@ class MiniMode {
     ipcMain.handle('room:mini',async(event,action,params={})=>{
       this.trust(event,this.window);
       if(action==='snapshot') return this.snapshot();
-      if(action==='toggle') { if(!this.drag)this.setExpanded(!this.expanded); return; }
+      if(action==='toggle') {
+        if(this.drag)return;
+        this.toggleWorkbench();
+        return;
+      }
       if(action==='collapse') { this.setExpanded(false); return; }
       if(action==='full') { this.full(); return; }
       if(action==='drag-start') {
@@ -67,7 +88,8 @@ class MiniMode {
         if(moved&&!params?.cancelled&&!params?.reducedMotion&&Math.hypot(vx,vy)>.08) {
           const bounds=this.window.getBounds();
           this.motion={x:bounds.x,y:bounds.y,vx,vy,time:Date.now(),offsetX:this.anchor.x-bounds.x,offsetY:this.anchor.y-bounds.y,area:screen.getDisplayNearestPoint(this.anchor).workArea};
-        } else {this.layout();this.persist();}
+        } else if(moved) {this.layout();this.persist();}
+        if(drag&&!moved&&!params?.cancelled&&params?.toggleOnClick)this.toggleWorkbench();
         return {moved};
       }
       if(action==='stop') {
@@ -92,15 +114,25 @@ class MiniMode {
       }
       this.publish();
     }).catch(error=>{this.error=error.message;this.publish();});
-    this.onDisplay=()=>{this.motion=null;if(this.window&&!this.window.isDestroyed())this.layout();};
-    screen.on('display-removed',this.onDisplay);screen.on('display-metrics-changed',this.onDisplay);
+    this.onDisplay=()=>{this.motion=null;if(this.window&&!this.window.isDestroyed())this.layout();this.workbench.reposition();};
+    screen.on('display-added',this.onDisplay);screen.on('display-removed',this.onDisplay);screen.on('display-metrics-changed',this.onDisplay);
   }
 
   trust(event,target) {
+    if(!this.closed&&target===this.main&&this.workbench.owns(event))return;
     if(this.closed||!target||target.isDestroyed()||event.sender!==target.webContents||event.senderFrame!==target.webContents.mainFrame) throw new Error('허용되지 않은 화면 요청입니다.');
   }
 
+  toggleWorkbench() {
+    if(this.workbench.visible)this.workbench.hide();
+    else {
+      if(!this.workbench.window)this.workbench.selected=this.current()?.id||null;
+      this.workbench.open('chat',this.anchor);
+    }
+  }
+
   current() {
+    if(this.selectedRunId&&this.runs.has(this.selectedRunId))return this.runs.get(this.selectedRunId);
     const runs=[...this.runs.values()].sort((a,b)=>b.updatedAt-a.updatedAt);
     return runs.find(run=>!FINISHED.has(run.status))||runs[0];
   }
@@ -108,7 +140,7 @@ class MiniMode {
   snapshot() {
     const run=this.current(), active=[...this.runs.values()].filter(item=>!FINISHED.has(item.status)).length;
     const approvals=run?.approvals?.filter(item=>item.status==='pending').length||0;
-    return {expanded:this.expanded,side:this.side||'left',vertical:this.vertical||'top',active,error:this.error,
+    return {appearance:this.appearance||0,workbenchOpen:this.workbench.visible,workbenchDetails:this.workbench.visible&&(this.workbench.detailsOpen===true||[...this.workbench.chats.values()].some(chat=>chat.visible&&chat.detailsOpen)),expanded:this.expanded,side:this.side||'left',vertical:this.vertical||'top',active,error:this.error,
       run:run?{id:run.id,title:String(run.prompt||'작업실').slice(0,200),status:run.status,approvals,
         workers:(run.workers||[]).map(worker=>({id:worker.id,role:worker.role||worker.id,status:worker.status})),
         activity:(run.messages||[]).slice(-3).map(item=>({source:item.source||'작업실',body:String(item.body||'').slice(0,160)}))}:null};
@@ -125,6 +157,7 @@ class MiniMode {
 
   create() {
     if(this.window&&!this.window.isDestroyed())return;
+    clearInterval(this.timer);this.ignoring=undefined;this.miniReady=false;
     this.window=new BrowserWindow({width:80,height:80,show:false,frame:false,transparent:true,
       backgroundColor:'#00000000',resizable:false,maximizable:false,minimizable:false,hasShadow:false,
       skipTaskbar:true,alwaysOnTop:true,title:'empty-room · 미니',
@@ -133,13 +166,22 @@ class MiniMode {
     this.window.removeMenu();
     this.window.webContents.setWindowOpenHandler(()=>({action:'deny'}));
     this.window.webContents.on('will-navigate',event=>event.preventDefault());
-    this.window.webContents.on('did-finish-load',()=>{this.publish();if(this.mode==='mini'&&!this.transitioning)this.window.showInactive();});
+    this.window.once('ready-to-show',()=>{this.miniReady=true;this.showMini();});
+    this.window.webContents.on('did-finish-load',()=>{this.publish();this.showMini();});
     this.window.webContents.on('did-fail-load',()=>{this.error='미니 화면을 열지 못했습니다. 전체 앱에서 다시 시도해주세요.';this.full();});
     this.window.on('blur',()=>{if(!this.drag&&this.expanded)this.setExpanded(false);});
     this.window.on('close',event=>{if(!this.closed){event.preventDefault();this.full();}});
-    this.window.loadFile(path.join(__dirname,'../renderer/mini.html'));
+    this.window.loadFile(path.join(__dirname,'../renderer/mini.html')).catch(error=>{
+      console.error('미니 화면 로드 실패:',error.message);if(!this.closed)this.full();
+    });
     this.layout();
     this.timer=setInterval(()=>this.tick(),16);
+  }
+
+  showMini() {
+    if(this.closed||this.mode!=='mini'||!this.miniReady||!this.window||this.window.isDestroyed())return;
+    this.window.setAlwaysOnTop(true,'floating');
+    this.window.showInactive();this.publish();
   }
 
   layout() {
@@ -218,8 +260,10 @@ class MiniMode {
   ignore(value) { if(this.ignoring===value)return;this.ignoring=value;this.window.setIgnoreMouseEvents(value,{forward:true}); }
 
   enter({animate=false}={}) {
-    this.transition?.cancel();this.transitioning=animate;
-    this.create();this.mode='mini';this.drag=null;this.motion=null;this.expanded=false;this.layout();
+    const previous=this.transition;this.transition=null;previous?.cancel();this.transitioning=false;
+    clearTimeout(this.blurTimer);clearTimeout(this.pendingClose);this.pendingClose=null;
+    this.mode='mini';this.appearance=(this.appearance||0)+1;
+    this.create();this.drag=null;this.motion=null;this.expanded=false;this.layout();
     if(!this.tray) {
       this.tray=new Tray(path.join(__dirname,'../../resources/app-icon.png'));
       this.tray.setToolTip('empty-room');
@@ -231,20 +275,21 @@ class MiniMode {
     }
     this.main.setSkipTaskbar(false);
     if(!this.main.isMinimized())this.main.minimize();
+    this.showMini();
     if(animate) {
-      this.window.hide();
       const transition=miniTransition(this.main,this.fullBounds||this.main.getNormalBounds(),{x:this.anchor.x+12,y:this.anchor.y+12,width:56,height:56});
       this.transition=transition;
       transition.finished.then(()=>{
         if(this.transition!==transition)return;
         this.transition=null;this.transitioning=false;
-        if(!this.closed&&this.mode==='mini'&&!this.window.isDestroyed())this.window.showInactive();
+        this.showMini();
       });
-    } else {this.transition=null;this.window.showInactive();}
+    }
     this.persist();
   }
 
   full() {
+    this.workbench.hide();
     const transition=this.transition;this.transition=null;this.transitioning=false;transition?.cancel();
     this.mode='full';this.drag=null;this.motion=null;this.expanded=false;
     if(this.window&&!this.window.isDestroyed())this.window.hide();
@@ -254,13 +299,15 @@ class MiniMode {
 
   close() {
     this.closed=true;clearInterval(this.timer);clearTimeout(this.pendingClose);
+    clearTimeout(this.blurTimer);this.main.removeListener('blur',this.onBlur);
     this.transition?.cancel();this.transition=null;
     this.backend.off('event',this.onEvent);
     this.main.removeListener('minimize',this.onMinimize);
     this.main.removeListener('restore',this.onRestore);
     this.main.removeListener('move',this.onFullBounds);this.main.removeListener('resize',this.onFullBounds);
-    screen.off('display-removed',this.onDisplay);screen.off('display-metrics-changed',this.onDisplay);
+    screen.off('display-added',this.onDisplay);screen.off('display-removed',this.onDisplay);screen.off('display-metrics-changed',this.onDisplay);
     this.tray?.destroy();if(this.window&&!this.window.isDestroyed())this.window.destroy();
+    this.workbench.close();
     ipcMain.removeHandler('room:mini');ipcMain.removeHandler('room:display-mode');
   }
 }

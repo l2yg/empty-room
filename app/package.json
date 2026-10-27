@@ -17,6 +17,7 @@
   },
   "build": {
     "asarUnpack": [
+      "src/main/foreground-window.ps1",
       "node_modules/node-pty/**/*"
     ],
     "appId": "dev.emptyroom.desktop",

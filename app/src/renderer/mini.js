@@ -3,11 +3,20 @@ const labels={planning:'계획 중',pending:'대기',starting:'준비 중',runni
 const finished=new Set(['completed','failed','stopped','blocked']);
 let snapshot=null,pressed=false,dragReady=null,dragged=false,origin=null,stopRunId=null;
 let desiredExpanded=false,revealFrame=null;
+let appearance=null,highlightTimer=null;
 
-function error(value) { $('error').hidden=!value;$('error').textContent=value||''; }
+function error(value) { $('error').hidden=!value;$('error').textContent=value||'';$('pebble').title=value||'클릭하여 작업실 열기 · 드래그하여 이동'; }
 async function action(name,params={}) { try { return await window.mini.action(name,params); } catch(value) { error(value.message||String(value)); } }
 function render(state) {
   snapshot=state;
+  if(appearance!==state.appearance){
+    appearance=state.appearance;clearTimeout(highlightTimer);
+    $('pebble').classList.remove('is-appearing');
+    requestAnimationFrame(()=>{
+      $('pebble').classList.add('is-appearing');
+      highlightTimer=setTimeout(()=>$('pebble').classList.remove('is-appearing'),1100);
+    });
+  }
   if (state.expanded!==desiredExpanded) {
     desiredExpanded=state.expanded;
     if(revealFrame!==null)cancelAnimationFrame(revealFrame);
@@ -20,9 +29,10 @@ function render(state) {
   }
   document.body.dataset.side=state.side;document.body.dataset.vertical=state.vertical;
   document.body.dataset.running=String(!!state.run&&!finished.has(state.run.status));
+  document.body.dataset.attention=String(state.active>0&&!state.workbenchDetails);
   $('panel').inert=!state.expanded;
-  $('pebble').setAttribute('aria-expanded',String(state.expanded));
-  $('pebble').setAttribute('aria-label',state.expanded?'진행 상황 접기. 드래그하여 이동':'진행 상황 펼치기. 드래그하여 이동');
+  $('pebble').setAttribute('aria-expanded',String(state.workbenchOpen));
+  $('pebble').setAttribute('aria-label',state.workbenchOpen?'미니 작업실 접기. 드래그하여 이동':'미니 작업실 열기. 드래그하여 이동');
   $('notice').hidden=!state.run?.approvals;$('notice').textContent=String(state.run?.approvals||'');
   $('status').textContent=state.error?'연결 확인 필요':state.run?(labels[state.run.status]||state.run.status):'작업실 대기 중';
   $('title').textContent=state.run?.title||'함께할 작업을 기다리고 있어요';
@@ -63,7 +73,7 @@ async function release(event) {
   pressed=false;
   if($('pebble').hasPointerCapture(event.pointerId))$('pebble').releasePointerCapture(event.pointerId);
   $('pebble').classList.remove('is-dragging');
-  try { await dragReady;const result=await window.mini.action('drag-end',{cancelled:event.type!=='pointerup',reducedMotion:matchMedia('(prefers-reduced-motion: reduce)').matches});if(event.type==='pointerup'&&!dragged&&!result.moved)await action('toggle'); }
+  try { await dragReady;await window.mini.action('drag-end',{cancelled:event.type!=='pointerup',toggleOnClick:true,reducedMotion:matchMedia('(prefers-reduced-motion: reduce)').matches}); }
   catch(value){error(value.message);}
 }
 $('pebble').addEventListener('pointerup',release);

@@ -6,10 +6,20 @@ button { font: inherit; color: inherit; cursor: pointer; border: 0; }
 button:focus-visible { outline: 2px solid var(--honey); outline-offset: -3px; }
 button:disabled { opacity: .5; cursor: default; }
 .pebble { position: absolute; top: 12px; left: 12px; width: 56px; height: 56px; display: grid; place-items: center; padding: 12px; border: 1px solid #f8dfb540; border-radius: 20px; background: linear-gradient(145deg,#80746680,#25221ee8); box-shadow: 0 4px 10px #00000035; backdrop-filter: blur(24px) saturate(130%); touch-action: none; cursor: grab; transform: scale(1); transition: transform 260ms cubic-bezier(.16,1,.3,1),border-color 180ms ease; }
+.pebble { cursor: pointer; }
+.pebble.is-appearing { animation: pebble-arrive 1000ms cubic-bezier(.16,1,.3,1) both; }
+@keyframes pebble-arrive {
+  0% { opacity: .6; transform: scale(.9); border-color: #ffe2aaff; box-shadow: 0 4px 12px #edc78d88; filter: brightness(1.5); }
+  35% { opacity: 1; transform: scale(1.05); border-color: #ffe2aacc; box-shadow: 0 4px 12px #edc78d66; filter: brightness(1.2); }
+  100% { opacity: 1; transform: scale(1); border-color: #f8dfb540; box-shadow: 0 4px 10px #00000035; filter: brightness(1); }
+}
 .pebble:hover { transform: scale(1.08); border-color: #f5d49c99; }
 .pebble:active,.pebble.is-dragging { transform: scale(1.035); cursor: grabbing; }
 .pebble::before { content: ''; position: absolute; inset: 0; border-radius: inherit; background: linear-gradient(145deg,#f1ce8d22,transparent); opacity: 0; pointer-events: none; transition: opacity 180ms ease; }
 .pebble:hover::before,.pebble.is-dragging::before { opacity: 1; }
+.pebble::after { content: ''; position: absolute; inset: -1px; border: 2px solid transparent; border-radius: inherit; pointer-events: none; }
+body[data-attention="true"] .pebble::after { animation: working-border 2.4s ease-in-out infinite; }
+@keyframes working-border { 0%,100% { border-color: #edc78d35; box-shadow: 0 0 2px #edc78d10; } 50% { border-color: #f5d49ccf; box-shadow: 0 0 10px #edc78d50; } }
 .symbol { position: relative; z-index: 1; display: block; flex-shrink: 0; width: 32px; height: 32px; background-color: #edc78d; mask: url('../../resources/brand-symbol.svg') center/contain no-repeat; mask-mode: alpha; transform: translateZ(0); backface-visibility: hidden; isolation: isolate; }
 body[data-running="true"] .symbol { animation: breathe 2.8s ease-in-out infinite; }
 .notice { position: absolute; top: 4px; right: 4px; min-width: 14px; height: 14px; padding: 0 3px; border-radius: 7px; background: var(--honey); color: #2b2116; font-size: 9px; font-weight: 650; line-height: 14px; }
