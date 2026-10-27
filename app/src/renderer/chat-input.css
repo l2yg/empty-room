@@ -5,6 +5,7 @@
 .ui-chat-header .project-row > .ui-icon { width: 16px; height: 16px; color: var(--muted); }
 .ui-chat-header .project-row button { flex-shrink: 0; padding: 5px 2px; font-size: 11px; }
 .ui-chat-header #project-path { min-width: 0; color: var(--subtle); font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ui-chat-header #project-path .project-folder-name { color: var(--text); font-weight: 550; }
 .ui-chat-input .ui-chat-textarea { display: block; width: 100%; min-width: 0; min-height: 64px; max-height: 220px; margin: 0; padding: 14px 16px 10px; resize: none; overflow-y: auto; scrollbar-width: thin; background: transparent; color: var(--text); border: 0; border-radius: 0; outline: none; box-shadow: none; font: inherit; font-size: 13px; line-height: 1.8; }
 .ui-chat-input .ui-chat-textarea:focus-visible { outline: none; }
 .ui-chat-input.ui-glass .ui-chat-textarea { color: var(--glass-ink); }

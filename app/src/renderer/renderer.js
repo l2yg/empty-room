@@ -95,6 +95,7 @@ function relativeTime(timestamp, now = Date.now()) {
 function refreshHistoryTimes() {
   if (document.visibilityState !== 'visible') return;
   for (const time of document.querySelectorAll('time[data-created-at]')) time.textContent = relativeTime(time.dataset.createdAt);
+  history();
 }
 setInterval(refreshHistoryTimes, 30000);
 document.addEventListener('visibilitychange', refreshHistoryTimes);
@@ -102,25 +103,39 @@ let historySignature = '';
 function history() {
   $('history').setAttribute('aria-busy', String(state.loading));
   const items = [...state.runs.values()].sort((a, b) => b.createdAt - a.createdAt);
-  const signature = JSON.stringify([state.loading, !!state.loadError, state.page === 'workspace' ? state.selected : null, items.map(run => [run.id, run.prompt, run.status, run.demo, run.createdAt])]);
+  const today = new Date(); today.setHours(0,0,0,0);
+  const yesterday = new Date(today); yesterday.setDate(yesterday.getDate()-1);
+  const signature = JSON.stringify([today.getTime(), state.loading, !!state.loadError, state.page === 'workspace' ? state.selected : null, items.map(run => [run.id, run.prompt, run.status, run.demo, run.createdAt])]);
   if (signature === historySignature) return;
   historySignature = signature;
   if (state.loading) { $('history').replaceChildren(window.RoomUI.loading({text:'작업 기록 불러오는 중…',compact:true})); return; }
   if (state.loadError) { $('history').replaceChildren(element('p','empty-history','작업 기록을 불러오지 못했습니다. 다시 시도해주세요.')); return; }
   if (!state.runs.size) { $('history').replaceChildren(element('p','empty-history','아직 작업이 없어요. 새로운 아이디어를 남겨보세요.')); return; }
   const scrollTop = $('history').scrollTop;
-  $('history').replaceChildren(...items.map(run => {
+  const groups = new Map();
+  for (const run of items) {
+    const timestamp = Number(run.createdAt)*1000;
+    const group = timestamp >= today.getTime() ? '오늘' : timestamp >= yesterday.getTime() ? '어제' : '이전 작업';
+    if (!groups.has(group)) {
+      const section=element('section','history-group');
+      section.setAttribute('aria-label',group+' 작업');
+      section.append(element('h3','history-group-title',group));groups.set(group,section);
+    }
     const selected = state.page === 'workspace' && run.id === state.selected;
     const button = element('button', 'history-item' + (selected ? ' active' : ''));
+    button.type='button'; button.dataset.status=run.status;
+    button.title=run.prompt+' · '+(run.demo?'DEMO · ':'')+(labels[run.status]||run.status);
+    button.setAttribute('aria-label',button.title);
     if (selected) button.setAttribute('aria-current','page');
-    const time = element('time','',relativeTime(run.createdAt)); time.dataset.createdAt = run.createdAt;
     const date = new Date(run.createdAt * 1000);
+    const time = element('time','history-clock',relativeTime(run.createdAt)); time.dataset.createdAt = run.createdAt;
     if (Number.isFinite(date.getTime())) { time.dateTime = date.toISOString(); time.title = date.toLocaleString('ko-KR'); }
-    const detail = element('small','',(run.demo ? 'DEMO · ' : '') + (labels[run.status] || run.status) + ' · '); detail.append(time);
-    button.append(element('span', '', run.prompt), detail);
+    const dot=element('span','history-status');dot.setAttribute('aria-hidden','true');
+    button.append(dot,element('span', 'history-title', run.prompt),time);
     button.onclick = () => { state.selected = run.id; render(); showPage('workspace'); };
-    return button;
-  }));
+    groups.get(group).append(button);
+  }
+  $('history').replaceChildren(...groups.values());
   $('history').scrollTop = scrollTop;
 }
 
@@ -293,6 +308,11 @@ roomModelPicker = window.RoomModelPicker({title:'코디네이터 모델',compact
 }});
 roomInput.element.querySelector('.ui-chat-footer').insertBefore(roomModelPicker.element, $('message-send'));
 $('home-link').onclick = () => showPage('home');
+document.addEventListener('keydown',event=>{
+  if (!event.ctrlKey || event.altKey || event.shiftKey || event.key.toLowerCase()!=='k' || event.isComposing || event.defaultPrevented || document.querySelector('dialog[open]') || event.target.closest?.('.terminal-surface')) return;
+  event.preventDefault();
+  showPage('home').then(()=>$('prompt').focus()).catch(toast);
+});
 $('room-start-new').onclick = () => showPage('home');
 $('components-link').onclick = () => showPage('components');
 $('settings-link').onclick = () => showSettings();
@@ -343,6 +363,11 @@ function renderProject() {
   const root=state.root;
   const waiting = state.loading || state.selectingProject;
   $('project-path').replaceChildren(...(waiting?[window.RoomUI.loading({text:state.loading?'프로젝트 폴더 불러오는 중…':'프로젝트 폴더 선택 중…',compact:true})]:[document.createTextNode(state.loadError?'프로젝트 정보를 불러오지 못했습니다.':root||'작업할 폴더를 선택해주세요')]));
+  if (!waiting && !state.loadError && root) {
+    const path=root.replace(/[\\/]+$/,'');
+    const start=Math.max(path.lastIndexOf('\\'),path.lastIndexOf('/'))+1;
+    $('project-path').replaceChildren(document.createTextNode(path.slice(0,start)),element('span','project-folder-name',path.slice(start)||root));
+  }
   $('choose-project').setAttribute('aria-busy',String(waiting));
   $('choose-project').title=root||'작업할 프로젝트 폴더 선택';
   $('choose-project').setAttribute('aria-label',root?'프로젝트 폴더 변경: '+root:'작업할 프로젝트 폴더 선택');
