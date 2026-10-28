@@ -64,10 +64,18 @@ class CodexAppServer extends EventEmitter {
 
   request(method,params={},timeout=45000) {
     const id=this.nextId++;
-    return this.requests.create(id,timeout,'실행 서버 응답 시간이 초과되었습니다: '+method,done=>this.send({id,method,params},done));
+    return this.requests.create(id,timeout,'실행 서버 응답 시간이 초과되었습니다: '+method,done=>this.send({id,method,params},done)).catch(error=>{
+      if(error.code==='REQUEST_TIMEOUT'&&['turn/start','turn/steer','turn/interrupt'].includes(method)){
+        this.ready=false;
+        this.fail(error);
+        this.close().catch(()=>{});
+      }
+      throw error;
+    });
   }
 
   receive(text) {
+    if(this.closed)return;
     this.buffer+=text;
     if(Buffer.byteLength(this.buffer)>8*1024*1024){this.fail(new Error('실행 서버 메시지가 허용 크기를 초과했습니다.'));this.close().catch(()=>{});return;}
     let newline;

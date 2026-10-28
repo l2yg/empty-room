@@ -4,7 +4,7 @@ import sys
 import time
 import unittest
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timedelta
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -25,6 +25,48 @@ class WorkspaceRoutineTests(unittest.TestCase):
 
     def routine(self, **values):
         return self.workspace.routines.save({"title": "정기 확인", "instructions": "변경 없이 현재 상태만 요약하세요.", "conversationId": self.chat["id"], "nextAt": 2000, "enabled": True, **values}, now=1000)
+
+    def test_calendar_exclusions_follow_local_dates_and_keep_dst_behavior(self):
+        stamp = lambda value: datetime.fromisoformat(value).timestamp()
+        weekly = weekly_schedule({"weekdays": [6], "time": "09:00", "timeZone": "America/New_York", "excludeDates": ["2026-03-08"]})
+        self.assertEqual(next_weekly(weekly, stamp("2026-03-02T00:00:00+00:00")), stamp("2026-03-15T13:00:00+00:00"))
+        monthly = monthly_schedule({"day": 31, "time": "09:00", "timeZone": "Asia/Seoul", "excludeDates": ["2026-10-31"]})
+        self.assertEqual(next_monthly(monthly, stamp("2026-10-01T00:00:00+00:00")), stamp("2026-12-31T00:00:00+00:00"))
+        first = datetime.fromisoformat("2026-10-26")
+        dates = [(first + timedelta(weeks=index)).date().isoformat() for index in range(366)]
+        schedule = weekly_schedule({"weekdays": [0], "time": "09:00", "timeZone": "UTC", "excludeDates": dates})
+        self.assertEqual(next_weekly(schedule, stamp("2026-10-26T00:00:00+00:00")), (first + timedelta(weeks=366, hours=9)).replace(tzinfo=datetime.fromisoformat("2026-01-01T00:00:00+00:00").tzinfo).timestamp())
+
+    def test_invalid_or_duplicate_exclusion_dates_are_rejected(self):
+        for dates in (None, "2026-01-01", [True], ["2026-01-01"] * 2, ["2026-02-30"], ["20260101"], ["2026-1-01"], ["2026-01-01T00:00"], [str(index) for index in range(367)]):
+            for normalize, base in ((weekly_schedule, {"weekdays": [0]}), (monthly_schedule, {"day": 1})):
+                with self.subTest(dates=dates), self.assertRaises(ValueError):
+                    normalize({**base, "time": "09:00", "timeZone": "UTC", "excludeDates": dates})
+
+    def test_excluded_catchup_day_is_skipped_once_while_manual_run_remains_explicit(self):
+        stamp = lambda value: datetime.fromisoformat(value).timestamp()
+        start = stamp("2026-10-26T00:00:00+00:00")
+        now = stamp("2026-10-27T02:00:00+00:00")
+        schedule = {"weekdays": list(range(7)), "time": "10:00", "timeZone": "Asia/Seoul", "excludeDates": ["2026-10-27"]}
+        routine = self.workspace.routines.save({"title": "예외 일정", "instructions": "요약", "conversationId": self.chat["id"], "weekly": schedule, "enabled": True}, now=start)
+        self.workspace.routines.tick(now)
+        self.workspace.routines.tick(now)
+        history = self.workspace.routines.list()[0]["history"]
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0]["status"], "skipped")
+        self.assertEqual(self.workspace.all("message"), [])
+        saved = self.workspace.get("routine", routine["id"])
+        self.assertEqual(saved["nextAt"], stamp("2026-10-28T01:00:00+00:00"))
+        restarted = AgentWorkspace(self.db, self.events.append)
+        self.assertEqual(restarted.get("routine", routine["id"])["weekly"], schedule)
+        manual = restarted.routines.run(routine["id"], "explicit-manual", now=now)
+        self.assertIn("messageId", manual)
+
+    def test_changing_exclusions_recalculates_next_slot(self):
+        now = datetime.fromisoformat("2026-10-26T00:00:00+00:00").timestamp()
+        routine = self.workspace.routines.save({"title": "달력", "instructions": "요약", "conversationId": self.chat["id"], "monthly": {"day": "last", "time": "09:00", "timeZone": "UTC"}}, now=now)
+        updated = self.workspace.routines.save({"id": routine["id"], "monthly": {**routine["monthly"], "excludeDates": ["2026-10-31"]}}, now=now)
+        self.assertEqual(updated["nextAt"], datetime.fromisoformat("2026-11-30T09:00:00+00:00").timestamp())
 
     def test_review_can_keep_an_overdue_paused_schedule_without_rewriting_its_time(self):
         routine = self.routine(enabled=False)

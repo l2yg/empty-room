@@ -76,7 +76,7 @@ class WorkspaceProposalTests(unittest.TestCase):
             self.draft(operationId="foreign", kind="routine", payload={"targetId": foreign["id"], "title": "수정", "instructions": "변경"})
 
     def test_monthly_drafts_preserve_calendar_and_apply_review_without_auto_enabling(self):
-        monthly = {"day": "last", "time": "09:30", "timeZone": "Asia/Seoul"}
+        monthly = {"day": "last", "time": "09:30", "timeZone": "Asia/Seoul", "excludeDates": ["2026-12-31"]}
         draft = self.draft(kind="routine", payload={"title": "월말 초안", "instructions": "요약", "monthly": monthly})
         self.assertEqual(self.w.all("routine"), [])
         self.assertEqual(draft["payload"]["monthly"], monthly)

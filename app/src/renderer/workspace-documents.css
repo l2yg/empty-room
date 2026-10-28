@@ -1,0 +1,16 @@
+.documents-dialog{width:1080px;max-width:calc(100vw - 32px)}
+.documents-layout{display:grid;grid-template-columns:210px minmax(0,1fr);gap:24px;min-height:440px}
+.documents-sidebar,.document-editor{min-width:0;display:flex;flex-direction:column;gap:16px}
+.documents-list{display:grid;gap:6px;align-content:start;max-height:52vh;overflow:auto}
+.document-row{text-align:left;padding:12px;display:grid;gap:6px;overflow-wrap:anywhere}
+.document-row[aria-pressed=true]{background:var(--surface)}
+.document-row small,.document-status{font-size:12px;color:var(--muted);line-height:1.7}
+.document-editor textarea{min-height:280px;max-height:50vh;font:14px/1.8 'Pretendard Variable',system-ui,sans-serif;tab-size:2}
+.document-toolbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.document-toolbar .document-status{flex:1 1 160px}
+.document-preview{min-height:280px;padding:12px;overflow-wrap:anywhere;max-height:50vh;overflow:auto}
+.document-preview pre{white-space:pre-wrap;overflow-wrap:anywhere}
+.document-history{display:grid;gap:12px;padding:16px;background:var(--surface);border-radius:8px;min-width:0}
+.document-history pre,.document-conflict pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:220px;overflow:auto;font:13px/1.8 inherit}
+.document-conflict{display:grid;gap:12px;border:1px solid var(--control);border-radius:8px;padding:16px;min-width:0}
+@media(max-width:650px){.documents-layout{grid-template-columns:minmax(0,1fr);gap:20px}.documents-list{max-height:150px}.document-editor textarea{min-height:240px}.documents-dialog .dialog-form{padding:18px}.document-history{padding:12px}}

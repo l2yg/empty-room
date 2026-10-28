@@ -29,6 +29,27 @@ function fixture() {
   return {server,child,sent};
 }
 
+test('uncertain turn mutations retire the connection before late replies can revive work',async()=>{
+  for(const method of ['turn/start','turn/steer','turn/interrupt']){
+    const {server,child,sent}=fixture();await server.start();
+    const failures=[];server.on('failure',error=>failures.push(error));
+    await assert.rejects(server.request(method,{},2),error=>error.code==='REQUEST_TIMEOUT');
+    assert.equal(server.ready,false);assert.equal(server.closed,true);
+    assert.equal(failures.length,1);
+    const request=sent.find(item=>item.method===method);
+    child.stdout.write(JSON.stringify({id:request.id,result:{turn:{id:'late-turn'}}})+'\n');
+    assert.equal(server.requests.pending.size,0);
+    assert.throws(()=>server.send({method:'turn/start'}),/연결/);
+    await server.close();
+  }
+});
+
+test('read-only request timeouts do not retire a healthy provider connection',async()=>{
+  const {server}=fixture();await server.start();
+  await assert.rejects(server.request('account/read',{},2),error=>error.code==='REQUEST_TIMEOUT');
+  assert.equal(server.ready,true);assert.equal(server.closed,false);await server.close();
+});
+
 test('handshake precedes use and responses can arrive out of order',async()=>{
   const {server,child,sent}=fixture();await server.start();
   assert.deepEqual(sent.slice(0,2).map(item=>item.method),['initialize','initialized']);

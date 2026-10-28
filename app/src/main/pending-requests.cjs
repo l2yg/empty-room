@@ -11,7 +11,7 @@ class PendingRequests {
         callback(value);
       };
       const entry = { resolve: finish(resolve), reject: finish(reject) };
-      entry.timer = setTimeout(() => entry.reject(new Error(timeoutMessage)), timeout);
+      entry.timer = setTimeout(() => entry.reject(Object.assign(new Error(timeoutMessage), { code: 'REQUEST_TIMEOUT' })), timeout);
       this.pending.set(id, entry);
       try { send(error => { if (error) entry.reject(error); }); }
       catch (error) { entry.reject(error); }

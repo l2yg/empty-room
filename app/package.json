@@ -8,7 +8,7 @@
   "scripts": {
     "prestart": "node ../scripts/prepare-terminal-assets.mjs",
     "start": "electron .",
-    "prepackage": "node ../scripts/prepare-terminal-assets.mjs",
+    "prepackage": "node ../scripts/prepare-terminal-assets.mjs && node ../scripts/check-native-pty.cjs",
     "package": "electron-builder --dir"
   },
   "devDependencies": {
@@ -16,6 +16,7 @@
     "electron-builder": "^26.5.0"
   },
   "build": {
+    "npmRebuild": false,
     "asarUnpack": [
       "node_modules/node-pty/**/*"
     ],
@@ -27,6 +28,7 @@
     "files": [
       "src/**/*",
       "resources/terminal/**/*",
+      "resources/markdown/**/*",
       "resources/icons/**/*.svg",
       "resources/icons/material/LICENSE",
       "resources/icons/providers/LICENSE",

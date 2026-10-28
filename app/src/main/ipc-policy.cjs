@@ -2,10 +2,11 @@ const methods = new Set(['runtime.handshake', 'cli.connect', 'cli.status', 'cli.
 const terminalActions = new Set(['list', 'attach', 'detach', 'write', 'resize', 'close', 'ack', 'resume']);
 const workspaceMethods=new Set(['workspace.snapshot','workspace.agent.save','workspace.conversation.create','workspace.conversation.get','workspace.conversation.update','workspace.message.send','workspace.message.react','workspace.search','workspace.provider.status','workspace.provider.login','workspace.execution.stop','workspace.approval.resolve']);
 for(const method of ['workspace.open','workspace.legacy.open','workspace.link.open'])workspaceMethods.add(method);
+for(const action of ['delete','restore'])workspaceMethods.add('workspace.agent.'+action);
 workspaceMethods.add('workspace.library');
 workspaceMethods.add('workspace.message.retry');
-for(const method of ['workspace.template.list','workspace.template.save','workspace.template.delete'])workspaceMethods.add(method);
-for(const action of ['list','get','history','save','delete'])workspaceMethods.add('workspace.document.'+action);
+for(const method of ['workspace.template.list','workspace.template.save','workspace.template.delete','workspace.template.export','workspace.template.import','workspace.template.download','workspace.template.builtins'])workspaceMethods.add(method);
+for(const action of ['list','get','history','save','delete','search','proposals','proposal','resolve'])workspaceMethods.add('workspace.document.'+action);
 workspaceMethods.add('workspace.approval.list');
 workspaceMethods.add('workspace.approval.open');
 for(const method of ['workspace.routine.list','workspace.routine.save','workspace.routine.run','workspace.routine.delete'])workspaceMethods.add(method);

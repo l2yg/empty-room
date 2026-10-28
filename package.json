@@ -12,7 +12,8 @@
     "backend:build": "node scripts/build-backend.mjs",
     "package": "npm run backend:build && npm run package --workspace app",
     "test": "python -m unittest discover -s api/tests -v",
-    "test:app": "node scripts/smoke-app.cjs"
+    "test:app": "node scripts/smoke-app.cjs",
+    "test:workspace": "node scripts/smoke-workspace.cjs"
   },
   "devDependencies": {
     "agent-browser": "0.39.1",

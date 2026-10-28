@@ -7,6 +7,7 @@ const {normalizeElicitation,elicitationContent}=require('./workspace-elicitation
 const messageTool={type:'function',name:'send_message',description:'현재 그룹의 다른 에이전트에게 비동기 작업·결과·질문을 전달합니다. 상대 응답을 기다리며 폴링하지 마세요.',inputSchema:{type:'object',properties:{targetId:{type:'string'},body:{type:'string'}},required:['targetId','body'],additionalProperties:false}};
 const toolVersion=2;
 const workspaceTools=[messageTool,
+  {type:'function',name:'workspace_documents',description:'현재 대화의 문서를 검색·읽고 사용자 검토용 생성/수정 초안을 제안합니다. search는 query, read는 id와 선택적 revision/offset(12,000자씩), propose는 title/body와 수정 대상 id/expectedRevision입니다. 수정 전 최신 문서를 읽으세요. 사용자 승인 전 원문은 바뀌지 않으며 다른 대화의 문서는 접근할 수 없습니다.',inputSchema:{type:'object',properties:{action:{type:'string',enum:['search','read','propose']},query:{type:'string',maxLength:500},id:{type:'string'},revision:{type:'integer',minimum:1},offset:{type:'integer',minimum:0},title:{type:'string',maxLength:200},body:{type:'string',maxLength:200000},expectedRevision:{type:'integer',minimum:1}},required:['action'],additionalProperties:false}},
   {type:'function',name:'ask_user',description:'현재 요청에 필요한 사용자 선호·누락 정보를 질문 카드로 묻습니다. 사용자와 소통 가능한 에이전트만 사용하세요. 실행 승인을 대체하지 않습니다. 1~3개 질문과 직접 입력을 지원합니다. 복수 선택은 multiple:true와 선택 개수 minSelections/maxSelections로 지정하세요.',inputSchema:{type:'object',properties:{questions:{type:'array',minItems:1,maxItems:3,items:{type:'object',properties:{id:{type:'string'},question:{type:'string'},isOther:{type:'boolean'},isSecret:{type:'boolean'},multiple:{type:'boolean'},minSelections:{type:'integer',minimum:1,maximum:20},maxSelections:{type:'integer',minimum:1,maximum:20},options:{type:'array',items:{type:'object',properties:{label:{type:'string'},description:{type:'string'}},required:['label','description'],additionalProperties:false}}},required:['id','question'],additionalProperties:false}}},required:['questions'],additionalProperties:false}},
   {type:'function',name:'project_files',description:'현재 프로젝트의 파일 소유권을 조회하거나 수정할 개별 파일을 배정받습니다. 수정 전에 claim을 호출하고 충돌하면 기존 담당자에게 인계하세요. 폴더·프로젝트 밖 경로는 허용하지 않습니다. 소유권은 실행 종료 후 해제되며 OS 실행 권한을 추가하지 않습니다.',inputSchema:{type:'object',properties:{action:{type:'string',enum:['list','claim']},files:{type:'array',items:{type:'string'},minItems:1,maxItems:100}},required:['action'],additionalProperties:false}},
   {type:'function',name:'draft_delete',description:'스킬 또는 현재 대화의 루틴 삭제를 검토 요청합니다. catalog로 대상을 확인하세요. 이 도구는 삭제하지 않으며 사용자가 검토 화면에서 삭제해야 적용됩니다.',inputSchema:{type:'object',properties:{kind:{type:'string',enum:['skill','routine']},targetId:{type:'string'}},required:['kind','targetId'],additionalProperties:false}},
@@ -16,6 +17,9 @@ const workspaceTools=[messageTool,
   {type:'function',name:'draft_skill',description:'사용자가 요청한 스킬 생성·수정 초안을 만듭니다. 기존 스킬 수정은 workspace_catalog로 ID를 확인하고 targetId를 지정하세요. 사용자 검토 후 저장되며 자동 적용하지 않습니다. 조건·입력·절차·검증·반환 형식·승인 경계를 포함하세요.',inputSchema:{type:'object',properties:{targetId:{type:'string'},name:{type:'string'},description:{type:'string'},instructions:{type:'string'}},required:['name','instructions'],additionalProperties:false}},
   {type:'function',name:'draft_routine',description:'현재 대화의 예약 작업 생성·수정 초안입니다. 수정은 workspace_catalog로 ID를 확인하고 targetId를 지정하세요. 사용자 검토 후 저장되며 자동으로 예약을 켜지 않습니다. 주간 일정은 weekly의 weekdays(월=0~일=6), 월간 일정은 monthly의 day(1~31 또는 last=말일), 각각 time(HH:MM), timeZone(IANA)를 지정하고 nextAt은 생략하세요. 없는 날짜·DST 시각은 건너뛰며 중복 시각은 첫 번째만 실행합니다. 주간·월간·고정 간격 중 하나만 사용하며 다른 달력 설정은 null로 해제하세요. 일회·간격은 weekly:null, monthly:null, nextAt(UTC Unix 초), intervalSeconds(0 또는 최소 300초)입니다. 공휴일 요청을 임의 대체하지 마세요.',inputSchema:{type:'object',properties:{targetId:{type:'string'},title:{type:'string'},instructions:{type:'string'},intervalSeconds:{type:'integer'},nextAt:{type:'number'},weekly:{anyOf:[{type:'null'},{type:'object',properties:{weekdays:{type:'array',minItems:1,maxItems:7,items:{type:'integer',minimum:0,maximum:6}},time:{type:'string'},timeZone:{type:'string'}},required:['weekdays','time','timeZone'],additionalProperties:false}]},monthly:{anyOf:[{type:'null'},{type:'object',properties:{day:{anyOf:[{type:'integer',minimum:1,maximum:31},{type:'string',enum:['last']}]},time:{type:'string'},timeZone:{type:'string'}},required:['day','time','timeZone'],additionalProperties:false}]}},required:['title','instructions'],additionalProperties:false}}
 ];
+const routineTool=workspaceTools.find(tool=>tool.name==='draft_routine');
+for(const mode of ['weekly','monthly'])routineTool.inputSchema.properties[mode].anyOf[1].properties.excludeDates={type:'array',maxItems:366,uniqueItems:true,items:{type:'string',pattern:'^\\d{4}-\\d{2}-\\d{2}$'}};
+routineTool.description+=' weekly/monthly의 excludeDates에 YYYY-MM-DD 날짜를 최대 366개 지정하면 해당 시간대의 예약 실행에서 제외합니다. 국가별 공휴일을 자동 추정하지 마세요. 지금 실행은 제외 날짜와 별개입니다.';
 const toolSignature=crypto.createHash('sha256').update(JSON.stringify(workspaceTools)).digest('hex');
 
 function validQuestions(questions,allowMultiple=false) {
@@ -44,6 +48,10 @@ class WorkspaceRuntime {
 
   async server() {
     if(this.closed)throw new Error('실행 엔진이 종료되었습니다.');
+    if(this.connection&&this.invalidated.has(this.connection)){
+      await this.connection.close();
+      if(this.closed)throw new Error('실행 엔진이 종료되었습니다.');
+    }
     if(!this.connecting){
       const server=this.createServer({executable:this.resolveExecutable(),cwd:this.home,experimental:true});
       this.connection=server;
@@ -78,6 +86,11 @@ class WorkspaceRuntime {
 
   executions() {
     return [...this.contexts.values()].map(context=>({conversationId:context.conversation.id,agentId:context.agent.id,status:context.phase||'idle'}));
+  }
+
+  assertAgentIdle(agentId) {
+    if(typeof agentId!=='string'||!agentId)throw new Error('삭제할 에이전트를 선택해주세요.');
+    if([...this.contexts.values()].some(context=>context.conversation.members.includes(agentId)&&(context.turnId||context.starting||context.finishing||['starting','running','waiting','stopping','stop_failed'].includes(context.phase))))throw new Error('연결된 대화의 실행과 중단 처리가 끝난 뒤 삭제해주세요.');
   }
 
   interrupt(context) {
@@ -333,10 +346,11 @@ class WorkspaceRuntime {
       if(!item){item={id:'tool:'+context.threadId+':'+source.id,body:'',status:'running',kind:'tool'};context.items.set(source.id,item);}
       if(completed){clearTimeout(item.timer);item.timer=null;}
       const title=toolTypes[source.type],description=source.command||source.query||(source.server?source.server+' · '+source.tool:source.tool||'');
-      const files=(source.changes||[]).map(change=>({path:change.path,kind:typeof change.kind==='string'?change.kind:change.kind?.type||'update'}));
+      const fileChanges=(source.changes||[]).flatMap(change=>change.kind?.type==='update'&&change.kind.move_path?[{...change,kind:'delete',diff:''},{...change,path:change.kind.move_path,kind:'add'}]:[change]);
+      const files=fileChanges.map(change=>({path:change.path,kind:typeof change.kind==='string'?change.kind:change.kind?.type||'update'}));
       if(!completed&&['commandExecution','fileChange'].includes(source.type)){
-        let remaining=100000;const changes=(source.changes||[]).slice(0,100).map(change=>{const diff=typeof change.diff==='string'?change.diff:'';const shown=diff.slice(0,remaining);remaining-=shown.length;return {path:String(change.path||'').slice(0,5000),kind:typeof change.kind==='string'?change.kind:change.kind?.type||'update',diff:shown,truncated:shown.length<diff.length};});
-        item.approvalPreview={command:typeof source.command==='string'?source.command.slice(0,100000):null,cwd:source.cwd,changes,truncated:(source.changes||[]).length>100};
+        let remaining=100000;const changes=fileChanges.slice(0,100).map(change=>{const diff=typeof change.diff==='string'?change.diff:'';const shown=diff.slice(0,remaining);remaining-=shown.length;return {path:String(change.path||'').slice(0,5000),kind:typeof change.kind==='string'?change.kind:change.kind?.type||'update',diff:shown,truncated:shown.length<diff.length};});
+        item.approvalPreview={command:typeof source.command==='string'?source.command.slice(0,100000):null,cwd:source.cwd,changes,truncated:fileChanges.length>100||fileChanges.some(change=>typeof change.path!=='string'||change.path.length>5000)};
       }
       item.details={type:source.type,title,description:typeof description==='string'?description.slice(0,12000):JSON.stringify(description).slice(0,12000),files};
       item.status=completed?(['failed','declined'].includes(source.status)||source.success===false?'failed':'completed'):'running';
@@ -349,10 +363,12 @@ class WorkspaceRuntime {
       if(source.type==='dynamicToolCall'&&source.tool==='ask_user')item.body=completed?'질문 요청이 처리됐습니다. 답변 기록을 확인하세요.':'사용자 답변을 기다리는 중입니다.';
       if(source.type==='fileChange')item.body=files.map(file=>file.kind+' · '+file.path).join('\n');
       this.saveItem(context,item).catch(()=>{});
-      if(completed&&source.type==='fileChange'){
+      if(completed&&source.type==='fileChange'&&source.status!=='declined'){
         if(files.length)this.checkFiles(context,source.id,files);
-        const write=this.captureFiles(context,source.id,files).catch(error=>this.publish({type:'workspace.error',message:error.message}));
-        this.artifactWrites.add(write);write.finally(()=>this.artifactWrites.delete(write));
+        if(source.status==='completed'){
+          const write=this.captureFiles(context,source.id,files).catch(error=>this.publish({type:'workspace.error',message:error.message}));
+          this.artifactWrites.add(write);write.finally(()=>this.artifactWrites.delete(write));
+        }
       }
       return;
     }
@@ -463,10 +479,12 @@ class WorkspaceRuntime {
     if(request.method==='item/tool/call'){
       let result,success=true;
       try{
-        if(['project_files','project_memory','workspace_catalog','workspace_history','draft_skill','draft_routine','draft_delete'].includes(request.params.tool)){
+        if(['workspace_documents','project_files','project_memory','workspace_catalog','workspace_history','draft_skill','draft_routine','draft_delete'].includes(request.params.tool)){
           if((context.workspaceCalls||0)>=20)throw new Error('현재 턴의 작업실 도구 한도에 도달했습니다.');
           context.workspaceCalls=(context.workspaceCalls||0)+1;
-          if(request.params.tool==='project_files'){
+          if(request.params.tool==='workspace_documents'){
+            result=await this.backend.request('workspace.runtime.document',{conversationId:context.conversation.id,agentId:context.agent.id,rootId:context.rootId,operationId:request.params.callId,arguments:request.params.arguments});
+          }else if(request.params.tool==='project_files'){
             const action=request.params.arguments?.action;
             if(!['list','claim'].includes(action))throw new Error('지원하지 않는 파일 소유권 동작입니다.');
             result=await this.backend.request('workspace.runtime.files.'+action,{conversationId:context.conversation.id,agentId:context.agent.id,expectedProjectRoot:context.agent.projectRoot,messageId:[...context.messages].at(-1),files:request.params.arguments.files});
@@ -527,6 +545,7 @@ class WorkspaceRuntime {
   resolveApproval(id,{approved,answers,permissions,scope,action,content}={}) {
     const pending=this.approvals.get(id);if(!pending)throw new Error('만료되었거나 이미 처리한 승인입니다.');
     if(pending.context.cancelRequested)throw new Error('중단을 요청한 작업에는 승인할 수 없습니다.');
+    if(pending.request.method==='item/fileChange/requestApproval'&&approved===true&&!pending.ownershipChecked)return this.approveOwnedFiles(id,pending);
     if(pending.request.method==='mcpServer/elicitation/request'){
       if(!['accept','decline','cancel'].includes(action))throw new Error('외부 도구 요청의 응답을 선택해주세요.');
       let value=null;
@@ -568,6 +587,19 @@ class WorkspaceRuntime {
     }
     this.approvals.delete(id);this.publish({type:'workspace.approval.resolved',id});this.approvalState(pending.context);
     return {};
+  }
+
+  async approveOwnedFiles(id,pending) {
+    if(pending.checkingOwnership)throw new Error('파일 소유권을 확인 중입니다.');
+    const preview=pending.request.params.preview;
+    if(!preview?.changes?.length||preview.truncated)throw new Error('변경 파일 전체를 확인할 수 없어 승인할 수 없습니다.');
+    pending.checkingOwnership=true;
+    try{
+      await this.backend.request('workspace.runtime.files.check',{conversationId:pending.context.conversation.id,agentId:pending.context.agent.id,expectedProjectRoot:pending.context.agent.projectRoot,messageIds:[...pending.context.messages],files:preview.changes.map(change=>change.path)});
+      if(this.approvals.get(id)!==pending||pending.server!==this.connection||!pending.server.ready||this.invalidated.has(pending.server)||pending.context.finishing)throw new Error('파일 소유권 확인 중 실행 요청이 만료됐습니다.');
+      pending.ownershipChecked=true;
+      return this.resolveApproval(id,{approved:true});
+    }finally{delete pending.ownershipChecked;delete pending.checkingOwnership;}
   }
 
   async stop(conversationId) {

@@ -26,6 +26,8 @@
   const monthDay=field('month-day','매월 실행일','select');for(const value of [...Array.from({length:31},(_,index)=>String(index+1)),'last']){const option=node('option','',value==='last'?'말일':value+'일');option.value=value;monthDay.append(option);}
   const clock=field('clock','실행 시각');clock.type='time';clock.value='09:00';
   const zone=field('zone','시간대 · 예: Asia/Seoul');zone.maxLength=100;
+  const exclude=field('exclude-dates','제외 날짜 · YYYY-MM-DD, 줄바꿈 또는 쉼표로 구분','textarea');exclude.rows=3;exclude.maxLength=4400;
+  const excludeHelp=node('p','field-help','휴일·휴무일을 최대 366개 지정할 수 있습니다. 위 시간대의 날짜로 예약만 건너뛰며, 지금 실행은 제외하지 않습니다. 국가별 공휴일을 자동으로 추가하지 않습니다.');form.append(excludeHelp);
   const weeklyHelp=node('p','field-help','선택한 시간대의 시각을 따릅니다. 서머타임으로 없는 시각은 건너뛰고, 두 번 나타나는 시각은 처음 한 번만 실행합니다.');form.append(weeklyHelp);
   const enabledLabel=node('label','check-row'),enabled=node('input');enabled.type='checkbox';enabled.id='routine-enabled';enabledLabel.append(enabled,document.createTextNode('예약 실행 켜기'));form.append(enabledLabel);
   for(const key of ['title','conversation','instructions','next'])fields[key].required=true;
@@ -35,6 +37,7 @@
   function renderSkills(selected=[]){const owner=snapshot.conversations.find(chat=>chat.id===fields.conversation.value)?.resultOwnerId;skillChoices.replaceChildren(node('legend','','사용할 스킬 · 선택 사항, 최대 3개'));for(const skill of skills.filter(skill=>skill.enabledAgentIds.includes(owner)||selected.includes(skill.id))){const label=node('label','check-row'),input=node('input');input.type='checkbox';input.value=skill.id;input.checked=selected.includes(skill.id);label.append(input,document.createTextNode(skill.name+(skill.enabledAgentIds.includes(owner)?'':' · 사용 설정 필요')));skillChoices.append(label);}if(!skillChoices.querySelector('input'))skillChoices.append(node('p','muted','담당자에게 켜진 스킬이 없습니다. 스킬 라이브러리에서 설정하세요.'));}
   fields.conversation.onchange=()=>renderSkills();
   function syncMode(){const weekly=mode.value==='weekly',monthly=mode.value==='monthly',calendar=weekly||monthly;interval.parentElement.hidden=mode.value!=='interval';interval.required=mode.value==='interval';next.parentElement.hidden=calendar;next.required=!calendar;timezone.hidden=calendar;week.hidden=!weekly;monthDay.parentElement.hidden=!monthly;weeklyHelp.hidden=!calendar;weeklyHelp.textContent=(monthly?'없는 날짜는 건너뜁니다. 말일은 해당 달의 마지막 날입니다. ':'')+'선택한 시간대의 시각을 따릅니다. 서머타임으로 없는 시각은 건너뛰고, 두 번 나타나는 시각은 처음 한 번만 실행합니다.';for(const input of [clock,zone]){input.parentElement.hidden=!calendar;input.required=calendar;}}mode.onchange=syncMode;
+  mode.addEventListener('change',()=>{exclude.parentElement.hidden=excludeHelp.hidden=!['weekly','monthly'].includes(mode.value);});
   function schedule(routine){return routine.monthly?'매월 '+(routine.monthly.day==='last'?'말일':routine.monthly.day+'일')+' '+routine.monthly.time+' · '+routine.monthly.timeZone:routine.weekly?routine.weekly.weekdays.map(day=>dayNames[day]).join('·')+' '+routine.weekly.time+' · '+routine.weekly.timeZone:routine.intervalSeconds?'매 '+routine.intervalSeconds/60+'분':'한 번';}
   function date(value,timeZone){return new Date(value*1000).toLocaleString('ko-KR',{year:'numeric',month:'short',day:'numeric',hour:'2-digit',minute:'2-digit',...(timeZone?{timeZone,timeZoneName:'short'}:{})});}
   function localDate(value){const time=new Date(value*1000);return new Date(time-time.getTimezoneOffset()*60000).toISOString().slice(0,16);}
@@ -55,6 +58,7 @@
       copy.append(node('strong','',routine.title),node('small','',(owner?.name||'에이전트')+' · '+(chat?.title||'대화')));
       top.append(copy,node('span','muted',routine.enabled?'예약 켜짐':'일시정지'));section.append(top);
       section.append(node('p','detail-path',schedule(routine)+' · '+(routine.enabled?'다음 '+date(routine.nextAt,routine.monthly?.timeZone||routine.weekly?.timeZone):'예약 실행 안 함')));
+      const exclusions=(routine.weekly||routine.monthly)?.excludeDates;if(exclusions?.length)section.append(node('p','muted','제외 날짜 · '+exclusions.length+'일'));
       if(routine.skillIds?.length)section.append(node('p','muted','스킬 · '+routine.skillIds.map(id=>skills.find(skill=>skill.id===id)?.name||'삭제된 스킬').join(', ')));
       const controls=node('div','detail-actions');controls.append(
         action(routine.enabled?'일시정지':'예약 켜기',()=>api('workspace.routine.save',{id:routine.id,enabled:!routine.enabled})),
@@ -75,6 +79,7 @@
     if(routine)fields.conversation.value=routine.conversationId;fields.conversation.disabled=!!routine;renderSkills(routine?.skillIds||[]);
     mode.value=routine?.monthly?'monthly':routine?.weekly?'weekly':routine?.intervalSeconds?'interval':'once';monthDay.value=String(routine?.monthly?.day||1);interval.value=String((routine?.intervalSeconds||3600)/60);next.value=localDate(routine?.nextAt||Date.now()/1000+300);enabled.checked=routine?.enabled||false;
     for(const input of week.querySelectorAll('input'))input.checked=(routine?.weekly?.weekdays||[0,1,2,3,4]).includes(Number(input.value));clock.value=routine?.monthly?.time||routine?.weekly?.time||'09:00';zone.value=routine?.monthly?.timeZone||routine?.weekly?.timeZone||Intl.DateTimeFormat().resolvedOptions().timeZone;syncMode();
+    exclude.value=(routine?.weekly?.excludeDates||routine?.monthly?.excludeDates||[]).join('\n');exclude.parentElement.hidden=excludeHelp.hidden=!['weekly','monthly'].includes(mode.value);
     form.hidden=false;list.hidden=true;fields.title.focus();
   }
   form.onsubmit=async event=>{
@@ -82,6 +87,7 @@
     try{const params={id:editing?.id,title:fields.title.value,conversationId:fields.conversation.value,instructions:instructions.value,enabled:enabled.checked,skillIds:[...skillChoices.querySelectorAll('input:checked')].map(input=>input.value),intervalSeconds:mode.value==='interval'?Number(interval.value)*60:0};
       params.weekly=mode.value==='weekly'?{weekdays:[...week.querySelectorAll('input:checked')].map(input=>Number(input.value)),time:clock.value,timeZone:zone.value.trim()}:null;
       params.monthly=mode.value==='monthly'?{day:monthDay.value==='last'?'last':Number(monthDay.value),time:clock.value,timeZone:zone.value.trim()}:null;
+      const dates=exclude.value.trim()?exclude.value.trim().split(/[\s,]+/):[];for(const calendar of [params.weekly,params.monthly])if(calendar&&dates.length)calendar.excludeDates=dates;
       if(!['weekly','monthly'].includes(mode.value)&&(!editing||next.value!==localDate(editing.nextAt)))params.nextAt=new Date(next.value).getTime()/1000;
       await api('workspace.routine.save',params);form.hidden=true;list.hidden=false;await load();
     }catch(reason){error.textContent=reason.message;}finally{save.disabled=false;}

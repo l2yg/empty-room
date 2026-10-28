@@ -79,3 +79,13 @@ class WorkspaceOwnershipTests(unittest.TestCase):
         for params in (self.scope(files=["unowned.py"]), self.scope(self.b, files=["src/a.py"]), self.scope(files=[str(Path(self.directory.name).parent / "outside.py")])):
             with self.assertRaises(ValueError):
                 self.w.ownership.check(params)
+
+    def test_preapproval_checks_require_current_delivery_and_current_message_ownership(self):
+        self.w.ownership.claim(self.scope(files=["owned.py"]))
+        self.assertTrue(self.w.ownership.check(self.scope(files=["owned.py"], messageIds=[self.message["id"]]))["allowed"])
+        newer = self.w.message_send({"conversationId": self.chat["id"], "targets": [self.a["id"]], "body": "새 작업", "clientOperationId": "new-task"})
+        with self.assertRaises(ValueError):
+            self.w.ownership.check(self.scope(files=["owned.py"], messageIds=[newer["id"]]))
+        self.w.cancel_messages(self.chat["id"])
+        with self.assertRaisesRegex(ValueError, "중단"):
+            self.w.ownership.check(self.scope(files=["owned.py"], messageIds=[self.message["id"]]))

@@ -3,14 +3,26 @@ import calendar
 import math
 import time
 import uuid
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+
+def excluded_dates(value):
+    if not isinstance(value, list) or len(value) > 366 or any(not isinstance(item, str) for item in value) or len(set(value)) != len(value):
+        raise ValueError("제외 날짜는 중복 없이 최대 366개 지정해주세요.")
+    for item in value:
+        try:
+            if len(item) != 10 or date.fromisoformat(item).isoformat() != item:
+                raise ValueError()
+        except ValueError:
+            raise ValueError("제외 날짜는 실제 날짜의 YYYY-MM-DD 형식으로 입력해주세요.") from None
+    return sorted(value)
 
 
 def weekly_schedule(value):
     if value is None:
         return None
-    if not isinstance(value, dict) or set(value) != {"weekdays", "time", "timeZone"}:
+    if not isinstance(value, dict) or not {"weekdays", "time", "timeZone"} <= set(value) or set(value) - {"weekdays", "time", "timeZone", "excludeDates"}:
         raise ValueError("주간 일정의 요일·시각·시간대를 확인해주세요.")
     days, clock, zone = value["weekdays"], value["time"], value["timeZone"]
     if not isinstance(days, list) or not 1 <= len(days) <= 7 or any(type(day) is not int or not 0 <= day <= 6 for day in days) or len(set(days)) != len(days):
@@ -23,26 +35,28 @@ def weekly_schedule(value):
         ZoneInfo(zone)
     except (ValueError, ZoneInfoNotFoundError):
         raise ValueError("사용할 수 없는 시간대입니다.") from None
-    return {"weekdays": sorted(days), "time": clock, "timeZone": zone}
+    excluded = excluded_dates(value.get("excludeDates", []))
+    return {"weekdays": sorted(days), "time": clock, "timeZone": zone, **({"excludeDates": excluded} if excluded else {})}
 
 
 def monthly_schedule(value):
     if value is None:
         return None
-    if not isinstance(value, dict) or set(value) != {"day", "time", "timeZone"}:
+    if not isinstance(value, dict) or not {"day", "time", "timeZone"} <= set(value) or set(value) - {"day", "time", "timeZone", "excludeDates"}:
         raise ValueError("월간 일정의 날짜·시각·시간대를 확인해주세요.")
     day = value["day"]
     if day != "last" and (type(day) is not int or not 1 <= day <= 31):
         raise ValueError("매월 날짜는 1~31 또는 last여야 합니다.")
-    clock = weekly_schedule({"weekdays": [0], "time": value["time"], "timeZone": value["timeZone"]})
-    return {"day": day, "time": clock["time"], "timeZone": clock["timeZone"]}
+    clock = weekly_schedule({"weekdays": [0], "time": value["time"], "timeZone": value["timeZone"], "excludeDates": value.get("excludeDates", [])})
+    return {"day": day, "time": clock["time"], "timeZone": clock["timeZone"], **({"excludeDates": clock["excludeDates"]} if clock.get("excludeDates") else {})}
 
 
 def next_monthly(schedule, after):
     zone = ZoneInfo(schedule["timeZone"])
     first = datetime.fromtimestamp(after, zone)
     hour, minute = map(int, schedule["time"].split(":"))
-    for offset in range(25):
+    excluded = set(schedule.get("excludeDates", []))
+    for offset in range(25 + len(excluded) * 2):
         year, month = divmod(first.year * 12 + first.month - 1 + offset, 12)
         month += 1
         last = calendar.monthrange(year, month)[1]
@@ -50,6 +64,8 @@ def next_monthly(schedule, after):
         if day > last:
             continue
         local = datetime(year, month, day, hour, minute, tzinfo=zone, fold=0)
+        if local.date().isoformat() in excluded:
+            continue
         timestamp = local.timestamp()
         if timestamp > after and datetime.fromtimestamp(timestamp, zone).replace(tzinfo=None) == local.replace(tzinfo=None):
             return timestamp
@@ -60,9 +76,10 @@ def next_weekly(schedule, after):
     zone = ZoneInfo(schedule["timeZone"])
     first = datetime.fromtimestamp(after, zone).date()
     hour, minute = map(int, schedule["time"].split(":"))
-    for offset in range(15):
+    excluded = set(schedule.get("excludeDates", []))
+    for offset in range(15 + len(excluded) * 7):
         day = first + timedelta(days=offset)
-        if day.weekday() not in schedule["weekdays"]:
+        if day.weekday() not in schedule["weekdays"] or day.isoformat() in excluded:
             continue
         local = datetime(day.year, day.month, day.day, hour, minute, tzinfo=zone, fold=0)
         timestamp = local.timestamp()
@@ -148,7 +165,7 @@ class WorkspaceRoutines:
         self.changed.set()
         return item
 
-    def run(self, identity, operation, now=None, scheduled=False):
+    def run(self, identity, operation, now=None, scheduled=False, scheduled_at=None):
         now = time.time() if now is None else now
         w = self.workspace
         routine = w.get("routine", identity)
@@ -159,7 +176,12 @@ class WorkspaceRoutines:
             return previous
         run = {"id": run_id, "routineId": identity, "createdAt": now, "status": "dispatching", "scheduled": scheduled}
         active = any(routine["agentId"] in item.get("targets", []) and item["status"] in {"queued", "accepted", "running", "waiting"} for item in w.all("message"))
-        if active:
+        schedule = routine.get("weekly") or routine.get("monthly")
+        excluded = schedule.get("excludeDates", []) if schedule else []
+        dates = [datetime.fromtimestamp(stamp, ZoneInfo(schedule["timeZone"])).date().isoformat() for stamp in (now, scheduled_at if scheduled_at is not None else now)] if excluded else []
+        if scheduled and any(day in excluded for day in dates):
+            run.update(status="skipped", error="일정의 시간대에서 제외한 날짜이므로 이번 예약을 건너뛰었습니다.")
+        elif active:
             if not scheduled:
                 raise ValueError("담당 에이전트가 작업 중입니다. 완료 후 실행해주세요.")
             run.update(status="skipped", error="담당 에이전트가 작업 중이어서 이번 예약을 건너뛰었습니다.")
@@ -196,7 +218,7 @@ class WorkspaceRoutines:
             with self.workspace.db:
                 self.workspace.put("routine", routine)
             self.workspace.publish("routine", routine)
-            self.run(routine["id"], "scheduled:" + str(slot), now, scheduled=True)
+            self.run(routine["id"], "scheduled:" + str(slot), now, scheduled=True, scheduled_at=slot)
 
     async def loop(self):
         while True:

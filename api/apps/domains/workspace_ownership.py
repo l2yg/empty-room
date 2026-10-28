@@ -39,6 +39,15 @@ class WorkspaceOwnership:
         if not isinstance(values, list) or not values or len(values) > 100:
             raise ValueError("변경 파일 목록을 확인해주세요.")
         owners = {item["path"].casefold(): item for item in self.list(params)}
+        active_ids = params.get("messageIds")
+        if active_ids is not None:
+            if not isinstance(active_ids, list) or not active_ids or any(not isinstance(identity, str) for identity in active_ids):
+                raise ValueError("진행 중인 담당 작업을 확인해주세요.")
+            for identity in active_ids:
+                message = self.workspace.get("message", identity)
+                delivery = message.get("deliveries", {}).get(agent["id"], {})
+                if message["conversationId"] != conversation["id"] or message.get("cancelledAt") or delivery.get("status") not in {"accepted", "running", "waiting"}:
+                    raise ValueError("중단되었거나 종료한 작업에는 파일 변경을 승인할 수 없습니다.")
         for value in values:
             if not isinstance(value, str):
                 raise ValueError("변경 파일 경로를 확인해주세요.")
@@ -52,6 +61,8 @@ class WorkspaceOwnership:
             owner = owners.get(canonical.casefold())
             if not owner or (owner["conversationId"], owner["agentId"]) != (conversation["id"], agent["id"]):
                 raise ValueError("미배정 또는 다른 실행 소유 파일 변경을 감지했습니다: " + canonical)
+            if active_ids is not None and owner["messageId"] not in active_ids:
+                raise ValueError("현재 작업에 배정되지 않은 파일입니다: " + canonical)
         return {"allowed": True}
 
     def claim(self, params):

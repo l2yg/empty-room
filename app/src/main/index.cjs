@@ -10,6 +10,7 @@ const { ChatAttachments } = require('./chat-attachments.cjs');
 const { TerminalOrchestrator } = require('./terminal-orchestrator.cjs');
 const { WorkspaceRuntime } = require('./workspace-runtime.cjs');
 const { registerProjectFiles } = require('./workspace-files.cjs');
+const { exportTemplate } = require('./workspace-template-export.cjs');
 const { EmbeddedBrowsers, prepareBrowserProcess, openBrowserWindow } = require('./embedded-browser.cjs');
 
 const browserProcess = process.argv.includes('--room-browser');
@@ -106,6 +107,8 @@ app.whenReady().then(async () => {
     if (['run.start', 'run.message', 'workspace.message.send'].includes(method)) params = { ...params, attachments: chatAttachments.resolve(params?.attachments) };
     await starting;
     if (startupError) throw new Error(startupError);
+    if(method==='workspace.agent.delete')workspaceRuntime.assertAgentIdle(params?.id);
+    if(method==='workspace.template.download')return exportTemplate({backend,showSaveDialog:options=>nativeDialog(event,parent=>dialog.showSaveDialog(parent,options)),writeFile:fs.promises.writeFile},params?.id);
     if(method==='workspace.provider.status')return workspaceRuntime.status();
     if(method==='workspace.provider.models')return workspaceRuntime.models();
     if(method==='workspace.mcp.list')return workspaceRuntime.mcpServers(params);

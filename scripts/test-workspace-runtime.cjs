@@ -38,6 +38,38 @@ function fixture() {
 const message=(id,targets=['research'])=>({id,conversationId:'chat',senderId:'user',body:'자료 조사',targets});
 const settle=()=>new Promise(resolve=>setImmediate(resolve));
 
+test('routine draft tools expose bounded calendar exclusions in both schedule modes',async()=>{
+  const f=fixture();await f.runtime.execute(message('calendar-tools'));
+  const tool=f.calls.find(call=>call.method==='thread/start').params.dynamicTools.find(tool=>tool.name==='draft_routine');
+  for(const mode of ['weekly','monthly']){
+    const exclusions=tool.inputSchema.properties[mode].anyOf[1].properties.excludeDates;
+    assert.equal(exclusions.maxItems,366);assert.equal(exclusions.uniqueItems,true);assert.equal(new RegExp(exclusions.items.pattern).test('2026-12-31'),true);
+  }
+  await f.runtime.close();
+});
+
+test('agent deletion waits for related execution interruption and final cleanup',async()=>{
+  const f=fixture();await f.runtime.execute(message('delete-boundary'));
+  assert.throws(()=>f.runtime.assertAgentIdle('research'),/끝난 뒤/);
+  assert.throws(()=>f.runtime.assertAgentIdle('review'),/끝난 뒤/);
+  assert.doesNotThrow(()=>f.runtime.assertAgentIdle('unrelated'));
+  await f.runtime.stop('chat');assert.throws(()=>f.runtime.assertAgentIdle('research'),/끝난 뒤/);
+  f.server.emit('notification',{method:'turn/completed',params:{threadId:'thread-1',turn:{id:'turn-1',status:'interrupted'}}});await settle();await settle();
+  assert.doesNotThrow(()=>f.runtime.assertAgentIdle('research'));await f.runtime.close();
+});
+
+test('document tools bind conversation and author to the active execution',async()=>{
+  const f=fixture();await f.runtime.execute(message('documents'));
+  const tools=f.calls.find(call=>call.method==='thread/start').params.dynamicTools;
+  assert.ok(tools.some(tool=>tool.name==='workspace_documents'));
+  const argumentsValue={action:'search',query:'결정'};
+  await f.runtime.serverRequest({id:'docs',method:'item/tool/call',params:{threadId:'thread-1',callId:'doc-call',tool:'workspace_documents',arguments:argumentsValue}});
+  const call=f.writes.find(call=>call.method==='workspace.runtime.document');
+  assert.deepEqual(call.params,{conversationId:'chat',agentId:'research',rootId:'documents',operationId:'doc-call',arguments:argumentsValue});
+  assert.equal(f.responses.at(-1).result.success,true);
+  await f.runtime.close();
+});
+
 test('app question tools return structured answers while tool history never echoes private values',async()=>{
   const f=fixture();await f.runtime.execute(message('ask'));
   await f.runtime.serverRequest({id:'ask-call',method:'item/tool/call',params:{threadId:'thread-1',callId:'ask',tool:'ask_user',arguments:{questions:[{id:'q',question:'비공개 질문',isSecret:true}]}}});
@@ -342,6 +374,51 @@ test('connection loss during memory recall never submits an old thread to a repl
   await f.runtime.close();
 });
 
+test('lost execution connection expires approvals and explicit retry resumes the saved thread once',async()=>{
+  const f=fixture();await f.runtime.execute(message('lost'));
+  await f.runtime.serverRequest({id:'approval-before-loss',method:'item/commandExecution/requestApproval',params:{threadId:'thread-1',turnId:'turn-1'}});
+  const approval=f.runtime.pendingApprovals()[0].id;
+  const replacement=new f.server.constructor();f.runtime.createServer=()=>replacement;
+  f.server.emit('failure',new Error('실행 응답 유실'));await settle();await settle();
+  assert.equal(f.runtime.pendingApprovals().length,0);
+  assert.throws(()=>f.runtime.resolveApproval(approval,{approved:true}),/만료/);
+  assert.equal(f.calls.filter(call=>call.method==='turn/start').length,1);
+  await f.runtime.execute(message('explicit-retry'));
+  assert.equal(f.calls.filter(call=>call.method==='thread/start').length,1);
+  assert.equal(f.calls.filter(call=>call.method==='thread/resume').length,1);
+  const starts=f.calls.filter(call=>call.method==='turn/start');
+  assert.deepEqual(starts.map(call=>call.params.clientUserMessageId),['lost','explicit-retry']);
+  f.server.emit('notification',{method:'turn/completed',params:{threadId:'thread-1',turn:{id:'turn-1',status:'completed'}}});
+  assert.equal(f.runtime.contexts.get('chat:research').turnId,'turn-2');
+  await f.runtime.close();
+});
+
+test('replacement execution waits for retired provider cleanup before starting',async()=>{
+  const f=fixture();await f.runtime.execute(message('retired'));
+  let release;const cleanup=new Promise(resolve=>{release=resolve;});
+  f.server.close=async()=>{f.server.ready=false;await cleanup;};
+  const replacement=new f.server.constructor();f.runtime.createServer=()=>replacement;
+  f.server.emit('failure',new Error('transport lost'));await settle();
+  const retry=f.runtime.execute(message('cleanup-retry'));await settle();
+  assert.equal(f.runtime.connection,f.server);
+  assert.equal(f.calls.filter(call=>call.method==='turn/start').length,1);
+  release();await retry;
+  assert.equal(f.runtime.connection,replacement);
+  assert.equal(f.calls.filter(call=>call.method==='turn/start').length,2);
+  await f.runtime.close();
+});
+
+test('expired subscription never submits work and a later signed-in retry can start it',async()=>{
+  const f=fixture(),request=f.server.request.bind(f.server);let signedIn=false;
+  f.server.request=async(method,params)=>method==='account/read'&&!signedIn?{account:null}:request(method,params);
+  await f.runtime.execute(message('expired-auth'));
+  assert.equal(f.calls.some(call=>call.method==='turn/start'),false);
+  assert.ok(f.writes.some(call=>call.method==='workspace.runtime.delivery'&&call.params.id==='expired-auth'&&call.params.status==='failed'&&/로그인/.test(call.params.error)));
+  signedIn=true;await f.runtime.execute(message('after-login'));
+  assert.deepEqual(f.calls.filter(call=>call.method==='turn/start').map(call=>call.params.clientUserMessageId),['after-login']);
+  await f.runtime.close();
+});
+
 test('result delivery failures persist an error and release execution state',async()=>{
   const f=fixture(),request=f.runtime.backend.request.bind(f.runtime.backend);
   f.runtime.backend.request=async(method,params)=>{if(method==='workspace.runtime.handoff')throw new Error('대화가 보관됐습니다.');return request(method,params);};
@@ -509,6 +586,56 @@ test('approval previews use matching tool items, cap diffs and remain immutable 
   pending.params.preview.changes[0].path='mutated';assert.equal(f.runtime.pendingApprovals()[0].params.preview.changes[0].path,'a.py');
   f.server.emit('notification',{method:'serverRequest/resolved',params:{threadId:'thread-1',requestId:'file-approval'}});
   assert.equal(f.runtime.pendingApprovals().length,0);assert.throws(()=>f.runtime.resolveApproval(pending.id,{approved:true}),/만료/);await f.runtime.close();
+});
+
+test('file approval checks current ownership before sending acceptance and failed checks grant nothing',async()=>{
+  const f=fixture();await f.runtime.execute(message('owned-edit'));
+  f.server.emit('notification',{method:'item/started',params:{threadId:'thread-1',item:{id:'patch',type:'fileChange',changes:[{path:'src/a.py',kind:'update',diff:'change'}]}}});
+  await f.runtime.serverRequest({id:'owned-file',method:'item/fileChange/requestApproval',params:{threadId:'thread-1',turnId:'turn-1',itemId:'patch'}});
+  const id=f.runtime.pendingApprovals()[0].id,request=f.runtime.backend.request.bind(f.runtime.backend);
+  f.runtime.backend.request=async(method,params)=>{if(method==='workspace.runtime.files.check')throw new Error('다른 실행 소유 파일');return request(method,params);};
+  await assert.rejects(f.runtime.resolveApproval(id,{approved:true}),/소유/);
+  assert.equal(f.responses.length,0);assert.equal(f.runtime.pendingApprovals().length,1);
+  f.runtime.backend.request=request;
+  await f.runtime.resolveApproval(id,{approved:true});
+  assert.deepEqual(f.writes.find(call=>call.method==='workspace.runtime.files.check').params,{conversationId:'chat',agentId:'research',expectedProjectRoot:'C:/work',messageIds:['owned-edit'],files:['src/a.py']});
+  assert.deepEqual(f.responses.at(-1),{id:'owned-file',result:{decision:'accept'}});
+  await f.runtime.close();
+});
+
+test('declined or failed patches never register proposed paths as written artifacts',async()=>{
+  const f=fixture(),captured=[];f.runtime.registerArtifact=async(_agent,files)=>{captured.push(...files);return [];};
+  await f.runtime.execute(message('no-write'));
+  for(const status of ['declined','failed'])f.server.emit('notification',{method:'item/completed',params:{threadId:'thread-1',item:{id:status,type:'fileChange',status,changes:[{path:'unwritten.py',kind:{type:'add'}}]}}});
+  await settle();assert.deepEqual(captured,[]);assert.equal(f.writes.filter(call=>call.method==='workspace.runtime.files.check').length,1);await f.runtime.close();
+});
+
+test('rename approval checks both source and destination and captures only the destination artifact',async()=>{
+  const f=fixture(),captured=[];f.runtime.registerArtifact=async(_agent,files)=>{captured.push(...files);return [];};
+  await f.runtime.execute(message('rename'));
+  const item={id:'rename-patch',type:'fileChange',changes:[{path:'old.py',kind:{type:'update',move_path:'other/new.py'},diff:'renamed content'}]};
+  f.server.emit('notification',{method:'item/started',params:{threadId:'thread-1',item}});
+  await f.runtime.serverRequest({id:'rename-approval',method:'item/fileChange/requestApproval',params:{threadId:'thread-1',itemId:item.id}});
+  const pending=f.runtime.pendingApprovals()[0];assert.deepEqual(pending.params.preview.changes.map(change=>[change.path,change.kind]),[['old.py','delete'],['other/new.py','add']]);
+  await f.runtime.resolveApproval(pending.id,{approved:true});
+  assert.deepEqual(f.writes.find(call=>call.method==='workspace.runtime.files.check').params.files,['old.py','other/new.py']);
+  f.server.emit('notification',{method:'item/completed',params:{threadId:'thread-1',item:{...item,status:'completed'}}});await settle();
+  assert.deepEqual(captured,['other/new.py']);await f.runtime.close();
+});
+
+test('file approval cannot survive cancellation during ownership lookup or missing change evidence',async()=>{
+  const f=fixture();await f.runtime.execute(message('cancel-edit'));
+  await f.runtime.serverRequest({id:'missing-preview',method:'item/fileChange/requestApproval',params:{threadId:'thread-1',itemId:'missing'}});
+  const missing=f.runtime.pendingApprovals()[0].id;
+  await assert.rejects(f.runtime.resolveApproval(missing,{approved:true}),/전체/);
+  f.runtime.resolveApproval(missing,{approved:false});
+  f.server.emit('notification',{method:'item/started',params:{threadId:'thread-1',item:{id:'patch',type:'fileChange',changes:[{path:'a.py',kind:'update'}]}}});
+  await f.runtime.serverRequest({id:'cancel-file',method:'item/fileChange/requestApproval',params:{threadId:'thread-1',itemId:'patch'}});
+  const id=f.runtime.pendingApprovals()[0].id,request=f.runtime.backend.request.bind(f.runtime.backend);let release;
+  f.runtime.backend.request=async(method,params)=>method==='workspace.runtime.files.check'?new Promise(resolve=>{release=resolve;}):request(method,params);
+  const approval=f.runtime.resolveApproval(id,{approved:true});await settle();await f.runtime.stop('chat');release({allowed:true});
+  await assert.rejects(approval,/중단/);
+  assert.equal(f.responses.some(response=>response.id==='cancel-file'),false);await f.runtime.close();
 });
 
 test('approval decisions honor provider choices and rejected tools never appear completed',async()=>{

@@ -8,6 +8,7 @@ api/*.spec
 __pycache__/
 *.pyc
 .venv/
+.venv-build/
 .env
 .env.*
 !.env.example

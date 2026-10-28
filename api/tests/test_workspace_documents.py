@@ -61,6 +61,19 @@ class WorkspaceDocumentTests(unittest.TestCase):
         self.assertEqual(self.w.documents.get(other["id"]), other)
         self.assertEqual(len(self.w.all("document_revision")), 1)
 
+    def test_restore_saves_a_new_revision_and_rejects_a_stale_restore(self):
+        original = self.create()
+        current = self.w.documents.save({"id": original["id"], "expectedRevision": 1, "title": "수정된 제목", "body": "수정된 본문"})
+        previous = self.w.documents.get(original["id"], 1)
+        restored = self.w.documents.save({"id": original["id"], "expectedRevision": current["revision"], "title": previous["title"], "body": previous["body"]})
+        self.assertEqual(restored["revision"], 3)
+        self.assertEqual((restored["title"], restored["body"]), (original["title"], original["body"]))
+        self.assertEqual(self.w.documents.get(original["id"], 2)["body"], "수정된 본문")
+        with self.assertRaises(ValueError):
+            self.w.documents.save({"id": original["id"], "expectedRevision": current["revision"], "body": previous["body"]})
+        self.assertEqual(self.w.documents.get(original["id"]), restored)
+        self.assertFalse(any(event["type"] == "workspace.execute" for event in self.events))
+
     def test_archived_or_foreign_conversation_and_invalid_content_cannot_be_saved(self):
         doc = self.create()
         other_agent = self.w.agent_save({"name": "다른 담당"})
@@ -75,3 +88,5 @@ class WorkspaceDocumentTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.w.documents.save({"id": doc["id"], "expectedRevision": 1, "body": "덮어쓰기"})
         self.assertEqual(self.w.documents.get(doc["id"]), doc)
+        with self.assertRaises(ValueError):
+            self.w.documents.delete(doc["id"], doc["revision"])

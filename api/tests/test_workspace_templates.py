@@ -1,4 +1,5 @@
 import asyncio
+import json
 import sqlite3
 import sys
 import unittest
@@ -50,3 +51,63 @@ class WorkspaceTemplateTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 self.w.templates.save({"sourceAgentId": self.agent["id"], "name": "양식", **change})
         self.assertEqual(self.w.all("agent_template"), [])
+
+    def test_portable_roundtrip_previews_without_writing_and_imports_once_without_execution(self):
+        original = self.w.templates.save({"sourceAgentId": self.agent["id"], "name": "내보낼 양식"})
+        bundle = asyncio.run(self.w.call("workspace.template.export", {"id": original["id"]}))
+        self.assertFalse(set(bundle["template"]["settings"]) & {"projectRoot", "requestPermissions", "id", "legacy"})
+        content = json.dumps(bundle)
+        preview = self.w.templates.import_template({"content": content, "preview": True})
+        self.assertEqual(len(self.w.all("agent_template")), 1)
+        self.assertEqual(preview["settings"]["projectRoot"], "")
+        self.assertFalse(preview["settings"]["requestPermissions"])
+        self.events.clear()
+        imported = asyncio.run(self.w.call("workspace.template.import", {"content": content, "operationId": "import-once"}))
+        restarted = AgentWorkspace(self.db, self.events.append)
+        self.assertEqual(restarted.templates.import_template({"content": content, "operationId": "import-once"}), imported)
+        self.assertNotEqual(imported["id"], original["id"])
+        self.assertEqual(len(restarted.all("agent_template")), 2)
+        self.assertEqual(len(restarted.all("agent")), 1)
+        self.assertEqual(restarted.all("conversation"), [])
+        self.assertFalse(any(event["type"] == "workspace.execute" for event in self.events))
+        self.assertEqual(imported["settings"]["instructions"], self.agent["instructions"])
+        bundle["template"]["name"] = "다른 내용"
+        with self.assertRaises(ValueError):
+            restarted.templates.import_template({"content": json.dumps(bundle), "operationId": "import-once"})
+
+    def test_import_rejects_untrusted_fields_versions_types_and_oversized_documents(self):
+        template = self.w.templates.save({"sourceAgentId": self.agent["id"], "name": "양식"})
+        original = self.w.templates.export(template["id"])
+        for settings in ({"name": "양식", "threadId": "foreign"}, {"name": "양식", "projectRoot": "C:/foreign"}, {"name": "양식", "requestPermissions": True}, {"name": "양식", "canCommunicate": "yes"}, {"name": "양식", "provider": "foreign"}, {"name": "양식", "instructions": "x" * 16001}):
+            bundle = {**original, "template": {**original["template"], "settings": settings}}
+            with self.subTest(settings=list(settings)), self.assertRaises(ValueError):
+                self.w.templates.import_template({"content": json.dumps(bundle), "preview": True})
+        for content in ("{", "[]", "null", "x" * 50001, json.dumps({**original, "version": True}), json.dumps({**original, "version": 2}), json.dumps({**original, "session": "foreign"})):
+            with self.assertRaises(ValueError):
+                self.w.templates.import_template({"content": content, "operationId": "invalid"})
+        self.assertEqual(len(self.w.all("agent_template")), 1)
+
+    def test_import_capacity_and_operation_record_are_atomic(self):
+        template = self.w.templates.save({"sourceAgentId": self.agent["id"], "name": "양식"})
+        content = json.dumps(self.w.templates.export(template["id"]))
+        self.db.execute("CREATE TRIGGER reject_template_import BEFORE INSERT ON workspace_operations WHEN NEW.id LIKE 'template-import:%' BEGIN SELECT RAISE(ABORT, 'test failure'); END")
+        self.db.commit()
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.w.templates.import_template({"content": content, "operationId": "rollback"})
+        self.assertEqual(len(self.w.all("agent_template")), 1)
+        self.db.execute("DROP TRIGGER reject_template_import")
+        with self.db:
+            for index in range(99):
+                self.w.put("agent_template", {**template, "id": "limit-" + str(index)})
+        with self.assertRaisesRegex(ValueError, "100"):
+            self.w.templates.import_template({"content": content, "operationId": "over-limit"})
+
+    def test_builtin_templates_use_the_same_review_contract_without_automatic_creation(self):
+        builtins = asyncio.run(self.w.call("workspace.template.builtins", {}))
+        self.assertEqual({item["id"] for item in builtins}, {"research", "review"})
+        for item in builtins:
+            preview = self.w.templates.import_template({"content": json.dumps(item["bundle"]), "preview": True})
+            self.assertEqual(preview["settings"]["provider"], "codex")
+            self.assertFalse(preview["settings"]["requestPermissions"])
+        self.assertEqual(self.w.all("agent_template"), [])
+        self.assertEqual(len(self.w.all("agent")), 1)

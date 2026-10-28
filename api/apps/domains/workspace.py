@@ -11,6 +11,7 @@ from apps.domains.workspace_proposals import WorkspaceProposals
 from apps.domains.workspace_ownership import WorkspaceOwnership
 from apps.domains.workspace_templates import WorkspaceTemplates
 from apps.domains.workspace_documents import WorkspaceDocuments
+from apps.domains.workspace_agent_lifecycle import WorkspaceAgentLifecycle
 
 
 class AgentWorkspace:
@@ -38,6 +39,7 @@ class AgentWorkspace:
         self.ownership = WorkspaceOwnership(self)
         self.templates = WorkspaceTemplates(self)
         self.documents = WorkspaceDocuments(self)
+        self.agent_lifecycle = WorkspaceAgentLifecycle(self)
 
     def all(self, kind):
         return [json.loads(row[0]) for row in self.db.execute("SELECT data FROM workspace_objects WHERE kind=? ORDER BY rowid", (kind,))]
@@ -132,8 +134,24 @@ class AgentWorkspace:
             return self.routines.list()
         if method == "workspace.template.list":
             return self.all("agent_template")
+        if method == "workspace.template.builtins":
+            return self.templates.builtins()
+        if method == "workspace.template.export":
+            return self.templates.export(params.get("id"))
+        if method == "workspace.template.import":
+            return self.templates.import_template(params)
         if method == "workspace.document.list":
             return self.documents.list(params.get("conversationId"))
+        if method == "workspace.document.search":
+            return self.documents.search(params.get("query", ""), params.get("conversationId"), params.get("limit", 50))
+        if method == "workspace.document.proposals":
+            return self.documents.proposals.list(params.get("conversationId"))
+        if method == "workspace.document.proposal":
+            return self.get("document_proposal", params.get("id"))
+        if method == "workspace.document.resolve":
+            return self.documents.proposals.resolve(params)
+        if method == "workspace.runtime.document":
+            return self.documents.runtime(params)
         if method == "workspace.document.get":
             return self.documents.get(params.get("id"), params.get("revision"))
         if method == "workspace.document.history":
@@ -153,7 +171,7 @@ class AgentWorkspace:
         if method == "workspace.routine.delete":
             return self.routines.delete(params.get("id"))
         if method == "workspace.runtime.agent":
-            return self.get("agent", params.get("id"))
+            return self.active_agent(params.get("id"))
         if method == "workspace.runtime.session":
             item = self.get("conversation", params.get("conversationId"))
             if params.get("agentId") not in item["members"]:
@@ -214,6 +232,10 @@ class AgentWorkspace:
             return self.snapshot()
         if method == "workspace.agent.save":
             return self.agent_save(params)
+        if method == "workspace.agent.delete":
+            return self.agent_lifecycle.delete(params)
+        if method == "workspace.agent.restore":
+            return self.agent_lifecycle.restore(params)
         if method == "workspace.conversation.create":
             return self.conversation_create(params)
         if method == "workspace.conversation.get":
@@ -229,9 +251,10 @@ class AgentWorkspace:
             return self.message_react(params)
         if method == "workspace.search":
             query = self.text(params.get("query"), "검색어", 200).casefold()
-            return {"agents": [item for item in self.all("agent") if query in (item["name"] + " " + item["instructions"]).casefold()],
+            return {"agents": [item for item in self.all("agent") if not item.get("deletedAt") and query in (item["name"] + " " + item["instructions"]).casefold()],
                     "messages": sorted([item for item in self.all("message") if query in item["body"].casefold() or any(query in attachment["name"].casefold() for attachment in item.get("attachments", []))], key=lambda item: item["createdAt"], reverse=True)[:100],
-                    "files": sorted([item for item in self.all("artifact") if query in item["attachment"]["name"].casefold()], key=lambda item: item["createdAt"], reverse=True)[:100]}
+                      "files": sorted([item for item in self.all("artifact") if query in item["attachment"]["name"].casefold()], key=lambda item: item["createdAt"], reverse=True)[:100],
+                      "documents": self.documents.search(query, limit=20)}
         if method == "workspace.library":
             conversation_id = params.get("conversationId")
             if conversation_id:
@@ -302,26 +325,14 @@ class AgentWorkspace:
         return item
 
     def agent_save(self, params):
-        existing = self.get("agent", params["id"]) if params.get("id") else None
+        existing = self.active_agent(params["id"]) if params.get("id") else None
         item = existing or {"id": uuid.uuid4().hex, "createdAt": time.time(), "pinned": False, "hidden": False}
-        for key in ("canCommunicate", "pinned", "hidden", "requestPermissions"):
+        for key in ("pinned", "hidden"):
             if key in params and type(params[key]) is not bool:
                 raise ValueError(key + " 값은 참/거짓이어야 합니다.")
-        provider = params.get("provider", item.get("provider", "codex"))
         if params.get("canCommunicate") is False and any(chat["resultOwnerId"] == item["id"] and not chat["archived"] for chat in self.all("conversation")):
             raise ValueError("진행 가능한 대화의 결과 담당자는 사용자 소통 권한을 유지해야 합니다.")
-        if provider not in {"codex", "claude", "gemini"}:
-            raise ValueError("지원하지 않는 제공자입니다.")
-        if provider != "codex" and params.get("requestPermissions", item.get("requestPermissions", False)):
-            raise ValueError("추가 권한 요청 도구는 Codex에서만 지원합니다.")
-        item.update(name=self.text(params.get("name", item.get("name")), "이름", 80),
-                    instructions=self.text(params.get("instructions", item.get("instructions", "")), "역할 지시", required=False),
-                    provider=provider, model=self.text(params.get("model", item.get("model", "")), "모델", 200, False),
-                    effort=self.text(params.get("effort", item.get("effort", "")), "추론 강도", 64, False),
-                    projectRoot=self.text(params.get("projectRoot", item.get("projectRoot", "")), "프로젝트", 4096, False),
-                    canCommunicate=params.get("canCommunicate", item.get("canCommunicate", True)),
-                    requestPermissions=params.get("requestPermissions", item.get("requestPermissions", False)),
-                    pinned=params.get("pinned", item["pinned"]), hidden=params.get("hidden", item["hidden"]), updatedAt=time.time())
+        item.update(self.agent_settings(params, item), pinned=params.get("pinned", item["pinned"]), hidden=params.get("hidden", item["hidden"]), updatedAt=time.time())
         if "provider" in params and item.get("legacy"):
             item["legacy"].pop("providerUnconfirmed", None)
         with self.db:
@@ -329,11 +340,35 @@ class AgentWorkspace:
         self.publish("agent", item)
         return item
 
+    def agent_settings(self, params, existing=None):
+        item = existing or {}
+        for key in ("canCommunicate", "requestPermissions"):
+            if key in params and type(params[key]) is not bool:
+                raise ValueError(key + " 값은 참/거짓이어야 합니다.")
+        provider = params.get("provider", item.get("provider", "codex"))
+        if provider not in {"codex", "claude", "gemini"}:
+            raise ValueError("지원하지 않는 제공자입니다.")
+        if provider != "codex" and params.get("requestPermissions", item.get("requestPermissions", False)):
+            raise ValueError("추가 권한 요청 도구는 Codex에서만 지원합니다.")
+        return dict(name=self.text(params.get("name", item.get("name")), "이름", 80),
+                    instructions=self.text(params.get("instructions", item.get("instructions", "")), "역할 지시", required=False),
+                    provider=provider, model=self.text(params.get("model", item.get("model", "")), "모델", 200, False),
+                    effort=self.text(params.get("effort", item.get("effort", "")), "추론 강도", 64, False),
+                    projectRoot=self.text(params.get("projectRoot", item.get("projectRoot", "")), "프로젝트", 4096, False),
+                    canCommunicate=params.get("canCommunicate", item.get("canCommunicate", True)),
+                    requestPermissions=params.get("requestPermissions", item.get("requestPermissions", False)))
+
+    def active_agent(self, identity):
+        agent = self.get("agent", identity)
+        if agent.get("deletedAt"):
+            raise ValueError("삭제한 에이전트입니다. 관리에서 다시 사용으로 복원해주세요.")
+        return agent
+
     def conversation_create(self, params):
         members = params.get("members")
         if not isinstance(members, list) or not 1 <= len(members) <= 6 or any(not isinstance(member, str) for member in members) or len(set(members)) != len(members):
             raise ValueError("대화에는 서로 다른 에이전트 1~6명이 필요합니다.")
-        agents = [self.get("agent", member) for member in members]
+        agents = [self.active_agent(member) for member in members]
         owner = params.get("resultOwnerId", members[0])
         if owner not in members or not next(agent for agent in agents if agent["id"] == owner)["canCommunicate"]:
             raise ValueError("결과 책임자는 사용자와 소통할 수 있는 대화 참여자여야 합니다.")
@@ -353,6 +388,9 @@ class AgentWorkspace:
 
     def conversation_update(self, params):
         item = self.get("conversation", params.get("id"))
+        if params.get("archived") is False:
+            for member in item["members"]:
+                self.active_agent(member)
         if params.get("archived") is False and not self.get("agent", item["resultOwnerId"])["canCommunicate"]:
             raise ValueError("결과 담당자의 사용자 소통 권한을 켠 뒤 대화를 복원해주세요.")
         for key in ("archived", "pinned"):
@@ -402,6 +440,8 @@ class AgentWorkspace:
         targets = params.get("targets", [conversation["resultOwnerId"]])
         if not isinstance(targets, list) or not targets or any(target not in conversation["members"] for target in targets):
             raise ValueError("대화 참여자만 지정할 수 있습니다.")
+        for target in targets:
+            self.active_agent(target)
         reply = params.get("replyTo")
         if reply and self.get("message", reply)["conversationId"] != conversation["id"]:
             raise ValueError("같은 대화의 메시지에만 답할 수 있습니다.")

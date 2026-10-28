@@ -85,7 +85,7 @@ class AgentWorkspaceTests(unittest.TestCase):
             self.assertEqual([item["id"] for item in result["messages"]], [message["id"]])
             self.assertEqual(result["files"][0]["attachment"]["name"], "분기_REVIEW.txt")
             empty = asyncio.run(restarted.call("workspace.search", {"query": "없는 파일"}))
-            self.assertEqual(empty, {"agents": [], "messages": [], "files": []})
+            self.assertEqual(empty, {"agents": [], "messages": [], "files": [], "documents": []})
 
     def test_durable_agents_and_direct_conversation_reuse(self):
         agent = self.agent(projectRoot="C:/work/project")
