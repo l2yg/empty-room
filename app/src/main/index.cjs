@@ -8,6 +8,8 @@ const { AgentRegistry } = require('./agent-registry.cjs');
 const { TerminalSessions } = require('./terminal-sessions.cjs');
 const { ChatAttachments } = require('./chat-attachments.cjs');
 const { TerminalOrchestrator } = require('./terminal-orchestrator.cjs');
+const { WorkspaceRuntime } = require('./workspace-runtime.cjs');
+const { registerProjectFiles } = require('./workspace-files.cjs');
 const { EmbeddedBrowsers, prepareBrowserProcess, openBrowserWindow } = require('./embedded-browser.cjs');
 
 const browserProcess = process.argv.includes('--room-browser');
@@ -24,6 +26,7 @@ let terminalFocused = false;
 let chatAttachments;
 let orchestrator;
 let embeddedBrowsers;
+let workspaceRuntime;
 
 function trusted(event) {
   if (closing) throw new Error('앱 종료 중에는 새 요청을 처리할 수 없습니다.');
@@ -89,7 +92,9 @@ app.whenReady().then(async () => {
     throw new Error('허용되지 않은 브라우저 요청입니다.');
   });
   orchestrator = new TerminalOrchestrator({ app, terminals, registry: agentRegistry, backend, browsers: embeddedBrowsers });
+  workspaceRuntime = new WorkspaceRuntime({backend,resolveExecutable:()=>agentRegistry.terminal('codex')?.executable||findCodex(),home:app.getPath('home'),publish:event=>publishRoom('room:event',event),registerArtifact:(agent,files)=>registerProjectFiles(agent,files,{home:app.getPath('home'),attachments:chatAttachments})});
   backend.on('event', event => {
+    if(event.type==='workspace.execute'){workspaceRuntime.execute(event.message).catch(error=>publishRoom('room:event',{type:'workspace.error',message:error.message}));return;}
     if (event.type === 'run.updated' && ['completed', 'failed', 'stopped', 'blocked'].includes(event.run?.status)) embeddedBrowsers.closeRun(event.run.id).catch(error => console.error('내장 브라우저 종료 실패:', error.message));
     if (event.type === 'terminal.command') { orchestrator.handle(event).catch(() => {}); return; }
     publishRoom('room:event', event);
@@ -98,9 +103,37 @@ app.whenReady().then(async () => {
   ipcMain.handle('room:request', async (event, method, params) => {
     trusted(event);
     validateMethod(method);
-    if (['run.start', 'run.message'].includes(method)) params = { ...params, attachments: chatAttachments.resolve(params?.attachments) };
+    if (['run.start', 'run.message', 'workspace.message.send'].includes(method)) params = { ...params, attachments: chatAttachments.resolve(params?.attachments) };
     await starting;
     if (startupError) throw new Error(startupError);
+    if(method==='workspace.provider.status')return workspaceRuntime.status();
+    if(method==='workspace.provider.models')return workspaceRuntime.models();
+    if(method==='workspace.mcp.list')return workspaceRuntime.mcpServers(params);
+    if(method==='workspace.mcp.reload')return workspaceRuntime.mcpReload();
+    if(method==='workspace.mcp.login'){
+      const result=await workspaceRuntime.mcpLogin(params?.name,{conversationId:params?.conversationId,agentId:params?.agentId});
+      const url=new URL(result.authorizationUrl);if(url.protocol!=='https:'||url.username||url.password)throw new Error('허용되지 않은 인증 주소입니다.');
+      try{await shell.openExternal(url.href);}catch{throw new Error('인증 안내를 열지 못했습니다. 기본 브라우저를 확인해주세요.');}return {started:true};
+    }
+    if(method==='workspace.provider.login'){
+      const result=await workspaceRuntime.login();
+      if(result.authUrl)await shell.openExternal(externalUrl(result.authUrl,['auth.openai.com','chatgpt.com','openai.com'],'허용되지 않은 로그인 주소입니다.'));
+      return {started:true};
+    }
+    if(method==='workspace.execution.stop')return workspaceRuntime.stop(params?.conversationId);
+    if(method==='workspace.execution.list')return workspaceRuntime.executions();
+    if(method==='workspace.approval.resolve')return workspaceRuntime.resolveApproval(params?.id,params);
+    if(method==='workspace.approval.list')return workspaceRuntime.pendingApprovals();
+    if(method==='workspace.approval.open'){
+      const url=workspaceRuntime.elicitationUrl(params?.id);try{await shell.openExternal(url);}catch{throw new Error('웹 안내를 열지 못했습니다. 기본 브라우저를 확인해주세요.');}workspaceRuntime.markElicitationOpened(params?.id);return {opened:true};
+    }
+    if(method==='workspace.legacy.open'){setImmediate(()=>window.loadFile(path.join(__dirname,'../renderer/index.html')));return {};}
+    if(method==='workspace.open'){setImmediate(()=>window.loadFile(path.join(__dirname,'../renderer/agent-workspace.html')));return {};}
+    if(method==='workspace.link.open'){
+      const url=new URL(params?.url);
+      if(url.protocol!=='https:'||url.username||url.password)throw new Error('HTTPS 웹 주소만 열 수 있습니다.');
+      await shell.openExternal(url.href);return {};
+    }
     if (method === 'cli.setup-status') {
       agentRegistry ||= new AgentRegistry(app, findCodex);
       return {providers:agentRegistry.list().agents.filter(agent=>agent.installed&&agent.enabled&&agent.orchestration).map(agent=>({id:agent.id,name:agent.name,...agentRegistry.setupStatus(agent.id)}))};
@@ -199,7 +232,7 @@ app.whenReady().then(async () => {
     });
   }
   window.webContents.on('will-navigate', event => event.preventDefault());
-  window.loadFile(path.join(__dirname, '../renderer/index.html'));
+  window.loadFile(path.join(__dirname, '../renderer/agent-workspace.html'));
 });
 app.on('window-all-closed', () => app.quit());
 app.on('before-quit', event => {
@@ -209,7 +242,7 @@ app.on('before-quit', event => {
   closing = true;
   (async () => {
     const failures = [];
-    for (const stop of [() => embeddedBrowsers?.close(), () => orchestrator?.close({ terminate: false }), () => terminals?.close(), () => backend?.close()]) {
+    for (const stop of [() => workspaceRuntime?.close(), () => embeddedBrowsers?.close(), () => orchestrator?.close({ terminate: false }), () => terminals?.close(), () => backend?.close()]) {
       try { await stop(); } catch (error) { failures.push(error.message); }
     }
     if (failures.length) console.error('앱 종료 정리 실패:', failures.join('\n'));

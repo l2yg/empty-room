@@ -1,8 +1,24 @@
 const methods = new Set(['runtime.handshake', 'cli.connect', 'cli.status', 'cli.setup-status', 'cli.login', 'mcp.status', 'mcp.reload', 'run.start', 'run.configure', 'run.list', 'run.get', 'run.stop', 'run.message', 'approval.resolve']);
 const terminalActions = new Set(['list', 'attach', 'detach', 'write', 'resize', 'close', 'ack', 'resume']);
+const workspaceMethods=new Set(['workspace.snapshot','workspace.agent.save','workspace.conversation.create','workspace.conversation.get','workspace.conversation.update','workspace.message.send','workspace.message.react','workspace.search','workspace.provider.status','workspace.provider.login','workspace.execution.stop','workspace.approval.resolve']);
+for(const method of ['workspace.open','workspace.legacy.open','workspace.link.open'])workspaceMethods.add(method);
+workspaceMethods.add('workspace.library');
+workspaceMethods.add('workspace.message.retry');
+for(const method of ['workspace.template.list','workspace.template.save','workspace.template.delete'])workspaceMethods.add(method);
+for(const action of ['list','get','history','save','delete'])workspaceMethods.add('workspace.document.'+action);
+workspaceMethods.add('workspace.approval.list');
+workspaceMethods.add('workspace.approval.open');
+for(const method of ['workspace.routine.list','workspace.routine.save','workspace.routine.run','workspace.routine.delete'])workspaceMethods.add(method);
+for(const method of ['workspace.skill.list','workspace.skill.save','workspace.skill.delete'])workspaceMethods.add(method);
+for(const method of ['workspace.proposal.list','workspace.proposal.resolve'])workspaceMethods.add(method);
+for(const method of ['workspace.memory.search','workspace.memory.read','workspace.memory.remember','workspace.memory.forget'])workspaceMethods.add(method);
+workspaceMethods.add('workspace.execution.list');
+workspaceMethods.add('workspace.provider.models');
+workspaceMethods.add('workspace.migration.status');
+for(const method of ['workspace.mcp.list','workspace.mcp.login','workspace.mcp.reload'])workspaceMethods.add(method);
 
 function validateMethod(method) {
-  if (!methods.has(method)) throw new Error('허용되지 않은 메서드입니다.');
+  if (!methods.has(method)&&!workspaceMethods.has(method)) throw new Error('허용되지 않은 메서드입니다.');
 }
 
 function validateTerminalRequest(action, params) {

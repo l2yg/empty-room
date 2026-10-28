@@ -1,0 +1,81 @@
+import asyncio
+import json
+import sqlite3
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from apps.domains.workspace import AgentWorkspace
+
+
+class WorkspaceOwnershipTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.db = sqlite3.connect(":memory:")
+        self.events = []
+        self.w = AgentWorkspace(self.db, self.events.append)
+        self.a = self.w.agent_save({"name": "구현", "projectRoot": self.directory.name})
+        self.b = self.w.agent_save({"name": "동료", "projectRoot": self.directory.name})
+        self.chat = self.w.conversation_create({"members": [self.a["id"], self.b["id"]]})
+        self.message = self.w.message_send({"conversationId": self.chat["id"], "targets": [self.a["id"], self.b["id"]], "body": "분담", "clientOperationId": "root"})
+        for agent in (self.a, self.b):
+            asyncio.run(self.w.call("workspace.runtime.delivery", {"id": self.message["id"], "agentId": agent["id"], "status": "running"}))
+
+    def tearDown(self):
+        self.db.close()
+        self.directory.cleanup()
+
+    def scope(self, agent=None, **values):
+        return {"conversationId": self.chat["id"], "agentId": (agent or self.a)["id"], "messageId": self.message["id"], "expectedProjectRoot": self.directory.name, **values}
+
+    def test_claim_conflicts_are_atomic_and_project_scoped(self):
+        self.w.ownership.claim(self.scope(files=["src/a.py"]))
+        with self.assertRaisesRegex(ValueError, "소유한 파일"):
+            self.w.ownership.claim(self.scope(self.b, files=["src/b.py", "src/A.py"]))
+        self.assertEqual([item["path"] for item in self.w.ownership.list(self.scope())], ["src/a.py"])
+        self.w.ownership.claim(self.scope(self.b, files=["src/b.py"]))
+        self.assertEqual(len(self.w.ownership.list(self.scope())), 2)
+        with self.assertRaisesRegex(ValueError, "새 에이전트"):
+            self.w.ownership.check_legacy(self.directory.name, {"workers": [{"ownedFiles": ["src/A.py"]}]})
+        self.w.ownership.check_legacy(self.directory.name, {"workers": [{"ownedFiles": ["other.py"]}]})
+        self.assertEqual(self.w.ownership.release(self.scope(messageIds=["old-message"]))["released"], 0)
+        self.assertEqual(self.w.ownership.release(self.scope(messageIds=[self.message["id"]]))["released"], 1)
+        self.w.ownership.claim(self.scope(self.b, files=["src/a.py"]))
+
+    def test_paths_permissions_cancel_and_restart_do_not_leave_stale_claims(self):
+        for files in (["../outside.py"], ["C:/outside.py"], ["src/a.py", "src/A.py"], ["."]):
+            with self.assertRaises(ValueError):
+                self.w.ownership.claim(self.scope(files=files))
+        self.w.ownership.claim(self.scope(files=["new.py"]))
+        self.w.cancel_messages(self.chat["id"])
+        with self.assertRaisesRegex(ValueError, "진행 중"):
+            self.w.ownership.claim(self.scope(files=["another.py"]))
+        restarted = AgentWorkspace(self.db, self.events.append)
+        self.assertEqual(restarted.ownership.list(self.scope()), [])
+
+    def test_another_conversation_and_project_change_cannot_reuse_ownership(self):
+        other = self.w.conversation_create({"members": [self.a["id"]]})
+        with self.assertRaises(ValueError):
+            self.w.ownership.claim(self.scope(conversationId=other["id"], files=["a.py"]))
+        with self.assertRaisesRegex(ValueError, "프로젝트가 변경"):
+            self.w.ownership.claim(self.scope(expectedProjectRoot=str(Path(self.directory.name).parent), files=["a.py"]))
+
+    def test_active_legacy_cli_assignments_block_new_claims(self):
+        self.db.execute("CREATE TABLE runs (id TEXT PRIMARY KEY, data TEXT NOT NULL)")
+        run = {"projectRoot": self.directory.name, "status": "running", "workers": [{"ownedFiles": ["src/a.py"]}]}
+        self.db.execute("INSERT INTO runs VALUES (?,?)", ("legacy", json.dumps(run)))
+        with self.assertRaisesRegex(ValueError, "기존 CLI"):
+            self.w.ownership.claim(self.scope(files=["src/a.py"]))
+        run["status"] = "completed"
+        self.db.execute("UPDATE runs SET data=?", (json.dumps(run),))
+        self.w.ownership.claim(self.scope(files=["src/a.py"]))
+
+    def test_change_checks_accept_only_owned_relative_or_absolute_project_files(self):
+        self.w.ownership.claim(self.scope(files=["src/a.py"]))
+        self.assertTrue(self.w.ownership.check(self.scope(files=[str(Path(self.directory.name) / "src/a.py")]))["allowed"])
+        for params in (self.scope(files=["unowned.py"]), self.scope(self.b, files=["src/a.py"]), self.scope(files=[str(Path(self.directory.name).parent / "outside.py")])):
+            with self.assertRaises(ValueError):
+                self.w.ownership.check(params)

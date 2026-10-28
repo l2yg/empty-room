@@ -2,7 +2,7 @@
 name = "empty-room-api"
 version = "0.1.0"
 requires-python = ">=3.12"
-dependencies = []
+dependencies = ["tzdata>=2025.3"]
 
 [dependency-groups]
 build = ["pyinstaller==6.21.0"]

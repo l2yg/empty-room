@@ -31,6 +31,7 @@ async function navigateHistory(delta) {
 }
 
 $('navigation-back').onclick = () => navigateHistory(-1).catch(toast);
+$('agent-workspace-open').onclick=()=>request('workspace.open').catch(toast);
 $('navigation-forward').onclick = () => navigateHistory(1).catch(toast);
 document.addEventListener('keydown', event => {
   if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || !['ArrowLeft','ArrowRight'].includes(event.key)) return;

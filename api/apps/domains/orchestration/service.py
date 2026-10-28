@@ -8,12 +8,13 @@ from pathlib import Path
 from apps.core.storage import Storage
 from apps.domains.orchestration.attachments import input_items, validate_attachments
 from apps.domains.orchestration.automation import PROFILES, WORKFLOWS, load_config, route_workers, tool_instructions, workflow_for
-from apps.domains.orchestration.memory import ProjectMemory
 from apps.domains.orchestration.context import RoomContext
 from apps.domains.orchestration import mailbox
 from apps.domains.orchestration.policy import TERMINAL, canonical_file, validate_plan
 from apps.domains.orchestration.prompts import ASSIGN_TOOL, CONTROL_TOOL, COORDINATION_SCHEMA, COORDINATOR, MAIL_TOOLS, PLAN_SCHEMA, REVIEW_SCHEMA, SAY_TOOL
 from apps.integrations.cli.terminal import TerminalClient
+from apps.domains.workspace import AgentWorkspace
+from apps.domains.workspace_legacy import WorkspaceLegacy
 
 
 def identifier():
@@ -23,7 +24,9 @@ def identifier():
 class Room:
     def __init__(self, directory, emit):
         self.storage = Storage(directory)
-        self.memory = ProjectMemory(self.storage.db)
+        self.workspace = AgentWorkspace(self.storage.db, emit)
+        WorkspaceLegacy(self.workspace).migrate()
+        self.memory = self.workspace.memory
         self.room_context = RoomContext(self.storage.db)
         self.runs = {run["id"]: run for run in self.storage.list()}
         self.emit = emit
@@ -73,6 +76,8 @@ class Room:
     async def call(self, method, params):
         if not isinstance(params, dict):
             raise ValueError("요청 params는 객체여야 합니다.")
+        if isinstance(method, str) and method.startswith("workspace."):
+            return await self.workspace.call(method, params)
         if method == "runtime.handshake":
             return {"protocolVersion": 1, "ready": True, "connection": self.connection,
                     "settings": self.storage.settings(), "runs": list(self.runs.values())}
@@ -315,6 +320,7 @@ class Room:
                 try:
                     plan = run.get("plan") or json.loads(result)
                     validate_plan(run["projectRoot"], plan, run["maxWorkers"])
+                    self.workspace.ownership.check_legacy(run["projectRoot"], plan)
                     break
                 except (ValueError, TypeError) as error:
                     plan = str(error)
@@ -548,6 +554,7 @@ class Room:
             existing = run["plan"]["workers"]
             combined = {"response": plan.get("response", ""), "workers": copy.deepcopy(existing + plan.get("workers", []))}
             validate_plan(run["projectRoot"], combined, run["maxWorkers"])
+            self.workspace.ownership.check_legacy(run["projectRoot"], combined)
             additions = combined["workers"][len(existing):]
             prepared = self.prepare_workers(run, additions, len(existing))
             next_workers = run["workers"][:len(existing)] + prepared + run["workers"][len(existing) + len(prepared):]
@@ -562,6 +569,7 @@ class Room:
                 self.mail_events[run["id"]].set()
             return
         validate_plan(run["projectRoot"], plan, run["maxWorkers"])
+        self.workspace.ownership.check_legacy(run["projectRoot"], plan)
         if plan["workers"] and not any(spec.get("power") == "on" for spec in plan["workers"]):
             raise ValueError("실행할 작업이 있으면 필요한 워커를 최소 한 명 ON으로 배정하세요.")
         if "plan" in run:

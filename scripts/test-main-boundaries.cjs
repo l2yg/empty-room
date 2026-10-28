@@ -12,6 +12,34 @@ const { containedFile } = require('../app/src/main/local-files.cjs');
 const { Backend } = require('../app/src/main/backend.cjs');
 const { EmbeddedBrowsers } = require('../app/src/main/embedded-browser.cjs');
 
+test('workspace IPC exposes user actions but not runtime persistence or impersonation methods',()=>{
+  assert.doesNotThrow(()=>validateMethod('workspace.message.send'));
+  assert.doesNotThrow(()=>validateMethod('workspace.message.retry'));
+  for(const action of ['list','save','delete'])assert.doesNotThrow(()=>validateMethod('workspace.template.'+action));
+  for(const action of ['list','get','history','save','delete'])assert.doesNotThrow(()=>validateMethod('workspace.document.'+action));
+  assert.doesNotThrow(()=>validateMethod('workspace.approval.resolve'));
+  assert.doesNotThrow(()=>validateMethod('workspace.approval.list'));
+  assert.doesNotThrow(()=>validateMethod('workspace.approval.open'));
+  for(const action of ['list','save','run','delete'])assert.doesNotThrow(()=>validateMethod('workspace.routine.'+action));
+  assert.throws(()=>validateMethod('workspace.routine.tick'));
+  for(const action of ['list','save','delete'])assert.doesNotThrow(()=>validateMethod('workspace.skill.'+action));
+  assert.throws(()=>validateMethod('workspace.skill.resolve'));
+  assert.doesNotThrow(()=>validateMethod('workspace.proposal.list'));
+  assert.doesNotThrow(()=>validateMethod('workspace.proposal.resolve'));
+  assert.throws(()=>validateMethod('workspace.runtime.proposal'));
+  assert.throws(()=>validateMethod('workspace.runtime.history'));
+  assert.throws(()=>validateMethod('workspace.runtime.cancel'));
+  assert.doesNotThrow(()=>validateMethod('workspace.execution.list'));
+  assert.doesNotThrow(()=>validateMethod('workspace.provider.models'));
+  assert.doesNotThrow(()=>validateMethod('workspace.migration.status'));
+  for(const action of ['list','login','reload'])assert.doesNotThrow(()=>validateMethod('workspace.mcp.'+action));
+  for(const action of ['call','config.write','token.read'])assert.throws(()=>validateMethod('workspace.mcp.'+action));
+  for(const action of ['search','read','remember','forget'])assert.doesNotThrow(()=>validateMethod('workspace.memory.'+action));
+  assert.throws(()=>validateMethod('workspace.runtime.handoff'));
+  assert.throws(()=>validateMethod('workspace.runtime.message'));
+  assert.throws(()=>validateMethod('workspace.runtime.delivery'));
+});
+
 test('requests resolve out of order, ignore duplicate replies and release timers', async () => {
   const requests = new PendingRequests();
   const first = requests.create(1, 1000, 'timeout', () => {});

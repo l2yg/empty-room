@@ -13,6 +13,7 @@ def write(message):
 async def serve(directory):
     room = Room(directory, lambda event: write({"event": event}))
     tasks = set()
+    scheduler = asyncio.create_task(room.workspace.routines.loop())
 
     async def dispatch(request):
         try:
@@ -31,6 +32,8 @@ async def serve(directory):
             tasks.add(task)
             task.add_done_callback(tasks.discard)
     finally:
+        scheduler.cancel()
+        await asyncio.gather(scheduler, return_exceptions=True)
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)

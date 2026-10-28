@@ -1,0 +1,322 @@
+(() => {
+  const $=id=>document.getElementById(id),api=(method,params={})=>window.room.request(method,params);
+  const state={agents:new Map(),conversations:new Map(),messages:new Map(),selected:null,approvals:new Map(),reply:null,loading:false};
+  const drafts=new Map(),rendered=new Map(),messageLoad=new window.WorkspaceMessageLoad();let searchVersion=0,provider=null;
+  const markingRead=new Set();
+  let approvalVersion=0;
+  const approvalCards=new Map();
+  const executions=new Map();let executionVersion=0;
+  let projectFilter='*',projectOptions='';try{projectFilter=localStorage.getItem('empty-room-project-filter')||'*';}catch{}
+  const attachmentDrafts=new Map(),uploads=new Set(),sending=new Set();let previewFileId=null,libraryVersion=0;
+  const skillDrafts=new Map(),skillChips=node('div','attachment-list');skillChips.id='skill-drafts';skillChips.setAttribute('aria-label','선택한 스킬');$('composer').prepend(skillChips);
+  const agentCopyNote=node('p','field-help','역할·제공자·모델·프로젝트·소통 및 권한 도구 설정을 복사합니다. 대화·실행 세션·스킬 연결·예약은 가져오지 않습니다. 저장 전 내용을 확인하세요.');agentCopyNote.hidden=true;$('agent-dialog-title').parentElement.after(agentCopyNote);
+  const markdown=window.markdownit({html:false,linkify:true,breaks:true});
+  const paths={add:'M12 5v14M5 12h14',close:'m6 6 12 12M6 18 18 6',send:'M12 19V5m-6 6 6-6 6 6',detail:'M4 4h16v16H4zM14 4v16',menu:'M4 6h16M4 12h16M4 18h16',attach:'m8 13 7-7a3 3 0 0 1 4 4L9 20a5 5 0 0 1-7-7L13 2'};
+  function icon(name){const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');svg.setAttribute('viewBox','0 0 24 24');svg.setAttribute('aria-hidden','true');const path=document.createElementNS(svg.namespaceURI,'path');path.setAttribute('d',paths[name]);svg.append(path);return svg;}
+  function node(tag,className,text){const value=document.createElement(tag);if(className)value.className=className;if(text!==undefined)value.textContent=text;return value;}
+  function button(text,action,className='text-button'){const value=node('button',className,text);value.type='button';value.onclick=action;return value;}
+  function report(error){$('error-banner').textContent=error.message||String(error);$('error-banner').hidden=false;}
+  function clearError(){$('error-banner').hidden=true;}
+  function name(id){return id==='user'?'나':state.agents.get(id)?.name||'에이전트';}
+  function current(){return state.conversations.get(state.selected);}
+  function clock(timestamp){return new Date(timestamp*1000).toLocaleTimeString('ko-KR',{hour:'2-digit',minute:'2-digit'});}
+  function shortProject(path){return path?.split(/[\\/]/).filter(Boolean).pop()||'프로젝트 미지정';}
+  function avatar(label){return node('span','avatar',Array.from(label)[0]||'·');}
+  function pendingAttachments(){return attachmentDrafts.get(state.selected)||[];}
+  function pendingSkills(){return skillDrafts.get(state.selected)||[];}
+  function fileSize(size){return size>=1048576?(size/1048576).toFixed(1)+' MB':Math.max(1,Math.ceil(size/1024))+' KB';}
+  function attachmentButton(file){const value=button('',()=>previewAttachment(file),'attachment-chip');value.append(node('strong','',file.name),node('small','',fileSize(file.size||0)));value.title=file.name;return value;}
+
+  async function previewAttachment(file){
+    previewFileId=file.id;$('file-title').textContent=file.name;$('file-error').textContent='';$('file-preview').replaceChildren(node('p','muted','불러오는 중…'));showDialog('file-dialog');
+    try{const value=await window.room.attachments('preview',{id:file.id});if(previewFileId!==file.id)return;
+      if(value.image){const image=node('img','file-image');image.src=value.image;image.alt=value.name;$('file-preview').replaceChildren(image);}
+      else if(value.text!==undefined){$('file-preview').replaceChildren(node('pre','file-text',value.text));if(value.truncated)$('file-preview').append(node('p','field-help','미리보기에는 처음 30,000자만 표시합니다. 전체 내용은 폴더에서 열어보세요.'));}
+      else $('file-preview').replaceChildren(node('p','detail-path',value.path),node('p','muted','이 파일은 폴더에서 열어볼 수 있어요.'));
+    }catch(error){$('file-preview').replaceChildren();$('file-error').textContent=error.message;}
+  }
+
+  async function attach(operation){
+    const id=state.selected;if(!id||uploads.has(id))return;
+    uploads.add(id);renderComposer();
+    try{const files=await operation(),previous=attachmentDrafts.get(id)||[],unique=new Map(previous.concat(files).map(file=>[file.id,file]));
+      if(unique.size>16)throw new Error('첨부는 최대 16개까지 보낼 수 있습니다.');
+      attachmentDrafts.set(id,[...unique.values()]);if(state.selected===id)renderComposer();
+    }catch(error){report(error);}finally{uploads.delete(id);renderComposer();}
+  }
+
+  async function renderLibrary(){
+    const version=++libraryVersion;$('library-error').textContent='';$('library-list').replaceChildren(node('p','muted','파일을 불러오는 중…'));
+    try{const items=await api('workspace.library',$('library-scope').value==='current'?{conversationId:state.selected}:{});if(version!==libraryVersion)return;
+      $('library-list').replaceChildren(...items.map(item=>{const row=node('div','library-row'),copy=node('div','row-copy');copy.append(attachmentButton(item.attachment),node('small','',(state.conversations.get(item.conversationId)?.title||'대화')+' · '+name(item.senderId)));row.append(copy);return row;}));
+      if(!items.length)$('library-list').append(node('p','muted','이 범위에 저장된 파일이 없습니다.'));
+    }catch(error){$('library-list').replaceChildren();$('library-error').textContent=error.message;}
+  }
+  function showDialog(id){$(id).showModal();}
+  function setDetail(open){$('detail-pane').hidden=!open;document.querySelector('.workspace-shell').classList.toggle('has-detail',open);$('detail-toggle').setAttribute('aria-expanded',String(open));}
+  const narrow=matchMedia('(max-width:600px)');
+  function syncSidebar(){const open=document.body.classList.contains('sidebar-open');$('workspace-navigation').inert=narrow.matches&&!open;$('sidebar-toggle').setAttribute('aria-expanded',String(open));$('sidebar-toggle').setAttribute('aria-label',open?'탐색 닫기':'탐색 열기');}
+  narrow.addEventListener('change',syncSidebar);syncSidebar();
+  function selectedAgent(id){const chat=current();return chat?.kind==='direct'&&chat.members[0]===id;}
+
+  function renderSidebar(){
+    const projectKey=value=>value?(/^[a-z]:[\\/]|^\\\\/i.test(value)?value.replace(/\\/g,'/').replace(/\/+$/,'').toLowerCase():value.replace(/\/+$/,'')):'__none__';
+    const visible=[...state.agents.values()].filter(agent=>!agent.hidden),projects=new Map([...state.agents.values()].map(agent=>[projectKey(agent.projectRoot),agent.projectRoot]));
+    const options=JSON.stringify([...projects].sort());if(options!==projectOptions){const all=node('option','','모든 프로젝트');all.value='*';$('agent-project-filter').replaceChildren(all,...[...projects].sort((a,b)=>a[1].localeCompare(b[1])).map(([key,root])=>{const option=node('option','',root?shortProject(root)+' · '+root:'프로젝트 미지정');option.value=key;return option;}));projectOptions=options;}
+    if(projectFilter!=='*'&&!projects.has(projectFilter)){projectFilter='*';try{localStorage.setItem('empty-room-project-filter','*');}catch{}}$('agent-project-filter').value=projectFilter;
+    const agents=visible.filter(agent=>projectFilter==='*'||projectKey(agent.projectRoot)===projectFilter).sort((a,b)=>Number(b.pinned)-Number(a.pinned)||a.createdAt-b.createdAt);
+    $('agent-list').replaceChildren(...agents.map(agent=>{
+      const row=button('',()=>openAgentChat(agent).catch(report),'agent-row');row.setAttribute('aria-current',String(selectedAgent(agent.id)));
+      const copy=node('span','row-copy');copy.append(node('strong','',agent.name),node('small','',shortProject(agent.projectRoot)));row.append(avatar(agent.name),copy);return row;
+    }));
+    if(!agents.length)$('agent-list').append(node('p','empty-row',state.agents.size?'표시할 에이전트가 없습니다. 관리에서 숨김 상태를 확인하세요.':'아직 에이전트가 없어요. 역할을 정해 첫 대화를 시작하세요.'));
+    const chats=[...state.conversations.values()].filter(chat=>chat.kind==='group'&&!chat.archived&&(projectFilter==='*'||chat.members.some(id=>projectKey(state.agents.get(id)?.projectRoot)===projectFilter))).sort((a,b)=>Number(b.pinned)-Number(a.pinned)||b.updatedAt-a.updatedAt);
+    $('conversation-list').replaceChildren(...chats.map(chat=>{
+      const row=button('',()=>select(chat.id).catch(report),'agent-row');row.setAttribute('aria-current',String(chat.id===state.selected));
+      const copy=node('span','row-copy');copy.append(node('strong','',chat.title),node('small','',chat.members.map(name).join(' · ')));row.append(avatar(chat.title),copy);if(chat.unread)row.append(node('span','unread',String(chat.unread)));return row;
+    }));
+    if(!chats.length)$('conversation-list').append(node('p','empty-row','새 대화에서 여러 에이전트를 선택해 그룹을 만드세요.'));
+  }
+
+  async function openAgentChat(agent){
+    if(!agent.canCommunicate){openChatDialog([agent.id]);return;}
+    const chat=await api('workspace.conversation.create',{members:[agent.id]});state.conversations.set(chat.id,chat);await select(chat.id);
+  }
+
+  async function select(id){
+    if(state.selected)drafts.set(state.selected,$('message-input').value);
+    const token=messageLoad.begin(id);state.loading=true;clearError();
+    let chat;try{chat=await api('workspace.conversation.get',{id});}catch(error){if(messageLoad.isCurrent(token)){state.loading=false;messageLoad.fail(token);throw error;}return;}
+    const messages=messageLoad.resolve(token,chat.messages);if(!messages)return;
+    state.selected=id;state.loading=false;state.reply=null;state.conversations.set(id,chat);
+    state.messages=messages;rendered.clear();$('messages').replaceChildren();
+    $('message-input').value=drafts.get(id)||'';renderHeader();renderSidebar();renderMessages();renderDetails();renderComposer();
+    document.body.classList.remove('sidebar-open');syncSidebar();$('conversation-scroll').scrollTop=$('conversation-scroll').scrollHeight;
+    try{localStorage.setItem('empty-room-conversation',id);}catch{}
+    try{await api('workspace.conversation.update',{id,markRead:true});}catch(error){if(messageLoad.isCurrent(token))report(new Error('대화는 열었지만 읽음 상태를 저장하지 못했습니다. '+error.message));}
+    if(messageLoad.isCurrent(token))$('message-input').focus();
+  }
+
+  function renderHeader(){
+    const chat=current();$('welcome').hidden=!!chat;$('composer-area').hidden=!chat||chat.archived;$('composer').dataset.conversationId=chat?.id||'';
+    $('welcome-create').textContent=state.agents.size?'새 대화 시작':'첫 에이전트 만들기';
+    $('conversation-title').textContent=chat?.title||'함께 일할 에이전트';document.title=(chat?.title||'작업실')+' · empty-room';
+    const members=chat?.members.map(id=>state.agents.get(id)).filter(Boolean)||[];
+    $('conversation-scope').textContent=chat?members.map(agent=>agent.name).join(' · ')+'  /  '+[...new Set(members.map(agent=>shortProject(agent.projectRoot)))].join(', ')+(chat.archived?' · 보관된 기록':''):'대화를 이어가고, 필요한 일을 함께 나눕니다.';
+    $('detail-toggle').disabled=!chat;
+    window.dispatchEvent(new CustomEvent('workspace:conversation-selected',{detail:chat||null}));
+  }
+
+  function renderMessages(changed=null,updateComposer=true){
+    const scroll=$('conversation-scroll'),atBottom=scroll.scrollHeight-scroll.scrollTop-scroll.clientHeight<100;
+    const messages=changed||[...state.messages.values()];
+    for(const message of messages.sort((a,b)=>a.createdAt-b.createdAt)){
+      let entry=rendered.get(message.id);
+      if(!entry){
+        const root=node('article','message'),heading=node('header','message-heading'),body=node('div','message-body'),attachments=node('div','attachment-list'),meta=node('footer','message-meta');
+        root.dataset.messageId=message.id;heading.append(node('strong','',name(message.senderId)),node('time','',clock(message.createdAt)));
+        if(message.skills?.length)heading.append(node('span','muted','스킬 · '+message.skills.map(skill=>skill.name).join(', ')));
+        if(message.retryOf)heading.append(node('span','muted','재시도 요청'));
+        const status=node('span','message-status'),duration=node('span','message-duration');meta.append(status,duration,button('답글',()=>{state.reply=message;renderComposer();$('message-input').focus();}),button('복사',()=>navigator.clipboard.writeText(state.messages.get(message.id)?.body||'').catch(report)));
+        if(message.senderId!=='user')meta.append(button('확인',()=>api('workspace.message.react',{id:message.id,reaction:'확인'}).catch(report)));
+        root.append(heading,body,attachments,meta);$('messages').append(root);entry={root,body,attachments,status,duration,lastBody:null,lastAttachments:null};rendered.set(message.id,entry);
+        if(message.senderId==='user'){
+          entry.retry=button('실패한 대상 다시 시도',async()=>{entry.retry.disabled=true;entry.retryOperation||=crypto.randomUUID();try{await api('workspace.message.retry',{id:message.id,clientOperationId:entry.retryOperation});entry.retry.hidden=true;}catch(error){report(error);}finally{entry.retry.disabled=false;}});
+          entry.retry.title='실패하거나 중단된 대상에게 새 요청으로 보냅니다. 현재 스킬 설정을 사용하며 이전 작업이 반복될 수 있습니다.';meta.append(entry.retry);
+        }
+      }
+      entry.root.className='message'+(message.senderId==='user'?' message-user':'')+(message.kind==='handoff'?' message-handoff':'')+(message.kind==='internal'?' message-internal':'');
+      const files=message.attachments||[],fileKey=files.map(file=>file.id).join(':');
+      if(entry.lastAttachments!==fileKey){entry.attachments.replaceChildren(...files.map(attachmentButton));entry.attachments.hidden=!files.length;entry.lastAttachments=fileKey;}
+      if(message.kind==='tool'){
+        entry.body.classList.remove('markdown');
+        if(!entry.tool){const details=node('details','tool-record'),summary=node('summary'),output=node('pre','tool-output');details.append(summary,output);entry.body.replaceChildren(details);entry.tool={summary,output};}
+        entry.tool.summary.textContent=(message.details?.title||'도구 실행')+(message.details?.description?' · '+message.details.description:'');
+        entry.tool.output.textContent=message.body||'출력 없음';
+      }else if(entry.lastBody!==message.body){
+        if(message.senderId==='user'||message.kind==='handoff'){entry.body.classList.remove('markdown');entry.body.textContent=message.body||(message.skills?.length?'선택한 스킬 실행':message.attachments?.length?'첨부 자료 전달':'');}
+        else {entry.body.classList.add('markdown');entry.body.innerHTML=markdown.render(message.body||'');}
+        entry.lastBody=message.body;
+      }
+      const error=Object.values(message.deliveries||{}).find(delivery=>delivery.error)?.error;
+      entry.status.textContent=error||({queued:'전달 대기',accepted:'전달됨',running:message.senderId==='user'?'진행 중':'작성 중',completed:message.senderId==='user'?'처리 완료':'완료',failed:'실행 실패',interrupted:'중단됨',waiting:'응답 대기'}[message.status]||'');
+      entry.status.classList.toggle('message-error',message.status==='failed');
+      if(message.reactions?.확인)entry.status.textContent+=' · 확인함';
+      if(entry.retry)entry.retry.hidden=current()?.archived||!Object.values(message.deliveries||{}).some(delivery=>['failed','interrupted'].includes(delivery.status));
+    }
+    if(atBottom)scroll.scrollTop=scroll.scrollHeight;if(updateComposer)renderComposer();updateDurations(changed?.map(message=>message.id));
+  }
+
+  function updateDurations(ids=null){
+    for(const id of ids||rendered.keys()){const entry=rendered.get(id);if(!entry)continue;const message=state.messages.get(id),deliveries=Object.values(message?.deliveries||{}),starts=deliveries.map(item=>item.startedAt).filter(Number.isFinite);
+      entry.duration.hidden=!starts.length;
+      if(starts.length){const active=deliveries.some(item=>!item.endedAt),end=active?Date.now()/1000:Math.max(...deliveries.map(item=>item.endedAt||0)),seconds=Math.max(0,Math.floor(end-Math.min(...starts)));
+        entry.duration.textContent='작업 시간 · '+(seconds>=60?Math.floor(seconds/60)+'분 ':'')+seconds%60+'초';}
+    }
+  }
+  setInterval(()=>{if(document.visibilityState==='visible')updateDurations();},1000);
+
+  function renderComposer(){
+    const chat=current(),files=pendingAttachments(),skills=pendingSkills(),phases=[...executions.values()].filter(item=>item.conversationId===chat?.id).map(item=>item.status),stopping=phases.includes('stopping')||phases.includes('stop_failed');$('send-message').disabled=!chat||(!$('message-input').value.trim()&&!files.length&&!skills.length)||sending.has(chat?.id)||uploads.has(chat?.id)||stopping;
+    skillChips.replaceChildren(...skills.map(skill=>{const row=node('div','attachment-draft');row.append(node('span','muted','스킬 · '+skill.name),button('제거',()=>{skillDrafts.set(state.selected,pendingSkills().filter(item=>item.id!==skill.id));renderComposer();}));return row;}));skillChips.hidden=!skills.length;
+    $('attach-files').disabled=!chat||uploads.has(chat?.id);$('attach-files').title=uploads.has(chat?.id)?'첨부 처리 중…':'파일 첨부';
+    $('attachment-drafts').replaceChildren(...files.map(file=>{const row=node('div','attachment-draft');row.append(attachmentButton(file),button('제거',()=>{attachmentDrafts.set(state.selected,pendingAttachments().filter(item=>item.id!==file.id));renderComposer();}));return row;}));$('attachment-drafts').hidden=!files.length;
+    const running=phases.some(status=>['starting','running','waiting','stopping','stop_failed'].includes(status))||[...state.messages.values()].some(message=>['queued','accepted','running','waiting'].includes(message.status)||Object.values(message.deliveries||{}).some(item=>['accepted','running','waiting'].includes(item.status)));$('stop-execution').hidden=!running;$('stop-execution').disabled=phases.includes('stopping')&&!phases.includes('stop_failed');$('stop-execution').textContent=phases.includes('stop_failed')?'중단 다시 시도':stopping?'중단 중…':'중단';
+    $('composer-target').textContent=chat?'결과 담당 · '+name(chat.resultOwnerId):'';
+    $('reply-context').hidden=!state.reply;
+    if(state.reply)$('reply-context').replaceChildren(node('span','',name(state.reply.senderId)+'에게 답글 · '+state.reply.body.slice(0,70)),button('취소',()=>{state.reply=null;renderComposer();}));
+  }
+
+  function renderDetails(){
+    const chat=current();$('detail-content').replaceChildren();if(!chat)return;
+    const members=node('section');members.append(node('h3','','참여 에이전트'));
+    for(const id of chat.members){const agent=state.agents.get(id);if(!agent)continue;
+      const row=node('div','detail-agent'),copy=node('div','row-copy');copy.append(node('strong','',agent.name),node('small','',id===chat.resultOwnerId?'최종 결과 담당':agent.canCommunicate?'사용자 소통 허용':'내부 업무 담당'));row.append(avatar(agent.name),copy,button('편집',()=>openAgentDialog(agent)));members.append(row);
+    }
+    const project=node('section');project.append(node('h3','','프로젝트'));
+    for(const root of [...new Set(chat.members.map(id=>state.agents.get(id)?.projectRoot).filter(Boolean))])project.append(node('p','detail-path',root));
+    if(project.children.length===1)project.append(node('p','detail-path','에이전트 설정에서 작업할 폴더를 선택하세요.'));
+    const actions=node('section','detail-actions');actions.append(button(chat.pinned?'고정 해제':'대화 고정',()=>api('workspace.conversation.update',{id:chat.id,pinned:!chat.pinned}).catch(report),'secondary-button'),button(chat.archived?'기록 닫기':'대화 보관',async()=>{
+      try{if(!chat.archived)await api('workspace.conversation.update',{id:chat.id,archived:true});try{localStorage.removeItem('empty-room-conversation');}catch{}state.selected=null;state.messages.clear();rendered.clear();$('messages').replaceChildren();renderHeader();renderSidebar();setDetail(false);}catch(error){report(error);}
+    },'secondary-button'));
+    $('detail-content').append(members,project,actions);renderApprovals();
+  }
+
+  function renderApprovals(){
+    const items=[...state.approvals.values()].filter(item=>item.conversationId===state.selected);
+    const cards=items.map(item=>{
+      if(approvalCards.has(item.id))return approvalCards.get(item.id);
+      const card=node('section','approval-card');card.append(node('strong','',name(item.agentId)+'의 확인 요청'));
+      if(item.method==='item/tool/requestUserInput'){
+        card.append(window.WorkspaceQuestionForm(item,answers=>api('workspace.approval.resolve',{id:item.id,answers})));
+      }else if(item.method==='item/permissions/requestApproval'){
+        card.append(window.WorkspacePermissionForm(item,answer=>api('workspace.approval.resolve',{id:item.id,...answer})));
+      }else if(item.method==='mcpServer/elicitation/request'){
+        card.append(window.WorkspaceElicitationForm(item,answer=>api('workspace.approval.resolve',{id:item.id,...answer}),()=>api('workspace.approval.open',{id:item.id})));
+      }else{
+        card.append(window.WorkspaceApprovalForm(item,approved=>api('workspace.approval.resolve',{id:item.id,approved})));
+      }
+      approvalCards.set(item.id,card);return card;
+    });
+    for(const [id]of approvalCards)if(!state.approvals.has(id))approvalCards.delete(id);
+    for(const child of [...$('approval-list').children])if(!cards.includes(child))child.remove();
+    for(const card of cards)if(card.parentElement!==$('approval-list'))$('approval-list').append(card);
+    if(!items.length)$('approval-list').append(node('p','detail-path','대기 중인 요청이 없습니다.'));
+  }
+
+  function openAgentDialog(agent,{copy=false}={}){
+    agentCopyNote.hidden=!copy;
+    $('agent-form').reset();$('agent-error').textContent='';$('agent-id').value=agent?.id||'';$('agent-dialog-title').textContent=agent?.id?'에이전트 편집':'새 에이전트';
+    $('agent-name').value=agent?.name||'';$('agent-instructions').value=agent?.instructions||'';$('agent-project').value=agent?.projectRoot||'';$('agent-model').value=agent?.model||'';$('agent-communicate').checked=agent?.canCommunicate!==false;
+    const provider=agent?.provider||'codex';if(![...$('agent-provider').options].some(option=>option.value===provider)){const option=node('option','',provider+' · 실행 연결 준비 중');option.value=provider;$('agent-provider').append(option);}$('agent-provider').value=provider;
+    showDialog('agent-dialog');
+    window.dispatchEvent(new CustomEvent('workspace:agent-editor',{detail:agent||null}));
+  }
+  function updateOwner(){
+    const selected=[...$('chat-members').querySelectorAll('input:checked')].map(input=>input.value),previous=$('chat-owner').value;
+    $('chat-owner').replaceChildren(...selected.filter(id=>state.agents.get(id).canCommunicate).map(id=>{const option=node('option','',name(id));option.value=id;return option;}));
+    if(selected.includes(previous))$('chat-owner').value=previous;
+  }
+  function openChatDialog(selected=[]){
+    if(!state.agents.size){openAgentDialog();return;}
+    $('chat-form').reset();$('chat-error').textContent='';$('chat-members').replaceChildren(node('legend','','함께할 에이전트 · 최대 6명'));
+    for(const agent of state.agents.values()){const label=node('label','check-row'),input=node('input');input.type='checkbox';input.value=agent.id;input.checked=selected.includes(agent.id);input.onchange=updateOwner;label.append(input,node('span','',agent.name));$('chat-members').append(label);}
+    updateOwner();showDialog('chat-dialog');
+  }
+
+  async function refreshProvider(){
+    try{provider=await api('workspace.provider.status');$('provider-label').textContent=provider.signedIn?'Codex · 구독 연결됨':'Codex · 로그인 필요';$('connection-dot').classList.toggle('connected',provider.signedIn);}catch(error){provider=null;$('provider-label').textContent='Codex · 연결 확인 필요';}
+  }
+  $('new-chat').append(icon('add'));$('send-message').append(icon('send'));$('detail-toggle').append(icon('detail'));$('sidebar-toggle').append(icon('menu'));$('detail-close').append(icon('close'));
+  $('attach-files').append(icon('attach'));
+  for(const close of document.querySelectorAll('[data-close]')){if(close.classList.contains('icon-button'))close.append(icon('close'));close.onclick=()=>$(close.dataset.close).close();}
+  $('new-chat').onclick=()=>openChatDialog();$('new-agent').onclick=()=>openAgentDialog();$('welcome-create').onclick=()=>state.agents.size?openChatDialog():openAgentDialog();
+  $('agent-project-filter').onchange=()=>{projectFilter=$('agent-project-filter').value;try{localStorage.setItem('empty-room-project-filter',projectFilter);}catch{}renderSidebar();};
+  $('detail-toggle').onclick=()=>setDetail($('detail-pane').hidden);$('detail-close').onclick=()=>setDetail(false);$('sidebar-toggle').onclick=()=>{document.body.classList.toggle('sidebar-open');syncSidebar();};
+  $('agent-project-choose').onclick=async()=>{try{const root=await window.room.chooseProject();if(root)$('agent-project').value=root;}catch(error){$('agent-error').textContent=error.message;}};
+  $('agent-form').onsubmit=async event=>{
+    event.preventDefault();const submit=event.submitter;submit.disabled=true;
+    try{const agent=await api('workspace.agent.save',{id:$('agent-id').value||undefined,name:$('agent-name').value,instructions:$('agent-instructions').value,projectRoot:$('agent-project').value,model:$('agent-model').value,effort:$('agent-effort')?.value||'',provider:$('agent-provider').value,canCommunicate:$('agent-communicate').checked,requestPermissions:$('agent-provider').value==='codex'&&!!$('agent-permissions')?.checked});state.agents.set(agent.id,agent);$('agent-dialog').close();renderSidebar();renderDetails();if(!current()&&agent.canCommunicate)await openAgentChat(agent);}catch(error){$('agent-error').textContent=error.message;}finally{submit.disabled=false;}
+  };
+  $('chat-form').onsubmit=async event=>{event.preventDefault();event.submitter.disabled=true;try{const members=[...$('chat-members').querySelectorAll('input:checked')].map(input=>input.value),chat=await api('workspace.conversation.create',{title:$('chat-name').value,members,resultOwnerId:$('chat-owner').value});state.conversations.set(chat.id,chat);$('chat-dialog').close();await select(chat.id);}catch(error){$('chat-error').textContent=error.message;}finally{event.submitter.disabled=false;}};
+  $('message-input').oninput=renderComposer;
+  $('attach-files').onclick=()=>attach(()=>window.room.attachments('choose'));
+  $('file-reveal').onclick=()=>window.room.attachments('reveal',{id:previewFileId}).catch(error=>{$('file-error').textContent=error.message;});
+  $('library-open').onclick=()=>{showDialog('library-dialog');renderLibrary();};$('library-scope').onchange=renderLibrary;
+  $('message-input').addEventListener('paste',event=>{
+    const image=[...event.clipboardData.items].find(item=>item.kind==='file'&&item.type.startsWith('image/'));
+    if(image){event.preventDefault();attach(async()=>[await window.room.attachments('image',{bytes:new Uint8Array(await image.getAsFile().arrayBuffer())})]);return;}
+    const text=event.clipboardData.getData('text/plain');
+    if(text.length>4000){event.preventDefault();attach(async()=>[await window.room.attachments('text',{text})]);}
+  });
+  $('composer-area').addEventListener('dragover',event=>{event.preventDefault();$('composer').classList.add('drag-over');});
+  $('composer-area').addEventListener('dragleave',event=>{if(!$('composer-area').contains(event.relatedTarget))$('composer').classList.remove('drag-over');});
+  $('composer-area').addEventListener('drop',event=>{event.preventDefault();$('composer').classList.remove('drag-over');const files=[...event.dataTransfer.files];if(files.length)attach(()=>window.room.attachDroppedFiles(files));});
+  $('message-input').onkeydown=event=>{if(event.key==='Enter'&&!event.shiftKey&&!event.isComposing){event.preventDefault();if(!$('send-message').disabled)$('composer').requestSubmit();}};
+  $('composer').onsubmit=async event=>{
+    event.preventDefault();const chat=current(),body=$('message-input').value.trim(),files=[...pendingAttachments()],skills=[...pendingSkills()],reply=state.reply;if(!chat||(!body&&!files.length&&!skills.length)||sending.has(chat.id)||uploads.has(chat.id))return;
+    const targets=chat.members.filter(id=>body.includes('@'+name(id)));if(!targets.length)targets.push(state.reply?.senderId!=='user'&&chat.members.includes(state.reply?.senderId)?state.reply.senderId:chat.resultOwnerId);
+    sending.add(chat.id);renderComposer();
+    try{const message=await api('workspace.message.send',{conversationId:chat.id,body,targets,replyTo:reply?.id,attachments:files.map(file=>file.id),skillIds:skills.map(skill=>skill.id),clientOperationId:crypto.randomUUID()});
+      const sent=new Set(files.map(file=>file.id));attachmentDrafts.set(chat.id,(attachmentDrafts.get(chat.id)||[]).filter(file=>!sent.has(file.id)));
+      const sentSkills=new Set(skills.map(skill=>skill.id));skillDrafts.set(chat.id,(skillDrafts.get(chat.id)||[]).filter(skill=>!sentSkills.has(skill.id)));
+      if(state.selected===chat.id){state.messages.set(message.id,message);if($('message-input').value.trim()===body)$('message-input').value='';if(state.reply===reply)state.reply=null;drafts.delete(chat.id);renderMessages([message]);$('message-input').focus();}
+    }catch(error){report(error);}finally{sending.delete(chat.id);renderComposer();}
+  };
+  $('stop-execution').onclick=()=>api('workspace.execution.stop',{conversationId:state.selected}).catch(report);
+  $('provider-open').onclick=async()=>{try{await refreshProvider();if(!provider?.signedIn){await api('workspace.provider.login');$('provider-label').textContent='브라우저에서 로그인해주세요';}}catch(error){report(error);}};
+  $('legacy-open').onclick=()=>api('workspace.legacy.open').catch(report);
+  function theme(value){document.documentElement.dataset.theme=value;try{localStorage.setItem('empty-room-theme',value);}catch{}$('theme-toggle').textContent=value==='light'?'다크 모드':'라이트 모드';window.room.appearance({background:value==='light'?'#f7f7f7':'#111111',foreground:value==='light'?'#202020':'#eeeeee'}).catch(()=>{});}
+  $('theme-toggle').onclick=()=>theme(document.documentElement.dataset.theme==='light'?'dark':'light');
+  $('search-open').onclick=()=>{showDialog('search-dialog');$('search-input').focus();};
+  $('search-input').oninput=async()=>{const version=++searchVersion,query=$('search-input').value.trim();$('search-results').replaceChildren();if(!query)return;
+    try{const result=await api('workspace.search',{query});if(version!==searchVersion)return;
+      for(const agent of result.agents)$('search-results').append(button(agent.name,()=>{$('search-dialog').close();openAgentChat(agent).catch(report);},'search-result'));
+      for(const item of result.files||[]){const row=button('',()=>{$('search-dialog').close();previewAttachment(item.attachment);},'search-result');row.append(node('small','',(state.conversations.get(item.conversationId)?.title||'대화')+' · 산출물'),node('span','',item.attachment.name));$('search-results').append(row);}
+      for(const message of result.messages){const row=button('',()=>{$('search-dialog').close();select(message.conversationId).then(()=>rendered.get(message.id)?.root.scrollIntoView({block:'center'})).catch(report);},'search-result');row.append(node('small','',(state.conversations.get(message.conversationId)?.title||'대화')+' · '+name(message.senderId)),node('span','',message.kind==='tool'?(message.details?.title||'도구 실행')+(message.details?.description?' · '+message.details.description:''):message.body||'첨부 자료'),...((message.attachments||[]).length?[node('small','',message.attachments.map(file=>file.name).join(' · '))]:[]));$('search-results').append(row);}
+      if(!result.agents.length&&!result.messages.length&&!result.files?.length)$('search-results').append(node('p','muted','검색 결과가 없습니다.'));
+    }catch(error){report(error);}
+  };
+  $('messages').addEventListener('click',event=>{const link=event.target.closest('a');if(link){event.preventDefault();api('workspace.link.open',{url:link.href}).catch(report);}});
+  window.addEventListener('workspace:open-conversation',event=>{if(typeof event.detail==='string'&&state.conversations.has(event.detail))select(event.detail).catch(report);});
+  window.addEventListener('workspace:copy-agent',event=>{const source=state.agents.get(event.detail);if(!source)return;const profile=Object.fromEntries(['instructions','projectRoot','provider','model','effort','canCommunicate','requestPermissions'].map(key=>[key,source[key]]));profile.name=source.name.slice(0,76)+' 복사';openAgentDialog(profile,{copy:true});$('agent-dialog-title').textContent='설정을 복사해 새 에이전트 만들기';});
+  window.addEventListener('workspace:template-agent',event=>{const item=event.detail;if(!item?.settings)return;const profile=Object.fromEntries(['instructions','projectRoot','provider','model','effort','canCommunicate','requestPermissions'].map(key=>[key,item.settings[key]]));profile.name=item.settings.name;openAgentDialog(profile,{copy:true});$('agent-dialog-title').textContent='템플릿으로 새 에이전트 만들기';});
+  window.addEventListener('workspace:edit-agent',event=>{if(typeof event.detail==='string'&&state.agents.has(event.detail))openAgentDialog(state.agents.get(event.detail));});
+  window.addEventListener('workspace:skill-selected',event=>{const skill=event.detail;if(!current()||typeof skill?.id!=='string'||typeof skill?.name!=='string')return;const selected=pendingSkills();if(selected.some(item=>item.id===skill.id))return;if(selected.length>=3){report(new Error('스킬은 최대 3개 선택해주세요.'));return;}skillDrafts.set(state.selected,[...selected,{id:skill.id,name:skill.name}]);renderComposer();$('message-input').focus();});
+  document.addEventListener('keydown',event=>{if(!(event.ctrlKey||event.metaKey))return;if(event.key.toLowerCase()==='k'){event.preventDefault();$('search-open').click();}if(event.key.toLowerCase()==='n'){event.preventDefault();openChatDialog();}});
+  window.room.subscribe(event=>{
+    if(event.type==='workspace.skill.deleted'){for(const [id,items]of skillDrafts)skillDrafts.set(id,items.filter(item=>item.id!==event.id));renderComposer();}
+    if(event.type==='workspace.updated'){
+      if(event.kind==='message')messageLoad.record(event.item);
+      if(event.kind==='agent'){state.agents.set(event.item.id,event.item);renderSidebar();renderHeader();renderDetails();}
+      if(event.kind==='conversation'){
+        state.conversations.set(event.item.id,event.item);renderSidebar();
+        if(event.item.id===state.selected&&event.item.unread&&document.visibilityState==='visible'&&!markingRead.has(event.item.id)){
+          const id=event.item.id;markingRead.add(id);api('workspace.conversation.update',{id,markRead:true}).catch(report).finally(()=>markingRead.delete(id));
+        }
+      }
+      if(event.kind==='message'&&event.item.conversationId===state.selected){const previous=state.messages.get(event.item.id);state.messages.set(event.item.id,event.item);renderMessages([event.item],!previous||previous.status!==event.item.status||JSON.stringify(previous.deliveries)!==JSON.stringify(event.item.deliveries));}
+      if(event.kind==='artifact'&&$('library-dialog').open)renderLibrary();
+    }
+    if(event.type==='workspace.approval'){approvalVersion++;state.approvals.set(event.id,event);if(event.conversationId===state.selected){setDetail(true);renderApprovals();}}
+    if(event.type==='workspace.approval.resolved'){approvalVersion++;state.approvals.delete(event.id);renderApprovals();}
+    if(event.type==='workspace.execution'){executionVersion++;executions.set(event.conversationId+':'+event.agentId,event);renderComposer();}
+    if(event.type==='workspace.provider'){if(event.connected===false){provider=null;$('provider-label').textContent='Codex · 연결 끊김';$('connection-dot').classList.remove('connected');}else refreshProvider();}
+    if(event.type==='workspace.error')report(event.message);
+  });
+  (async()=>{
+    try{let saved;try{saved=localStorage.getItem('empty-room-theme');}catch{}theme(saved==='dark'?'dark':'light');
+      const snapshot=await api('workspace.snapshot');state.agents=new Map(snapshot.agents.map(agent=>[agent.id,agent]));state.conversations=new Map(snapshot.conversations.map(chat=>[chat.id,chat]));renderSidebar();renderHeader();
+      let selected;try{selected=localStorage.getItem('empty-room-conversation');}catch{}
+      if(selected&&state.conversations.has(selected))await select(selected);
+      let version,pending;
+      do{version=approvalVersion;pending=await api('workspace.approval.list');}while(version!==approvalVersion);
+      state.approvals=new Map(pending.map(item=>[item.id,item]));renderApprovals();
+      if(pending.some(item=>item.conversationId===state.selected))setDetail(true);
+      let activeVersion,active;
+      do{activeVersion=executionVersion;active=await api('workspace.execution.list');}while(activeVersion!==executionVersion);
+      executions.clear();for(const item of active)executions.set(item.conversationId+':'+item.agentId,item);renderComposer();
+      refreshProvider();
+    }catch(error){report(error);}
+  })();
+})();

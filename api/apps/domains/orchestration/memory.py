@@ -52,6 +52,14 @@ class ProjectMemory:
                 break
         return result
 
+    def read(self, root, key):
+        if not isinstance(key, str) or not key.strip() or len(key) > 160:
+            raise ValueError("읽을 메모리 키를 확인해주세요.")
+        row = self.db.execute("SELECT key,body,kind,source,updated FROM memories WHERE project=? AND key=?", (self.project(root), key)).fetchone()
+        if not row:
+            raise ValueError("메모를 찾을 수 없습니다.")
+        return {"key": row[0], "body": redact_secrets(row[1]), "kind": row[2], "source": row[3], "updatedAt": row[4], "truncated": False}
+
     def forget(self, root, key):
         if not isinstance(key, str) or not key:
             raise ValueError("삭제할 메모리 키가 필요합니다.")

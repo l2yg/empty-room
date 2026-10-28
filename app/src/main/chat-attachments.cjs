@@ -2,9 +2,11 @@ const { nativeImage } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { TextDecoder } = require('node:util');
 const { containedFile } = require('./local-files.cjs');
 
 const imageExtensions = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp']);
+const textExtensions = new Set(['.txt', '.md', '.json', '.csv', '.tsv', '.log', '.js', '.cjs', '.mjs', '.ts', '.tsx', '.jsx', '.py', '.css', '.html', '.xml', '.yaml', '.yml', '.toml', '.sql']);
 const maxImageBytes = 20 * 1024 * 1024;
 const maxTextBytes = 4 * 1024 * 1024;
 class ChatAttachments {
@@ -80,7 +82,14 @@ class ChatAttachments {
     if (item.kind === 'text') {
       const file = containedFile(this.directory, item.path);
       if (!file || fs.statSync(file).size > maxTextBytes) throw new Error('임시 텍스트 경로를 확인해주세요.');
-      return { ...item, text: fs.readFileSync(file, 'utf8').slice(0, 30000) };
+      const text = fs.readFileSync(file, 'utf8');
+      return { ...item, text: text.slice(0, 30000), truncated: text.length > 30000 };
+    }
+    if (textExtensions.has(path.extname(item.path).toLowerCase()) && fs.statSync(item.path).size <= maxTextBytes) {
+      try {
+        const text = new TextDecoder('utf-8', { fatal: true }).decode(fs.readFileSync(item.path));
+        if (!text.includes('\0')) return { ...item, text: text.slice(0, 30000), truncated: text.length > 30000 };
+      } catch {}
     }
     return { ...item };
   }

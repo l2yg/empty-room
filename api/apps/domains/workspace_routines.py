@@ -1,0 +1,226 @@
+import asyncio
+import calendar
+import math
+import time
+import uuid
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+
+def weekly_schedule(value):
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) != {"weekdays", "time", "timeZone"}:
+        raise ValueError("주간 일정의 요일·시각·시간대를 확인해주세요.")
+    days, clock, zone = value["weekdays"], value["time"], value["timeZone"]
+    if not isinstance(days, list) or not 1 <= len(days) <= 7 or any(type(day) is not int or not 0 <= day <= 6 for day in days) or len(set(days)) != len(days):
+        raise ValueError("실행할 요일을 하나 이상 선택해주세요.")
+    if not isinstance(clock, str) or len(clock) != 5 or clock[2] != ":" or not clock[:2].isascii() or not clock[3:].isascii() or not clock[:2].isdigit() or not clock[3:].isdigit() or int(clock[:2]) > 23 or int(clock[3:]) > 59:
+        raise ValueError("실행 시각은 HH:MM 형식이어야 합니다.")
+    if not isinstance(zone, str) or not zone or len(zone) > 100:
+        raise ValueError("IANA 시간대를 지정해주세요.")
+    try:
+        ZoneInfo(zone)
+    except (ValueError, ZoneInfoNotFoundError):
+        raise ValueError("사용할 수 없는 시간대입니다.") from None
+    return {"weekdays": sorted(days), "time": clock, "timeZone": zone}
+
+
+def monthly_schedule(value):
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) != {"day", "time", "timeZone"}:
+        raise ValueError("월간 일정의 날짜·시각·시간대를 확인해주세요.")
+    day = value["day"]
+    if day != "last" and (type(day) is not int or not 1 <= day <= 31):
+        raise ValueError("매월 날짜는 1~31 또는 last여야 합니다.")
+    clock = weekly_schedule({"weekdays": [0], "time": value["time"], "timeZone": value["timeZone"]})
+    return {"day": day, "time": clock["time"], "timeZone": clock["timeZone"]}
+
+
+def next_monthly(schedule, after):
+    zone = ZoneInfo(schedule["timeZone"])
+    first = datetime.fromtimestamp(after, zone)
+    hour, minute = map(int, schedule["time"].split(":"))
+    for offset in range(25):
+        year, month = divmod(first.year * 12 + first.month - 1 + offset, 12)
+        month += 1
+        last = calendar.monthrange(year, month)[1]
+        day = last if schedule["day"] == "last" else schedule["day"]
+        if day > last:
+            continue
+        local = datetime(year, month, day, hour, minute, tzinfo=zone, fold=0)
+        timestamp = local.timestamp()
+        if timestamp > after and datetime.fromtimestamp(timestamp, zone).replace(tzinfo=None) == local.replace(tzinfo=None):
+            return timestamp
+    raise ValueError("다음 월간 실행 시각을 계산할 수 없습니다.")
+
+
+def next_weekly(schedule, after):
+    zone = ZoneInfo(schedule["timeZone"])
+    first = datetime.fromtimestamp(after, zone).date()
+    hour, minute = map(int, schedule["time"].split(":"))
+    for offset in range(15):
+        day = first + timedelta(days=offset)
+        if day.weekday() not in schedule["weekdays"]:
+            continue
+        local = datetime(day.year, day.month, day.day, hour, minute, tzinfo=zone, fold=0)
+        timestamp = local.timestamp()
+        # Skip nonexistent DST times; a repeated local time runs only at its first occurrence.
+        if timestamp > after and datetime.fromtimestamp(timestamp, zone).replace(tzinfo=None) == local.replace(tzinfo=None):
+            return timestamp
+    raise ValueError("다음 주간 실행 시각을 계산할 수 없습니다.")
+
+
+class WorkspaceRoutines:
+    def __init__(self, workspace):
+        self.workspace = workspace
+        self.changed = asyncio.Event()
+
+    def list(self):
+        result = []
+        for routine in self.workspace.all("routine"):
+            history = [item for item in self.workspace.all("routine_run") if item["routineId"] == routine["id"]]
+            history.sort(key=lambda item: item["createdAt"], reverse=True)
+            for run in history:
+                if run.get("messageId"):
+                    message = self.workspace.get("message", run["messageId"])
+                    run["status"] = message["status"]
+                    run["deliveries"] = message.get("deliveries", {})
+                    run["error"] = next((item["error"] for item in run["deliveries"].values() if item.get("error")), message.get("error", ""))
+                elif run["status"] == "dispatching":
+                    run.update(status="interrupted", error="전송 도중 앱이 종료됐습니다. 자동 재실행하지 않습니다.")
+            result.append({**routine, "history": history[:20]})
+        return result
+
+    def save(self, params, now=None, create_id=None, proposal_id=None):
+        now = time.time() if now is None else now
+        w = self.workspace
+        if create_id:
+            previous = next((item for item in w.all("routine") if item["id"] == create_id), None)
+            if previous:
+                return previous
+        existing = w.get("routine", params["id"]) if params.get("id") else None
+        item = existing or {"id": create_id or uuid.uuid4().hex, "createdAt": now}
+        conversation = w.get("conversation", params.get("conversationId", item.get("conversationId")))
+        if conversation["archived"]:
+            raise ValueError("보관된 대화에는 루틴을 연결할 수 없습니다.")
+        if existing and conversation["id"] != item["conversationId"]:
+            raise ValueError("루틴의 대화는 변경할 수 없습니다. 새 루틴을 만드세요.")
+        if not existing and sum(routine["agentId"] == conversation["resultOwnerId"] for routine in w.all("routine")) >= 50:
+            raise ValueError("에이전트당 루틴은 최대 50개입니다.")
+        enabled = params.get("enabled", item.get("enabled", False))
+        if type(enabled) is not bool:
+            raise ValueError("루틴 실행 여부는 참/거짓이어야 합니다.")
+        interval = params.get("intervalSeconds", item.get("intervalSeconds", 0))
+        if type(interval) is not int or (interval != 0 and not 300 <= interval <= 31536000):
+            raise ValueError("반복 간격은 최소 5분, 최대 1년입니다. 한 번 실행은 0입니다.")
+        weekly = weekly_schedule(params.get("weekly", item.get("weekly")))
+        monthly = monthly_schedule(params.get("monthly", item.get("monthly")))
+        if sum(bool(value) for value in (weekly, monthly, interval)) > 1:
+            raise ValueError("주간 일정·월간 일정·고정 간격은 하나만 지정해주세요.")
+        next_at = params.get("nextAt", item.get("nextAt"))
+        if weekly or monthly:
+            if "nextAt" in params and (not existing or next_at != existing["nextAt"]):
+                raise ValueError("주간·월간 일정의 다음 실행 시각은 달력과 시간대로 계산합니다.")
+            if not existing or weekly != existing.get("weekly") or monthly != existing.get("monthly") or enabled and not item.get("enabled"):
+                next_at = next_weekly(weekly, now) if weekly else next_monthly(monthly, now)
+        if type(next_at) not in (int, float) or not math.isfinite(next_at) or next_at <= 0:
+            raise ValueError("다음 실행 시각을 선택해주세요.")
+        if "nextAt" in params and next_at < now - 60 and (not existing or next_at != existing["nextAt"]):
+            raise ValueError("실행 시각은 현재 이후로 선택해주세요.")
+        if enabled and not item.get("enabled") and next_at < now:
+            next_at = now
+        skill_ids = params.get("skillIds", item.get("skillIds", []))
+        if not (existing and params.get("enabled") is False and "skillIds" not in params):
+            w.skills.resolve(skill_ids, [conversation["resultOwnerId"]])
+        item.update(title=w.text(params.get("title", item.get("title")), "루틴 이름", 100),
+                    instructions=w.text(params.get("instructions", item.get("instructions")), "루틴 지시", 15000),
+                    conversationId=conversation["id"], agentId=conversation["resultOwnerId"],
+                    enabled=enabled, intervalSeconds=interval, nextAt=next_at, updatedAt=now, skillIds=skill_ids, weekly=weekly, monthly=monthly)
+        if proposal_id:
+            item["lastProposalId"] = proposal_id
+        else:
+            item.pop("lastProposalId", None)
+        with w.db:
+            w.put("routine", item)
+        w.publish("routine", item)
+        self.changed.set()
+        return item
+
+    def run(self, identity, operation, now=None, scheduled=False):
+        now = time.time() if now is None else now
+        w = self.workspace
+        routine = w.get("routine", identity)
+        operation = w.text(operation, "실행 ID", 80)
+        run_id = routine["id"] + ":" + operation
+        previous = next((item for item in w.all("routine_run") if item["id"] == run_id), None)
+        if previous:
+            return previous
+        run = {"id": run_id, "routineId": identity, "createdAt": now, "status": "dispatching", "scheduled": scheduled}
+        active = any(routine["agentId"] in item.get("targets", []) and item["status"] in {"queued", "accepted", "running", "waiting"} for item in w.all("message"))
+        if active:
+            if not scheduled:
+                raise ValueError("담당 에이전트가 작업 중입니다. 완료 후 실행해주세요.")
+            run.update(status="skipped", error="담당 에이전트가 작업 중이어서 이번 예약을 건너뛰었습니다.")
+        with w.db:
+            w.put("routine_run", run)
+        if run["status"] == "dispatching":
+            try:
+                message = w.message_send({"conversationId": routine["conversationId"], "targets": [routine["agentId"]],
+                                          "skillIds": routine.get("skillIds", []),
+                                          "body": "예약 작업 · " + routine["title"] + "\n\n" + routine["instructions"] + "\n\n명시적으로 허용되지 않은 외부 전송·구매·삭제·게시·운영 시스템 변경은 승인받으세요. 자료가 없거나 오래됐다면 그 사실을 보고하고 성공을 꾸미지 마세요.",
+                                          "clientOperationId": "routine:" + run_id})
+                run.update(status=message["status"], messageId=message["id"])
+            except Exception as error:
+                run.update(status="failed", error=str(error))
+            with w.db:
+                w.put("routine_run", run)
+        history = sorted([item for item in w.all("routine_run") if item["routineId"] == identity], key=lambda item: item["createdAt"], reverse=True)
+        with w.db:
+            for old in history[20:]:
+                w.db.execute("DELETE FROM workspace_objects WHERE kind='routine_run' AND id=?", (old["id"],))
+        w.publish("routine_run", run)
+        return run
+
+    def tick(self, now=None):
+        now = time.time() if now is None else now
+        for routine in self.workspace.all("routine"):
+            if not routine["enabled"] or routine["nextAt"] > now:
+                continue
+            slot = routine["nextAt"]
+            interval = routine["intervalSeconds"]
+            weekly = routine.get("weekly")
+            monthly = routine.get("monthly")
+            routine.update(enabled=bool(interval or weekly or monthly), nextAt=next_weekly(weekly, now) if weekly else next_monthly(monthly, now) if monthly else slot + (int((now - slot) // interval) + 1) * interval if interval else slot)
+            with self.workspace.db:
+                self.workspace.put("routine", routine)
+            self.workspace.publish("routine", routine)
+            self.run(routine["id"], "scheduled:" + str(slot), now, scheduled=True)
+
+    async def loop(self):
+        while True:
+            self.changed.clear()
+            try:
+                self.tick()
+            except Exception as error:
+                self.workspace.emit({"type": "workspace.error", "message": "루틴 예약 처리 실패: " + str(error)})
+            upcoming = [item["nextAt"] for item in self.workspace.all("routine") if item["enabled"]]
+            timeout = min(3600, max(.1, min(upcoming) - time.time())) if upcoming else 3600
+            try:
+                await asyncio.wait_for(self.changed.wait(), timeout)
+            except asyncio.TimeoutError:
+                pass
+
+    def delete(self, identity, proposal=None):
+        self.workspace.get("routine", identity)
+        with self.workspace.db:
+            if proposal:
+                self.workspace.put("proposal", proposal)
+            self.workspace.db.execute("DELETE FROM workspace_objects WHERE kind='routine' AND id=?", (identity,))
+            for run in self.workspace.all("routine_run"):
+                if run["routineId"] == identity:
+                    self.workspace.db.execute("DELETE FROM workspace_objects WHERE kind='routine_run' AND id=?", (run["id"],))
+        self.changed.set()
+        self.workspace.emit({"type": "workspace.routine.deleted", "id": identity})
+        return {}

@@ -1,0 +1,108 @@
+import json
+import time
+from pathlib import Path
+
+from apps.domains.orchestration.policy import canonical_file
+
+
+class WorkspaceOwnership:
+    def __init__(self, workspace):
+        self.workspace = workspace
+
+    def scope(self, params):
+        w = self.workspace
+        conversation = w.get("conversation", params.get("conversationId"))
+        agent = w.get("agent", params.get("agentId"))
+        if agent["id"] not in conversation["members"] or conversation["archived"]:
+            raise ValueError("현재 대화의 참여자만 파일 소유권을 사용할 수 있습니다.")
+        root = agent.get("projectRoot")
+        if not root or not Path(root).is_absolute() or not Path(root).is_dir():
+            raise ValueError("실제 프로젝트 폴더를 먼저 선택해주세요.")
+        expected = params.get("expectedProjectRoot")
+        if expected is not None and w.memory.project(expected) != w.memory.project(root):
+            raise ValueError("프로젝트가 변경됐습니다. 파일 소유권을 다시 확인해주세요.")
+        return conversation, agent, root, w.memory.project(root)
+
+    def list(self, params):
+        _, _, _, project = self.scope(params)
+        return [item for item in self.workspace.all("file_owner") if item["project"] == project]
+
+    def check_legacy(self, root, plan):
+        project = self.workspace.memory.project(root)
+        assigned = {value.casefold() for worker in plan["workers"] for value in worker.get("ownedFiles", [])}
+        if any(item["project"] == project and item["path"].casefold() in assigned for item in self.workspace.all("file_owner")):
+            raise ValueError("새 에이전트 실행이 소유한 파일입니다. 해당 실행을 먼저 완료하거나 중단해주세요.")
+
+    def check(self, params):
+        conversation, agent, root, _ = self.scope(params)
+        values = params.get("files")
+        if not isinstance(values, list) or not values or len(values) > 100:
+            raise ValueError("변경 파일 목록을 확인해주세요.")
+        owners = {item["path"].casefold(): item for item in self.list(params)}
+        for value in values:
+            if not isinstance(value, str):
+                raise ValueError("변경 파일 경로를 확인해주세요.")
+            target = Path(value)
+            if target.is_absolute():
+                try:
+                    value = target.resolve().relative_to(Path(root).resolve()).as_posix()
+                except ValueError as error:
+                    raise ValueError("프로젝트 밖 파일 변경을 감지했습니다.") from error
+            canonical = canonical_file(root, value)
+            owner = owners.get(canonical.casefold())
+            if not owner or (owner["conversationId"], owner["agentId"]) != (conversation["id"], agent["id"]):
+                raise ValueError("미배정 또는 다른 실행 소유 파일 변경을 감지했습니다: " + canonical)
+        return {"allowed": True}
+
+    def claim(self, params):
+        w = self.workspace
+        conversation, agent, root, project = self.scope(params)
+        message = w.get("message", params.get("messageId"))
+        delivery = message.get("deliveries", {}).get(agent["id"], {})
+        if message["conversationId"] != conversation["id"] or agent["id"] not in message.get("targets", []) or message.get("cancelledAt") or delivery.get("status") not in {"accepted", "running", "waiting"}:
+            raise ValueError("진행 중인 담당 작업에서만 파일을 배정할 수 있습니다.")
+        values = params.get("files")
+        if not isinstance(values, list) or not 1 <= len(values) <= 100:
+            raise ValueError("개별 파일을 1~100개 지정해주세요.")
+        files = [canonical_file(root, value) for value in values]
+        if len({value.casefold() for value in files}) != len(files):
+            raise ValueError("중복된 파일 경로입니다.")
+        owners = self.list(params)
+        if w.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runs'").fetchone():
+            for row in w.db.execute("SELECT data FROM runs"):
+                run = json.loads(row[0])
+                if run.get("status") in {"completed", "failed", "stopped", "blocked"} or not run.get("projectRoot") or w.memory.project(run["projectRoot"]) != project:
+                    continue
+                legacy_files = {value.casefold() for worker in run.get("workers", []) for value in worker.get("ownedFiles", [])}
+                if any(value.casefold() in legacy_files for value in files):
+                    raise ValueError("기존 CLI 실행이 소유한 파일입니다. 해당 실행을 먼저 완료하거나 중단해주세요.")
+        for value in files:
+            previous = next((item for item in owners if item["path"].casefold() == value.casefold()), None)
+            if previous and (previous["conversationId"], previous["agentId"]) != (conversation["id"], agent["id"]):
+                raise ValueError("다른 실행이 소유한 파일입니다: " + value)
+        items = []
+        with w.db:
+            for value in files:
+                identity = project + ":" + value.casefold()
+                item = {"id": identity, "project": project, "path": value, "conversationId": conversation["id"], "agentId": agent["id"], "messageId": message["id"], "updatedAt": time.time()}
+                w.put("file_owner", item)
+                items.append(item)
+        for item in items:
+            w.publish("file_owner", item)
+        return items
+
+    def release(self, params):
+        w = self.workspace
+        conversation_id, agent_id = params.get("conversationId"), params.get("agentId")
+        w.get("conversation", conversation_id)
+        w.get("agent", agent_id)
+        identities = params.get("messageIds")
+        if not isinstance(identities, list) or any(not isinstance(identity, str) for identity in identities):
+            raise ValueError("종료한 작업 ID를 확인해주세요.")
+        items = [item for item in w.all("file_owner") if item["conversationId"] == conversation_id and item["agentId"] == agent_id and item["messageId"] in identities]
+        with w.db:
+            for item in items:
+                w.db.execute("DELETE FROM workspace_objects WHERE kind='file_owner' AND id=?", (item["id"],))
+        for item in items:
+            w.emit({"type": "workspace.file_owner.released", "id": item["id"]})
+        return {"released": len(items)}
