@@ -1,2 +1,0 @@
-html,body { width: 100%; height: 100%; margin: 0; overflow: hidden; background: transparent; pointer-events: none; }
-#snapshot { position: absolute; display: block; transform-origin: top left; border-radius: 12px; will-change: transform,opacity; }

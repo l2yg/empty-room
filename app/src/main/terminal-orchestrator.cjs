@@ -18,6 +18,10 @@ class TerminalOrchestrator {
     this.directory = path.join(app.getPath('userData'), 'tmp', 'terminal-room');
     fs.mkdirSync(this.directory, { recursive: true });
     terminals.on('event', event => {
+      if(event.type==='state'){
+        const session=[...this.sessions.values()].find(item=>item.id===event.id);
+        if(session){if(event.providerIssue)this.scheduleCapacityRetry(session);else {clearTimeout(session.capacityTimer);session.capacityTimer=null;session.capacityGeneration=(session.capacityGeneration||0)+1;}}
+      }
       if (!['exit', 'disconnected'].includes(event.type)) return;
       for (const session of this.sessions.values()) if ((event.id === session.id || event.type === 'disconnected') && !session.closed) {
         session.closed = true; session.wake?.(); this.tokens.delete(session.token);
@@ -25,6 +29,25 @@ class TerminalOrchestrator {
         backend.request('terminal.exited', { threadId: session.threadId, turnId: session.turnId }).catch(() => {});
       }
     });
+  }
+  scheduleCapacityRetry(session) {
+    if(session.capacityTimer||session.closed||session.paused||this.closing||session.completionReceived||this.stoppedRuns.has(session.packet.runId))return;
+    if(session.capacityTurn!==session.turnId){session.capacityTurn=session.turnId;session.capacityAttempts=0;}
+    const attempt=session.capacityAttempts||0,delay=[15000,30000,60000][attempt];
+    if(!delay)return;
+    const turnId=session.turnId,generation=session.capacityGeneration||0;
+    session.capacityTimer=setTimeout(async()=>{
+      session.capacityTimer=null;
+      try{
+        if(session.closed||session.paused||this.closing||session.turnId!==turnId||session.completionReceived||this.stoppedRuns.has(session.packet.runId))return;
+        const lifecycle=await this.backend.request('terminal.lifecycle',{runId:session.packet.runId,threadId:session.threadId});
+        if(!lifecycle.active||(session.capacityGeneration||0)!==generation||session.closed||session.paused||session.turnId!==turnId||this.closing||this.stoppedRuns.has(session.packet.runId))return;
+        session.capacityAttempts=attempt+1;
+        await this.terminals.request('write',{id:session.id,data:'모델 용량 오류로 중단된 현재 턴 '+turnId+'을 이어서 수행하세요. room_context로 현재 작업을 확인하고 이미 완료한 작업은 반복하지 마세요.\r'});
+      }catch(error){console.error('모델 용량 오류 자동 재시도 실패:',error.message);}
+    },delay);
+    session.capacityTimer.unref();
+    this.terminals.request('provider-issue',{id:session.id,message:'모델 용량 초과 · '+delay/1000+'초 후 자동 재시도 ('+(attempt+1)+'/3)'}).catch(()=>{});
   }
   async capabilities(forceModels = false) {
     const value = this.registry.list();
@@ -177,6 +200,7 @@ class TerminalOrchestrator {
     if (previous && !previous.closed && previous.selection === selection) {
       if (restoreOnly) return { id: previous.id };
       await previous.interruption;
+      clearTimeout(previous.capacityTimer);previous.capacityTimer=null;
       if (this.stoppedRuns.has(packet.runId)) throw new Error('중단된 작업입니다.');
       previous.paused = false; previous.interruptedTurnId = null; previous.pendingCompletion = null;
       previous.packet = packet; previous.turnId = packet.turnId;
@@ -268,6 +292,7 @@ class TerminalOrchestrator {
   }
   status() { return { servers: [...this.sessions.values()].filter(session => !session.closed).map(session => ({ name: (session.packet.role || session.packet.provider) + ' · empty-room MCP', tools: session.tools.length + 3, status: session.mcpConnected ? 'CLI MCP 연결됨' : 'CLI MCP 초기화 대기' })) }; }
   async interruptSession(session) {
+    clearTimeout(session.capacityTimer);session.capacityTimer=null;
     if (session.closed) return;
     session.paused = true; session.awaitingNext = true; session.pendingCompletion = null; session.wake?.();
     if (session.interruptedTurnId === session.turnId) return session.interruption;
@@ -300,6 +325,7 @@ class TerminalOrchestrator {
   }
   async close({ terminate = true } = {}) {
     this.closing = true;
+    for(const session of this.sessions.values()){clearTimeout(session.capacityTimer);session.capacityTimer=null;}
     await this.modelCatalog.close();
     try {
       if (terminate) await this.closeSessions();

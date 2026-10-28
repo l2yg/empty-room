@@ -83,8 +83,8 @@
 .room-team > header h2 { display: flex; align-items: center; justify-content: space-between; margin: 0; font-size: 13px; font-weight: 550; }
 .room-team > header span { color: var(--subtle); font-size: 11px; font-weight: 400; }
 .room-team > header p { margin: 10px 0 20px; font-size: 11px; color: var(--muted); }
-.room-worker-list { display: grid; gap: 4px; }
-.room-worker-row { display: flex; width: 100%; align-items: center; gap: 10px; text-align: left; padding: 9px 10px; border-radius: 12px; background: transparent; color: var(--text); }
+.room-worker-list { display: grid; grid-template-columns:minmax(0,1fr); min-width:0; gap:4px; padding:2px; }
+.room-worker-row { display: flex; width: 100%; min-width:0; max-width:100%; box-sizing:border-box; align-items: center; gap: 10px; text-align: left; padding: 9px 10px; border-radius: 12px; background: transparent; color: var(--text); }
 .room-worker-row[data-generating=true] { position:relative; }
 .room-worker-row[data-generating=true]::after { content:''; position:absolute; inset:0; padding:2px; border-radius:inherit; pointer-events:none; background:conic-gradient(from var(--cli-highlight-angle),transparent 0deg,transparent 200deg,color-mix(in srgb,var(--accent) 35%,transparent) 240deg,var(--accent) 280deg,color-mix(in srgb,var(--accent) 35%,transparent) 320deg,transparent 360deg); mask:linear-gradient(#fff 0 0) content-box,linear-gradient(#fff 0 0); mask-composite:exclude; animation:cli-highlight-travel 3.8s linear infinite; }
 @media(prefers-reduced-motion:reduce) { .room-worker-row[data-generating=true]::after { animation:none; background:var(--accent); } }
@@ -94,7 +94,7 @@
 .room-worker-number { flex: 0 0 26px; font-size: 11px; color: var(--subtle); }
 .room-worker-copy { min-width: 0; flex: 1; }
 .room-worker-copy strong { display: block; font-size: 12px; font-weight: 500; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.room-worker-copy small { display: block; margin-top: 4px; color: var(--muted); font-size: 10px; }
+.room-worker-copy small { display: block; margin-top: 4px; color: var(--muted); font-size: 10px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .room-worker-row .badge { font-size: 9px; flex-shrink: 0; }
 .room-worker-row.is-unassigned { opacity: .5; }
 .room-detail-output { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 55dvh; overflow: auto; color: var(--text); font-size: 12px; line-height: 1.8; }

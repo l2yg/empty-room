@@ -6,7 +6,9 @@ window.RoomCliLayout = ({grid, storageKey, initialOrder = []}) => {
   let order = Array.isArray(saved.order) ? saved.order.filter(id=>typeof id==='string') : [...initialOrder];
   let sizes = saved.sizes && typeof saved.sizes==='object' && !Array.isArray(saved.sizes) ? saved.sizes : {};
   let columns = 12, gesture = null, destroyed = false;
-  const cleanups = [], toolbar = U.node('div','cli-layout-toolbar');
+  const cleanups = [], toolbar = U.node('details','cli-layout-settings'),toolbarBody=U.node('div','cli-layout-toolbar');
+  const summary=U.node('summary','cli-layout-summary');summary.append(U.icon('tune'),document.createTextNode('CLI 배치'));
+  toolbar.append(summary,toolbarBody);
   const controls = U.segmentedControl({label:'CLI 그리드 배치',value:preset,items:[{value:'single',label:'한 열'},{value:'balanced',label:'2열'},{value:'three',label:'3열'},{value:'focus',label:'큰 창 + 목록'}],onChange:value=>{
     cancel(); preset=value; sizes={};
     render(); persist();
@@ -18,7 +20,7 @@ window.RoomCliLayout = ({grid, storageKey, initialOrder = []}) => {
     diagram.setAttribute('aria-hidden','true');for(let cell=0;cell<count;cell++)diagram.append(U.node('span'));
     button.setAttribute('aria-label',label);button.title=label;button.replaceChildren(diagram,U.node('span','sr-only',label));
   });
-  toolbar.append(U.node('strong','','CLI 배치'),controls.element,U.button({text:'배치 초기화',icon:'refresh',variant:'ghost',size:'sm',onClick:()=>{
+  toolbarBody.append(controls.element,U.button({text:'배치 초기화',icon:'refresh',variant:'ghost',size:'sm',onClick:()=>{
     cancel(); preset='balanced';sizes={};order=[...initialOrder];render();persist();
   }}),U.node('span','ui-hint','제목줄을 드래그해 이동 · 오른쪽 아래를 드래그해 크기 조절'));
   grid.classList.add('is-editable');

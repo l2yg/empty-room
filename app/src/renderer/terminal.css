@@ -19,3 +19,10 @@
 .terminal-overview-host > .ui-hint { color: #bcbcbc; }
 .terminal-overview-waiting { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; text-align: center; color: #8e8e8e; }
 .terminal-overview-waiting > .ui-icon { width: 24px; height: 24px; }
+.cli-layout-settings { margin-bottom:12px; border:1px solid var(--line); border-radius:10px; background:var(--panel); }
+.cli-layout-summary { display:flex; align-items:center; gap:7px; padding:10px 12px; color:var(--muted); font-size:11px; cursor:pointer; list-style:none; }
+.cli-layout-summary::-webkit-details-marker { display:none; }
+.cli-layout-summary::after { content:'›'; margin-left:auto; transition:transform 180ms ease; }
+.cli-layout-settings[open] > .cli-layout-summary::after { transform:rotate(90deg); }
+.cli-layout-summary:hover { color:var(--text); background:var(--hover); border-radius:9px; }
+.cli-layout-summary:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; border-radius:9px; }

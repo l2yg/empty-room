@@ -59,7 +59,7 @@ if (historyDirectory && fs.existsSync(historyDirectory)) {
   } catch { send({type:'history-error',message:'CLI 기록 폴더를 읽지 못했습니다. 폴더 권한을 확인해주세요.'}); }
 }
 function info(session) {
-  return { id: session.id, provider: session.provider, name: session.name, cwd: session.cwd, runId: session.runId, workerId: session.workerId, sessionMarker:session.sessionMarker, nativeSessionId: session.nativeSessionId || null, resumedFrom:session.resumedFrom, createdAt:session.createdAt, lastActivityAt:session.lastActivityAt || null, cols: session.terminal.cols, rows: session.terminal.rows, exited: session.exited, interrupted:!!session.interrupted, exitCode: session.exitCode, records: session.records || [] };
+  return { id: session.id, provider: session.provider, name: session.name, cwd: session.cwd, runId: session.runId, workerId: session.workerId, sessionMarker:session.sessionMarker, nativeSessionId: session.nativeSessionId || null, resumedFrom:session.resumedFrom, createdAt:session.createdAt, lastActivityAt:session.lastActivityAt || null, cols: session.terminal.cols, rows: session.terminal.rows, exited: session.exited, interrupted:!!session.interrupted, providerIssue:session.providerIssue||null, exitCode: session.exitCode, records: session.records || [] };
 }
 function markActivity(session) {
   session.lastActivityAt = Date.now() / 1000;
@@ -167,6 +167,12 @@ async function handle(action, params) {
       session.pending += data.length;
       terminal.write(data, () => {
         session.parsed = sequence; session.pending -= data.length;
+        session.issueOutput=((session.issueOutput||'')+data).slice(-4096);
+        const output=session.issueOutput.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,'').replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g,'');
+        if(!session.providerIssue&&/Selected model is at capacity\.\s*Please try a different model\./i.test(output)){
+          session.providerIssue='모델 용량 초과 · 재시도 필요';
+          send({type:'state',...info(session)});
+        }
         scheduleSave(session);
         flow(session);
       });
@@ -202,6 +208,10 @@ async function handle(action, params) {
     if (action === 'write') throw new Error('종료된 터미널 기록은 읽기 전용입니다.');
   }
   const session = find(params.id);
+  if(action==='provider-issue'){
+    if(session.providerIssue){session.providerIssue=params.message;save(session);send({type:'state',...info(session)});}
+    return;
+  }
   if (action === 'interrupt' || action === 'continue') {
     if (session.exited || session.stopping || shuttingDown) return;
     const interrupted = action === 'interrupt';
@@ -252,6 +262,10 @@ async function handle(action, params) {
   if (action === 'write') {
     if (shuttingDown) throw new Error('앱 종료 중에는 CLI에 입력할 수 없습니다.');
     if (session.exited || session.stopping) throw new Error('종료되었거나 중단 중인 터미널입니다.');
+    if(session.providerIssue&&params.data.length){
+      session.providerIssue=null;session.issueOutput='';
+      send({type:'state',...info(session)});scheduleSave(session);
+    }
     session.child.write(params.binary ? Buffer.from(params.data, 'binary') : params.data);
     if (params.data.length) markActivity(session);
     return;

@@ -342,7 +342,7 @@ class Room:
                             "result": w["output"], "error": w["error"]} for w in run["workers"][:len(run["plan"]["workers"])]]
                 text = "원 요청:\n" + run["prompt"] + "\n이번 요청:\n" + (run.get("currentRequest") or run["prompt"]) + "\n워커 보고:\n" + json.dumps(reports, ensure_ascii=False)
                 text += "\n필수 메시지:\n" + json.dumps(run["messages"][-40:], ensure_ascii=False)
-                text += "\n직접 파일을 읽어 실제 산출물과 완료 조건을 확인하세요. 필요한 수정은 retry와 정확한 workerId·message로 지시하세요. 완료 시 사용자에게 전달할 실질적인 답변을 summary에 작성하세요."
+                text += "\n워커가 제출한 산출물·출처·검증 근거를 완료 조건과 대조하세요. 검증 담당 워커의 확인을 직접 재검색·전수 검증으로 반복하지 마세요. 누락·충돌·근거 부족이 있으면 해당 담당 워커에게 retry와 정확한 workerId·message로 보완을 지시하고, 직접 장시간 검증을 떠안지 마세요. 검증하지 않은 항목을 통과로 단정하지 말고 완료 시 사용자에게 전달할 실질적인 답변을 summary에 작성하세요."
                 decision = json.loads(await self.turn(run, coordinator, text, REVIEW_SCHEMA))
                 if run["status"] == "stopped":
                     raise asyncio.CancelledError()

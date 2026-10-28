@@ -9,7 +9,6 @@ const { TerminalSessions } = require('./terminal-sessions.cjs');
 const { ChatAttachments } = require('./chat-attachments.cjs');
 const { TerminalOrchestrator } = require('./terminal-orchestrator.cjs');
 const { EmbeddedBrowsers, prepareBrowserProcess, openBrowserWindow } = require('./embedded-browser.cjs');
-const { MiniMode } = require('./mini-mode.cjs');
 
 const browserProcess = process.argv.includes('--room-browser');
 if (browserProcess) prepareBrowserProcess(app);
@@ -25,25 +24,18 @@ let terminalFocused = false;
 let chatAttachments;
 let orchestrator;
 let embeddedBrowsers;
-let miniMode;
 
 function trusted(event) {
   if (closing) throw new Error('앱 종료 중에는 새 요청을 처리할 수 없습니다.');
-  if (miniMode?.workbench.owns(event))return;
   if (!window || event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame) throw new Error('허용되지 않은 요청입니다.');
 }
 
 function publishRoom(channel,value) {
   if(window&&!window.isDestroyed())window.webContents.send(channel,value);
-  miniMode?.workbench.send(channel,value);
 }
 
 async function nativeDialog(event,open) {
-  const workbench=miniMode?.workbench.owner(event), floating=!!workbench;
-  if(miniMode)miniMode.dialogOpen=true;
-  if(floating)workbench.dialogOpen=true;
-  try {return await open(BrowserWindow.fromWebContents(event.sender));}
-  finally {if(floating)workbench.dialogOpen=false;if(miniMode)miniMode.dialogOpen=false;}
+  return open(BrowserWindow.fromWebContents(event.sender));
 }
 
 app.whenReady().then(async () => {
@@ -166,21 +158,19 @@ app.whenReady().then(async () => {
     if (runs.some(run => !['completed', 'failed', 'stopped'].includes(run.status))) throw new Error('작업을 마친 뒤 에이전트 설정을 변경하세요.');
     const result = action === 'save' ? agentRegistry.save(params) : agentRegistry.add(params);
     await backend.request('terminal.configure', await orchestrator.capabilities());
-    publishRoom('room:event',{type:'workbench.agents'});
+    publishRoom('room:event',{type:'agents.changed'});
     return result;
   });
   ipcMain.handle('room:choose', async (event, kind) => {
     trusted(event);
     const result = await nativeDialog(event,owner=>dialog.showOpenDialog(owner, { properties: [kind === 'project' ? 'openDirectory' : 'openFile'], title: kind === 'project' ? '작업할 프로젝트' : 'CLI 실행 파일' }));
     if(kind==='project'&&!result.canceled&&result.filePaths[0]) {
-      if(miniMode)miniMode.workbench.projectRoot=result.filePaths[0];
-      publishRoom('room:event',{type:'workbench.project',root:result.filePaths[0]});
+      publishRoom('room:event',{type:'project.changed',root:result.filePaths[0]});
     }
     return result.canceled ? null : result.filePaths[0];
   });
   ipcMain.handle('room:appearance', (event, colors) => {
     trusted(event);
-    if(miniMode?.workbench.owns(event))return;
     if (!colors || !/^#[0-9a-f]{6}$/i.test(colors.background) || !/^#[0-9a-f]{6}$/i.test(colors.foreground)) throw new Error('올바르지 않은 테마 색상입니다.');
     window.setBackgroundColor(colors.background);
     if (process.platform === 'win32') window.setTitleBarOverlay({ color: colors.background, symbolColor: colors.foreground });
@@ -194,7 +184,6 @@ app.whenReady().then(async () => {
     icon: path.join(__dirname, '../../resources/app-icon.png'),
     titleBarStyle: 'hidden', titleBarOverlay: { color: '#1B1917', symbolColor: '#EEE8DF', height: 38 },
     webPreferences: { preload: path.join(__dirname, '../preload/index.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true, backgroundThrottling: false } });
-  miniMode = new MiniMode({ app, main: window, backend, ready: starting.then(() => { if (startupError) throw new Error(startupError); }) });
   window.once('ready-to-show', () => window.show());
   window.on('close', event => { if (!closing) { event.preventDefault(); app.quit(); } });
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
@@ -218,7 +207,6 @@ app.on('before-quit', event => {
   event.preventDefault();
   if (closing) return;
   closing = true;
-  miniMode?.close();
   (async () => {
     const failures = [];
     for (const stop of [() => embeddedBrowsers?.close(), () => orchestrator?.close({ terminate: false }), () => terminals?.close(), () => backend?.close()]) {

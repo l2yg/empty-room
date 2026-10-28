@@ -2,11 +2,10 @@ window.RoomTerminalSessions = ({ onError }) => {
   const U = window.RoomUI;
   const sessions = new Map();
   const registry = new Map();
-  const floatingHosts = new Map();
   let workspaceRun = null;
   let activityRun = null, activeWorkers = new Set();
   function syncWorking(entry) {
-    const working = visible(entry) && !entry.info.exited && !entry.info.interrupted && entry.info.runId === activityRun && activeWorkers.has(entry.info.workerId);
+    const working = visible(entry) && !entry.info.exited && !entry.info.interrupted && !entry.info.providerIssue && entry.info.runId === activityRun && activeWorkers.has(entry.info.workerId);
     if (entry.working !== working) { entry.working = working; entry.card.setWorking(working); }
   }
   function setActivity(runId, workerIds) {
@@ -95,6 +94,7 @@ window.RoomTerminalSessions = ({ onError }) => {
           return;
         }
         entry.ready = false;
+        entry.card.host.style.visibility='hidden';
         let failed = false;
         try {
           flushOutput(entry);
@@ -130,6 +130,10 @@ window.RoomTerminalSessions = ({ onError }) => {
             entry.ready = true;
             for (const event of entry.queue) data(entry, event);
             entry.queue = []; fit(entry);
+            await new Promise(resolve=>entry.terminal.write('',resolve));
+            if(!sessions.has(entry.info.id))return;
+            entry.terminal.refresh(0,entry.terminal.rows-1);
+            entry.card.host.style.visibility='';
             entry.terminal.options.cursorBlink = visible(entry) && entry.card.writable && entry.panel.contains(document.activeElement) && !entry.info.exited;
             if (!failed) updateVisibility(entry);
           }
@@ -141,6 +145,7 @@ window.RoomTerminalSessions = ({ onError }) => {
     syncWorking(entry);
     entry.card.setDisabled(entry.info.exited);
     entry.card.setInterrupted(entry.info.interrupted);
+    entry.card.setIssue(entry.info.providerIssue);
     entry.panel.setAttribute('aria-label', entry.info.name + (entry.info.exited ? ' · 종료된 CLI' : entry.info.interrupted ? ' · 작업 중단, CLI 유지' : ' · 실행 중'));
   }
   async function attach(info) {
@@ -267,28 +272,14 @@ window.RoomTerminalSessions = ({ onError }) => {
     return ensure(id);
   }
   async function mount(id, host, fallback = {}) {
-    if(floatingHosts.has(id)&&floatingHosts.get(id)!==host)return false;
     const workerId = host.dataset.workerId;
     const entry = await load(id, fallback);
-    if(floatingHosts.has(id)&&floatingHosts.get(id)!==host)return false;
     if (host.dataset.workerId !== workerId) return false;
     if (!host.isConnected || !host.getClientRects().length || host.dataset.sessionId && host.dataset.sessionId !== id || host.dataset.runId && entry.info.runId && host.dataset.runId !== entry.info.runId) return false;
     if (entry.inSheet) return false;
     if (entry.mountHost !== host || entry.panel.parentElement !== host) { release(host); host.replaceChildren(entry.panel); entry.mountHost = host; }
     host.dataset.sessionId = entry.info.id;
     entry.panel.hidden = false; requestAnimationFrame(() => fit(entry)); return true;
-  }
-  async function pin(id,host,fallback={}) {
-    floatingHosts.set(id,host);
-    try {
-      const mounted=await mount(id,host,fallback);
-      if(!mounted){floatingHosts.delete(id);return false;}
-      document.dispatchEvent(new Event('room:terminal-placement'));return true;
-    }catch(error){floatingHosts.delete(id);throw error;}
-  }
-  function unpin(host) {
-    for(const [id,target] of floatingHosts)if(target===host)floatingHosts.delete(id);
-    release(host);document.dispatchEvent(new Event('room:terminal-placement'));
   }
   async function openSheet(id, fallback = {}, {onClose} = {}) {
     const entry = await load(id, fallback); if (entry.inSheet) return;
@@ -301,10 +292,11 @@ window.RoomTerminalSessions = ({ onError }) => {
     sheet.open(); requestAnimationFrame(() => { fit(entry); if (entry.card.writable) entry.terminal.focus(); });
   }
   let overview = null;
-  async function openAll(runId, sessionIds = [], { container: overviewHost, origins = new Map(), getSlots = () => [], onClose, onReady } = {}) {
+  async function openAll(runId, sessionIds = [], { container: overviewHost, origins = new Map(), getSlots = () => [], isCurrent = () => true, onClose, onReady } = {}) {
     if (overview) return;
     if (!overviewHost) throw new Error('CLI를 표시할 페이지 영역이 필요합니다.');
     const list = await window.room.terminal('list');
+    if(!isCurrent())return;
     const latest = new Map();
     for (const info of [...list].sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0))) if (info.runId === runId || sessionIds.includes(info.id)) latest.set(info.workerId || info.id, info);
     for (const slot of getSlots()) if (!latest.has(slot.workerId)) latest.set(slot.workerId, { ...slot, id: 'slot:' + slot.workerId, placeholder: true });
@@ -356,7 +348,7 @@ window.RoomTerminalSessions = ({ onError }) => {
         const entry = await load(info.id); if (closed) return;
         knownIds.add(entry.info.id); seen.delete(info.id); seen.add(entry.info.id); card.dataset.sessionId = entry.info.id;
         heading.querySelector('span:last-child').textContent = entry.info.exited ? '종료됨' : '실행 중';
-        if (entry.inSheet||floatingHosts.has(entry.info.id)) { loading.textContent = '다른 CLI 창에서 열려 있습니다.'; return; }
+        if (entry.inSheet) { loading.textContent = '다른 CLI 창에서 열려 있습니다.'; return; }
         mounted.push({ entry, previousHost: entry.mountHost }); entry.inSheet = true; entry.panel.hidden = false;
         card.dataset.mounted = 'true';
         host.replaceChildren(entry.panel); document.dispatchEvent(new Event('room:terminal-placement')); requestAnimationFrame(() => fit(entry));
@@ -373,7 +365,7 @@ window.RoomTerminalSessions = ({ onError }) => {
       for (const info of registry.values()) if (info.runId === runId && !knownIds.has(info.id) && !seen.has(info.id) && ![...grid.children].some(card => card.dataset.workerId === (info.workerId || info.id) && card.dataset.placeholder !== 'true')) addCard(info);
       grid.querySelectorAll('.terminal-overview-card').forEach(card => {
         const info = registry.get(card.dataset.sessionId);
-        if (info) card.querySelector('header > span:last-child').textContent = info.exited ? '종료됨' : '실행 중';
+        if (info) card.querySelector('header > span:last-child').textContent = info.exited ? '종료됨' : info.providerIssue || '실행 중';
       });
     };
     overview = { update, close }; overviewHost.append(editor.toolbar,grid);
@@ -382,5 +374,5 @@ window.RoomTerminalSessions = ({ onError }) => {
     return overview;
   }
   document.addEventListener('room:terminal-list', () => overview?.update());
-  return { setWorkspace, setActivity, openProvider, openSheet, openAll, mount, release, pin, unpin, sessions: () => [...registry.values()].map(info => ({ ...info })) };
+  return { setWorkspace, setActivity, openProvider, openSheet, openAll, mount, release, sessions: () => [...registry.values()].map(info => ({ ...info })) };
 };

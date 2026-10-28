@@ -20,3 +20,4 @@
 .cli-layout-resize > span { width:11px; height:11px; background:repeating-linear-gradient(135deg,transparent 0 3px,var(--muted) 3px 4px); clip-path:polygon(100% 0,100% 100%,0 100%); }
 body.is-cli-layout-moving, body.is-cli-layout-moving * { cursor:grabbing !important; user-select:none !important; }
 body.is-cli-layout-resizing, body.is-cli-layout-resizing * { cursor:nwse-resize !important; user-select:none !important; }
+.cli-layout-settings > .cli-layout-toolbar { position:static; border:0; margin:0; background:transparent; padding-top:0; }

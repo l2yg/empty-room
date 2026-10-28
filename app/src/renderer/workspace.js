@@ -105,7 +105,6 @@ window.RoomWorkspace = ({ getRun, getModels = () => [], labels, terminals, relat
   }
   async function openWorkerCli(worker) {
     const run = getRun(); if (!run) return;
-    if(window.roomWorkbench?.openCli){if(overviewControl)await overviewControl.close({animate:false});return window.roomWorkbench.openCli(worker.id);}
     selectedWorkerId = worker.id; selectedParticipants.set(run.id, worker.id);
     if (overviewControl) await overviewControl.close({ animate: false });
     if (getRun()?.id === run.id) render(run);
@@ -137,7 +136,7 @@ window.RoomWorkspace = ({ getRun, getModels = () => [], labels, terminals, relat
       const count = Math.max(current.workers.length, Math.min(8, current.maxWorkers || 4));
       return [{ workerId: 'coordinator', name: '코디네이터' }, ...Array.from({ length: count }, (_, index) => ({ workerId: current.workers[index]?.id || 'worker-' + (index + 1), name: current.workers[index]?.role || '워커 ' + (index + 1), waiting: current.workers[index] ? 'CLI 준비 중' : current.status === 'planning' ? '미배정 · CLI 대기' : '미사용 · CLI 대기' }))];
     };
-    try { await terminals.openAll(run.id, [run.coordinatorTerminalSessionId, ...run.workers.map(worker => worker.terminalSessionId)].filter(Boolean), { container: overviewHost, origins, getSlots, onClose: reset, onReady: control => { overviewControl = control; all.disabled = false; if (getRun()?.id !== run.id) control.close({ animate: false }); } }); }
+    try { await terminals.openAll(run.id, [run.coordinatorTerminalSessionId, ...run.workers.map(worker => worker.terminalSessionId)].filter(Boolean), { container: overviewHost, origins, getSlots, isCurrent:()=>getRun()?.id===run.id, onClose: reset, onReady: control => { overviewControl = control; all.disabled = false; if (getRun()?.id !== run.id) control.close({ animate: false }); } }); }
     catch (error) { reset(); U.toast({ title: error.message, variant: 'info' }); }
     finally { all.disabled = false; if (getRun()?.id !== run.id) overviewControl?.close({ animate: false }); }
   } });
@@ -248,6 +247,8 @@ window.RoomWorkspace = ({ getRun, getModels = () => [], labels, terminals, relat
     if (displayedRun !== (run?.id || null)) {
       selectedWorkerId = selectedParticipants.get(run?.id) || 'coordinator';
       if (overviewControl) overviewControl.close({ animate: false });
+      overviewMode=false;overviewHost.hidden=true;$('room-layout').classList.remove('is-cli-overview');
+      all.replaceChildren(U.icon('terminal'),document.createTextNode('CLI 한 번에 보기'));all.setAttribute('aria-expanded','false');
       if (displayedRun) drafts.set(displayedRun, input.getDraft()); displayedRun = run?.id || null;
       input.setDraft(drafts.get(displayedRun)); $('message-delivery').textContent = 'Ctrl+Enter로 보내기';
     }
@@ -299,5 +300,5 @@ window.RoomWorkspace = ({ getRun, getModels = () => [], labels, terminals, relat
   document.addEventListener('room:terminal-activity', refreshActivityTimes);
   document.addEventListener('room:terminal-list', refreshActivityTimes);
   document.addEventListener('room:workspace-visible', () => renderSelectedCli(getRun()));
-  return { render, closeOverview:()=>overviewControl?.close({animate:false}) };
+  return { render };
 };

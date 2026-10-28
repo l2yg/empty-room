@@ -12,6 +12,13 @@ function withTerminalGrid(session, dimensions, capture) {
       session.cachedSnapshot = undefined;
       session.terminal.resize(cols, rows);
       session.child.resize(cols, rows);
+      // PTY applications redraw asynchronously after ConPTY receives the size.
+      const started=Date.now();let sequence=session.sequence,quietSince=started;
+      while(!session.exited&&!session.disposed&&Date.now()-started<750){
+        await new Promise(resolve=>setTimeout(resolve,30));
+        if(session.sequence!==sequence){sequence=session.sequence;quietSince=Date.now();}
+        if(Date.now()-quietSince>=120)break;
+      }
     }
     await drain();
     return capture();

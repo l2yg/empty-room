@@ -423,15 +423,15 @@ window.RoomUI = (() => {
       notice.append(icon('terminal'),node('p','',emptyMessage)); host.append(notice);
     }
     const cover = node('div', 'ui-cli-card-cover'); cover.tabIndex = 0; cover.setAttribute('role', 'button');
-    let asking = false;
+    let asking = false,issue='';
     const lock = button({text:'잠금',icon:'lock',size:'sm',variant:'ghost',onClick:()=>setLocked(true)});
     header.append(icon('terminal'), node('strong', '', title), state, lock);
     const body = node('div', 'ui-cli-card-body');
     viewport.append(host, cover); body.append(viewport, footer); element.append(header, body);
     function render() {
-      state.textContent = disabled ? '종료됨 · 수동 작성 불가' : interrupted ? '중단 · CLI 유지' : working ? '작업 중' : '';
-      state.hidden = empty || (!disabled && !interrupted && !working);
-      element.dataset.working = String(working && !disabled && !interrupted && !empty);
+      state.textContent = disabled ? '종료됨 · 수동 작성 불가' : issue || (interrupted ? '중단 · CLI 유지' : working ? '작업 중' : '');
+      state.hidden = empty || (!disabled && !interrupted && !working && !issue);
+      element.dataset.working = String(working && !disabled && !interrupted && !empty && !issue);
       footer.hidden = empty || disabled;
       inputState.textContent = locked ? '수동 작성 잠금' : '수동 작성';
       inputState.title = locked ? '클릭하여 수동 작성 잠금 해제' : '클릭하여 수동 작성 잠금';
@@ -481,7 +481,7 @@ window.RoomUI = (() => {
     cover.onkeydown = event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); event.stopPropagation(); unlock(); } };
     appearance(element,{variant,glass});
     setWorkingColor(workingColor); setWorkingHighlightColor(workingHighlightColor); setWorkingAnimation(); render();
-    return {element,host,get writable(){return !locked && !disabled;},setLocked,setWorkingColor,setWorkingHighlightColor,setWorkingAnimation,setWorking(value){working=!!value;render();},setInterrupted(value){interrupted=!!value;render();},setDisabled(value){const previous=!locked&&!disabled;disabled=!!value;if(disabled)locked=true;render();if(previous!==(!locked&&!disabled))onChange?.(!locked&&!disabled);}};
+    return {element,host,get writable(){return !locked && !disabled;},setLocked,setWorkingColor,setWorkingHighlightColor,setWorkingAnimation,setIssue(value){issue=value||'';render();},setWorking(value){working=!!value;render();},setInterrupted(value){interrupted=!!value;render();},setDisabled(value){const previous=!locked&&!disabled;disabled=!!value;if(disabled)locked=true;render();if(previous!==(!locked&&!disabled))onChange?.(!locked&&!disabled);}};
   }
   function cli({ variant, glass, title = 'Agent terminal', lines = [], status = '읽기 전용 미리보기' } = {}) {
     const root = node('section', 'ui-cli'); const header = node('header');
