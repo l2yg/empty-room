@@ -3,8 +3,11 @@ const { EventEmitter } = require('node:events');
 const { StringDecoder } = require('node:string_decoder');
 const fs = require('node:fs');
 const path = require('node:path');
+const { performance } = require('node:perf_hooks');
 const { PendingRequests } = require('./pending-requests.cjs');
 const { killOwnedProcessTree } = require('./owned-process-tree.cjs');
+const maxMessageBytes = 40 * 1024 * 1024;
+const inputWaitMs = 10 * 60 * 1000;
 
 function nativeCodexExecutable(executable,{platform=process.platform,arch=process.arch}={}) {
   if(platform!=='win32'||typeof executable!=='string'||!/\.(cmd|bat)$/i.test(executable))return executable;
@@ -25,8 +28,8 @@ class CodexAppServer extends EventEmitter {
     super();
     this.executable=executable;this.cwd=cwd;this.spawnProcess=spawnProcess;this.terminate=terminate;
     this.experimental=experimental;
-    this.requests=new PendingRequests();this.serverRequests=new Map();this.nextId=1;
-    this.buffer='';this.decoder=new StringDecoder('utf8');this.ready=false;this.closed=false;
+    this.requests=new PendingRequests();this.serverRequests=new Map();this.requestScopes=new Map();this.inputHolds=new Map();this.nextId=1;
+    this.buffer='';this.bufferBytes=0;this.scanOffset=0;this.decoder=new StringDecoder('utf8');this.ready=false;this.closed=false;
   }
 
   start() {
@@ -64,23 +67,62 @@ class CodexAppServer extends EventEmitter {
 
   request(method,params={},timeout=45000) {
     const id=this.nextId++;
-    return this.requests.create(id,timeout,'실행 서버 응답 시간이 초과되었습니다: '+method,done=>this.send({id,method,params},done)).catch(error=>{
+    this.requestScopes.set(id,{method,threadId:params?.threadId});
+    const pending=this.requests.create(id,timeout,'실행 서버 응답 시간이 초과되었습니다: '+method,done=>this.send({id,method,params},done));
+    if(['thread/resume','turn/start','turn/steer'].includes(method))for(const hold of this.inputHolds.values())if(hold.threadId===params?.threadId&&this.requests.pause(id,hold.token))hold.requests.push(id);
+    return pending.catch(error=>{
       if(error.code==='REQUEST_TIMEOUT'&&['turn/start','turn/steer','turn/interrupt'].includes(method)){
         this.ready=false;
         this.fail(error);
         this.close().catch(()=>{});
       }
       throw error;
-    });
+    }).finally(()=>this.requestScopes.delete(id));
+  }
+
+  holdForInput(threadId,requestId) {
+    if(!this.serverRequests.has(requestId)||typeof threadId!=='string'||!threadId)return null;
+    if(this.inputHolds.has(requestId))return this.inputHolds.get(requestId).expiresAt;
+    const hold={token:Symbol('user-input'),threadId,requests:[],timer:null,deadline:performance.now()+inputWaitMs,expiresAt:Date.now()+inputWaitMs};
+    for(const [id,scope]of this.requestScopes)if(scope.threadId===threadId&&['thread/resume','turn/start','turn/steer'].includes(scope.method)&&this.requests.pause(id,hold.token))hold.requests.push(id);
+    this.inputHolds.set(requestId,hold);
+    hold.timer=setTimeout(()=>{if(this.inputHolds.get(requestId)===hold)this.expireInput(requestId);},inputWaitMs);hold.timer.unref?.();
+    return hold.expiresAt;
+  }
+
+  expireInput(requestId) {
+    const hold=this.inputHolds.get(requestId);if(!hold)return;
+    const pending=this.serverRequests.has(requestId);
+    try{if(pending)this.reject(requestId,'사용자 입력 대기 시간이 만료되었습니다. 다시 요청해주세요.');}catch{}
+    finally{this.serverRequests.delete(requestId);this.releaseInput(requestId);}
+    if(pending)this.emit('input-expired',{requestId,threadId:hold.threadId});
+  }
+
+  releaseInput(requestId) {
+    const hold=this.inputHolds.get(requestId);if(!hold)return;
+    this.inputHolds.delete(requestId);clearTimeout(hold.timer);
+    for(const id of hold.requests)this.requests.resume(id,hold.token);
+  }
+
+  clearInputs() {
+    for(const id of this.inputHolds.keys())this.releaseInput(id);
+  }
+
+  inputLive(requestId) {
+    if(!this.serverRequests.has(requestId))return false;
+    const hold=this.inputHolds.get(requestId);
+    if(hold&&(performance.now()>=hold.deadline||Date.now()>=hold.expiresAt)){this.expireInput(requestId);return false;}
+    return true;
   }
 
   receive(text) {
     if(this.closed)return;
-    this.buffer+=text;
-    if(Buffer.byteLength(this.buffer)>8*1024*1024){this.fail(new Error('실행 서버 메시지가 허용 크기를 초과했습니다.'));this.close().catch(()=>{});return;}
+    this.buffer+=text;this.bufferBytes+=Buffer.byteLength(text);
     let newline;
-    while((newline=this.buffer.indexOf('\n'))>=0){
-      const line=this.buffer.slice(0,newline).trim();this.buffer=this.buffer.slice(newline+1);
+    while((newline=this.buffer.indexOf('\n',this.scanOffset))>=0){
+      const raw=this.buffer.slice(0,newline),bytes=Buffer.byteLength(raw);
+      if(bytes>maxMessageBytes){this.buffer='';this.bufferBytes=0;this.scanOffset=0;this.fail(new Error('실행 서버의 단일 메시지가 40MB를 초과했습니다.'));this.close().catch(()=>{});return;}
+      const line=raw.trim();this.buffer=this.buffer.slice(newline+1);this.bufferBytes-=bytes+1;this.scanOffset=0;
       if(!line)continue;
       let message;
       try{message=JSON.parse(line);}catch{this.fail(new Error('실행 서버 메시지 형식이 올바르지 않습니다.'));this.close().catch(()=>{});return;}
@@ -95,29 +137,32 @@ class CodexAppServer extends EventEmitter {
         else this.requests.resolve(message.id,message.result);
       }else if(typeof message.method==='string')this.emit('notification',{method:message.method,params:message.params||{}});
     }
+    this.scanOffset=this.buffer.length;
+    if(this.bufferBytes>maxMessageBytes){this.buffer='';this.bufferBytes=0;this.scanOffset=0;this.fail(new Error('실행 서버의 단일 메시지가 40MB를 초과했습니다.'));this.close().catch(()=>{});}
   }
 
   respond(id,result) {
-    if(!this.serverRequests.has(id))throw new Error('이미 처리되었거나 만료된 실행 요청입니다.');
-    this.send({id,result});this.serverRequests.delete(id);
+    if(!this.inputLive(id))throw new Error('이미 처리되었거나 만료된 실행 요청입니다.');
+    this.send({id,result});this.serverRequests.delete(id);this.releaseInput(id);
   }
 
   reject(id,message='지원하지 않는 실행 요청입니다.') {
     if(!this.serverRequests.has(id))return;
-    this.send({id,error:{code:-32601,message}});this.serverRequests.delete(id);
+    this.send({id,error:{code:-32601,message}});this.serverRequests.delete(id);this.releaseInput(id);
   }
 
   fail(error) {
-    this.requests.fail(error);this.serverRequests.clear();
+    this.requests.fail(error);this.serverRequests.clear();this.clearInputs();this.requestScopes.clear();
     if(!this.closed)this.emit('failure',error);
   }
 
-  discard(id) { this.serverRequests.delete(id); }
+  discard(id) { this.serverRequests.delete(id);this.releaseInput(id); }
 
   async close() {
     if(this.closing)return this.closing;
     this.closed=true;this.ready=false;
-    this.requests.fail(new Error('실행 연결이 종료되었습니다.'));this.serverRequests.clear();
+    this.buffer='';this.bufferBytes=0;this.scanOffset=0;
+    this.requests.fail(new Error('실행 연결이 종료되었습니다.'));this.serverRequests.clear();this.clearInputs();this.requestScopes.clear();
     this.closing=(async()=>{
       if(!this.child||this.exited)return;
       this.child.stdin.end();

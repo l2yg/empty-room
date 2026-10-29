@@ -3,12 +3,13 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src room-media: blob:; connect-src 'none'; object-src 'none'; base-uri 'none'">
   <title>empty-room</title>
   <link rel="stylesheet" href="../../node_modules/pretendard/dist/web/variable/pretendardvariable.css">
   <link rel="stylesheet" href="agent-workspace.css">
   <link rel="stylesheet" href="workspace-routines.css">
   <link rel="stylesheet" href="workspace-documents.css">
+  <link rel="stylesheet" href="workspace-tables.css">
 </head>
 <body>
   <header class="desktop-title"><span class="brand-symbol" aria-hidden="true"></span><span>empty-room</span></header>
@@ -16,7 +17,7 @@
     <aside id="workspace-navigation" class="conversation-sidebar" aria-label="작업실 탐색">
       <div class="sidebar-heading"><strong>작업실</strong><button id="new-chat" class="icon-button" aria-label="새 대화" title="새 대화 · Ctrl N"></button></div>
       <button id="search-open" class="search-launch"><span>대화 검색</span><kbd>Ctrl K</kbd></button>
-      <nav class="workspace-tools" aria-label="작업 도구"><button id="routines-open" class="sidebar-link">루틴 · 예약 작업</button><button id="skills-open" class="sidebar-link">스킬 라이브러리</button></nav>
+      <details id="workspace-tools-disclosure" class="workspace-tools-disclosure"><summary id="workspace-tools-summary">작업 도구</summary><label class="sr-only" for="workspace-tools-search">작업 도구 이름 검색</label><input id="workspace-tools-search" type="search" placeholder="도구 이름 검색" maxlength="100" autocomplete="off"><nav class="workspace-tools" aria-label="작업 도구"><button id="routines-open" class="sidebar-link">루틴 · 예약 작업</button><button id="skills-open" class="sidebar-link">스킬 라이브러리</button></nav><p id="workspace-tools-empty" class="field-help" role="status" hidden>일치하는 도구가 없습니다.</p></details>
       <section class="sidebar-section"><div class="section-heading"><h2>에이전트</h2><div><button id="new-agent" class="text-button">추가</button><button id="agents-manage" class="text-button" aria-label="에이전트 관리">관리</button></div></div><label class="sr-only" for="agent-project-filter">프로젝트별 보기</label><select id="agent-project-filter" class="project-filter"><option value="*">모든 프로젝트</option></select><nav id="agent-list" aria-label="에이전트 목록"></nav></section>
       <section class="sidebar-section"><div class="section-heading"><h2>그룹 대화</h2></div><nav id="conversation-list" aria-label="그룹 대화 목록"></nav></section>
       <div class="sidebar-bottom"><button id="library-open" class="sidebar-link">파일 라이브러리</button><button id="legacy-open" class="sidebar-link">이전 작업 기록 · CLI</button><button id="theme-toggle" class="sidebar-link">다크 모드</button><button id="provider-open" class="connection-button"><span class="connection-dot" id="connection-dot"></span><span id="provider-label">구독 연결 확인</span></button></div>
@@ -43,15 +44,29 @@
   <script src="workspace-permissions.js"></script>
   <script src="workspace-elicitation.js"></script>
   <script src="workspace-message-load.js"></script>
+  <script src="workspace-tables.js"></script>
+  <script src="workspace-spreadsheets.js"></script>
+  <script src="workspace-presentations.js"></script>
   <script src="agent-workspace.js"></script>
+  <script src="workspace-account.js"></script>
+  <script src="workspace-webhooks.js"></script>
   <script src="workspace-routines.js"></script>
   <script src="workspace-skills.js"></script>
+  <script src="workspace-browsers.js"></script>
+  <script src="workspace-voice.js"></script>
+  <script src="workspace-vault.js"></script>
   <script src="workspace-proposals.js"></script>
   <script src="workspace-agents.js"></script>
   <script src="workspace-memory.js"></script>
   <script src="workspace-documents.js"></script>
+  <script src="workspace-file-shares.js"></script>
   <script src="workspace-models.js"></script>
   <script src="workspace-connections.js"></script>
+  <script src="workspace-mcp-editor.js"></script>
   <script src="workspace-permission-settings.js"></script>
+  <script src="workspace-command-rules.js"></script>
+  <script src="workspace-legacy-import.js"></script>
+  <script src="workspace-terminal-history.js"></script>
+  <script src="workspace-tools.js"></script>
 </body>
 </html>

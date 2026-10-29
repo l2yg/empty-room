@@ -4,6 +4,7 @@
 .documents-list{display:grid;gap:6px;align-content:start;max-height:52vh;overflow:auto}
 .document-row{text-align:left;padding:12px;display:grid;gap:6px;overflow-wrap:anywhere}
 .document-row[aria-pressed=true]{background:var(--surface)}
+.document-list-item{display:grid;gap:4px;min-width:0}.document-list-item>.secondary-button{justify-self:start}
 .document-row small,.document-status{font-size:12px;color:var(--muted);line-height:1.7}
 .document-editor textarea{min-height:280px;max-height:50vh;font:14px/1.8 'Pretendard Variable',system-ui,sans-serif;tab-size:2}
 .document-toolbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center}

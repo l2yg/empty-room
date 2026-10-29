@@ -13,7 +13,7 @@
   const create = button('새 문서', () => { if (canLeave()) show(null); }); create.id = 'document-create';
   const query = node('input'); query.id = 'document-search'; query.type = 'search'; query.maxLength = 500; query.placeholder = '이름·본문 검색';
   const pending = node('nav', 'documents-list'); pending.setAttribute('aria-label', '검토할 문서 초안');
-  sidebar.append(create, label('문서 검색', query), pending, list);
+  const pinnedOnly=node('input');pinnedOnly.type='checkbox';pinnedOnly.id='documents-pinned-only';const pinnedLabel=label('고정한 문서만',pinnedOnly);pinnedLabel.className='check-row';sidebar.append(create, label('문서 검색', query),pinnedLabel, pending, list);pinnedOnly.onchange=()=>refreshList();
   const editor = node('form', 'document-editor'); editor.hidden = true;
   const name = node('input'); name.id = 'document-name'; name.required = true; name.maxLength = 200;
   const body = node('textarea'); body.id = 'document-body'; body.maxLength = 200000; body.rows = 14; body.spellcheck = false;
@@ -22,7 +22,12 @@
   const save = node('button', 'primary-button', '저장'); save.id = 'document-save'; save.type = 'submit';
   const previewButton = button('미리보기', togglePreview), historyButton = button('버전 기록', loadHistory), remove = button('삭제', deleteDocument);
   const reject = button('초안 거절', rejectProposal); reject.id = 'document-reject-proposal'; reject.hidden = true;
-  const toolbar = node('div', 'document-toolbar'); toolbar.append(status, previewButton, historyButton, reject, remove, save);
+  const exportButton=button('저장본 내보내기',exportSaved);exportButton.id='document-export';exportButton.title='저장된 현재 버전을 Markdown 파일로 내보냅니다. 변경 중인 내용은 먼저 저장하세요.';
+  const toolbar = node('div', 'document-toolbar'); toolbar.append(status, previewButton, historyButton,exportButton, reject, remove, save);
+  const sharePanel=node('section','document-history'),shareTargets=node('select'),shareList=node('div');sharePanel.hidden=true;
+  const shareButton=button('읽기 공유',async()=>{sharePanel.hidden=!sharePanel.hidden;if(!sharePanel.hidden)await loadShares();}),grantShare=button('선택한 대화에 공유',()=>changeShare(shareTargets.value,true));toolbar.append(shareButton);
+  sharePanel.append(node('h3','','다른 대화에 최신 문서 읽기 공유'),node('p','field-help','이후 저장한 내용도 공유됩니다. 대상 대화의 에이전트는 최신 본문만 읽을 수 있고 원본을 수정할 수 없습니다. 회수해도 이미 읽은 내용이나 대화 기록은 지워지지 않습니다.'),label('공유 대상 대화',shareTargets),grantShare,shareList);
+  const shareAudit=node('details'),shareAuditList=node('div');shareAudit.append(node('summary','','공유 변경 기록 · 최근 50개'),node('p','field-help','이 앱의 사용자 조작 기록입니다. 별도 사용자 인증·서명된 감사 기록은 아니며 문서를 삭제하면 함께 삭제됩니다.'),shareAuditList);sharePanel.append(shareAudit);
   const history = node('section', 'document-history'); history.hidden = true; history.setAttribute('aria-label', '문서 버전 기록');
   const versionSelect = node('select'); versionSelect.id = 'document-revision';
   const versionBody = node('pre'), versionTitle = node('h3'), restore = button('이 버전 복원', restoreVersion); restore.id = 'document-restore';
@@ -34,7 +39,7 @@
   conflict.append(conflictText, latestTitle, latestBody, reload, copy);
   const error = node('p', 'form-error'); error.id = 'documents-error'; error.setAttribute('role', 'alert');
   const empty = node('p', 'detail-path', '문서를 선택하거나 새 문서를 만드세요. 저장한 문서는 이 대화에 보관됩니다.');
-  editor.append(label('문서 이름', name), bodyLabel, preview, toolbar, history, conflict);
+  editor.append(label('문서 이름', name), bodyLabel, preview, toolbar, sharePanel, history, conflict);
   const main = node('div'); main.append(empty, editor); layout.append(sidebar, main); content.append(heading, label('대화', scope), layout, error); dialog.append(content); document.body.append(dialog);
   const markdown = window.markdownit({ html: false, linkify: true, breaks: true });
   let conversations = [], conversationId = '', record = null, baseline = null, proposal = null, busy = false, epoch = 0, listing = 0, historyEpoch = 0, chosenVersion = null, deleted = false;
@@ -43,37 +48,56 @@
   function canLeave() { return !busy && (!dirty() || confirm('저장하지 않은 변경을 버릴까요?')); }
   function requestClose() { if (canLeave()) dialog.close(); }
   function update() {
-    const readonly = archived() || deleted;
+    const readonly = archived() || deleted || record?.readOnlyShared===true;
     name.readOnly = body.readOnly = readonly; name.disabled = body.disabled = busy;
     save.disabled = busy || readonly || (!dirty() && !proposal) || !name.value.trim();
     save.textContent = proposal ? '검토한 내용 저장' : '저장'; reject.hidden = !proposal; reject.disabled = busy;
     create.disabled = busy || !conversationId || archived(); scope.disabled = close.disabled = busy;
     remove.disabled = busy || readonly || !record || !!proposal; historyButton.disabled = busy || !record || !!proposal; restore.disabled = busy || readonly || !chosenVersion || chosenVersion.revision === record?.revision;
     reload.disabled = copy.disabled = busy; copy.disabled ||= archived();
+    exportButton.disabled=busy||!record||!!proposal||deleted||!!dirty();
+    historyButton.disabled ||= record?.readOnlyShared===true;
+    shareButton.disabled=busy||!record||!!proposal||deleted||!!dirty()||record.readOnlyShared===true;grantShare.disabled=busy||archived()||!shareTargets.value;shareTargets.disabled=busy;
     status.textContent = busy ? '처리 중…' : deleted ? '다른 곳에서 삭제된 문서 · 초안은 유지됩니다.' : archived() ? '보관된 대화 · 읽기 전용' : proposal ? '에이전트 초안 · 검토 후 저장하세요.' : dirty() ? '저장하지 않은 변경' : record ? '저장됨 · 버전 ' + record.revision : '새 문서';
+    if(record?.readOnlyShared&&!busy)status.textContent='공유 문서 · 최신 버전 읽기 전용';
   }
+  shareTargets.onchange=update;
+  async function loadShares(){
+    if(!record||record.readOnlyShared)return;const id=record.id,token=epoch;
+    try{
+      const [shares,audit]=await Promise.all([api('shares',{id}),api('share-history',{id})]);if(token!==epoch||record?.id!==id)return;
+      shareList.replaceChildren();shareTargets.replaceChildren();shareAuditList.replaceChildren();
+      for(const chat of conversations.filter(item=>item.id!==record.conversationId&&!item.archived&&!shares.some(share=>share.targetConversationId===item.id))){const option=node('option','',chat.title);option.value=chat.id;shareTargets.append(option);}
+      for(const share of shares){const row=node('p','detail-actions');row.append(node('span','',conversations.find(chat=>chat.id===share.targetConversationId)?.title||'공유 대상 대화'),button('공유 회수',()=>changeShare(share.targetConversationId,false)));shareList.append(row);}
+      for(const event of audit){const row=node('p','field-help');row.textContent=new Date(event.updatedAt*1000).toLocaleString('ko-KR')+' · '+(event.enabled?'공유 허용':'공유 회수')+' · '+(conversations.find(chat=>chat.id===event.targetConversationId)?.title||'대상 대화')+' · 당시 버전 '+event.revision;shareAuditList.append(row);}
+      if(!shares.length)shareList.append(node('p','field-help','공유 중인 대화가 없습니다.'));if(!audit.length)shareAuditList.append(node('p','field-help','공유 변경 기록이 없습니다.'));update();
+    }catch(reason){if(token===epoch)error.textContent=reason.message;}
+  }
+  async function changeShare(target,enabled){if(busy||!record||record.readOnlyShared||dirty()||!target)return;if(!confirm(enabled?'선택한 대화에 이후 변경을 포함한 최신 문서 읽기를 허용할까요?':'이 대화의 이후 문서 읽기를 차단할까요? 이미 전달된 내용은 남습니다.'))return;busy=true;update();try{await api('share',{id:record.id,targetConversationId:target,enabled,expectedRevision:record.revision});await loadShares();}catch(reason){error.textContent=reason.message;}finally{busy=false;update();}}
   function show(item) {
+    sharePanel.hidden=true;
     epoch++; historyEpoch++; record = item; proposal = null; deleted = false; chosenVersion = null;
     baseline = { title: item?.title || '', body: item?.body || '' };
     name.value = baseline.title; body.value = baseline.body; editor.hidden = false; empty.hidden = true;
     preview.hidden = true; bodyLabel.hidden = false; previewButton.textContent = '미리보기'; history.hidden = conflict.hidden = true; reload.hidden = false; error.textContent = ''; update(); renderSelection(); name.focus();
   }
   function reset() { epoch++; historyEpoch++; record = baseline = chosenVersion = proposal = null; editor.hidden = true; empty.hidden = false; conflict.hidden = history.hidden = true; error.textContent = ''; update(); }
-  function renderSelection() { for (const row of list.querySelectorAll('button')) row.setAttribute('aria-pressed', String(row.dataset.id === record?.id)); }
+  function renderSelection() { for (const row of list.querySelectorAll('button[data-id]')) row.setAttribute('aria-pressed', String(row.dataset.id === record?.id)); }
   async function refreshList() {
     const token = ++listing, id = conversationId;
     if (!id) { pending.replaceChildren(); list.replaceChildren(node('p', 'detail-path', '에이전트와 대화를 만든 뒤 문서를 작성하세요.')); return; }
     try {
       const [items, proposals] = await Promise.all([api('search', { conversationId: id, query: query.value }), api('proposals', { conversationId: id })]); if (token !== listing || id !== conversationId || !dialog.open) return;
-      list.replaceChildren(...items.map(item => { const row = button('', () => { if (canLeave()) loadDocument(item.id); }, 'document-row'); row.dataset.id = item.id; row.append(node('strong', '', item.title), node('small', '', '버전 ' + item.revision + ' · ' + new Date(item.updatedAt * 1000).toLocaleString('ko-KR'))); if (query.value) row.append(node('small', '', item.excerpt)); return row; }));
+      const visible=items.filter(item=>!pinnedOnly.checked||item.pinned);
+      list.replaceChildren(...visible.map(item => { const row = button('', () => { if (canLeave()) loadDocument(item.id); }, 'document-row'); row.dataset.id = item.id; row.append(node('strong', '', item.title), node('small', '', '버전 ' + item.revision + ' · ' + new Date(item.updatedAt * 1000).toLocaleString('ko-KR'))); if (query.value) row.append(node('small', '', item.excerpt));const pin=button(item.pinned?'고정 해제':'고정',async()=>{pin.disabled=true;try{await api('pin',{id:item.id,pinned:!item.pinned});await refreshList();}catch(reason){error.textContent=reason.message;}finally{pin.disabled=false;}});pin.setAttribute('aria-label',item.title+' '+(item.pinned?'고정 해제':'고정'));pin.setAttribute('aria-pressed',String(!!item.pinned));const wrapper=node('div','document-list-item');wrapper.append(row,pin);return wrapper; }));
       pending.replaceChildren(...(proposals.length ? [node('h3', '', '검토할 문서 초안')] : []), ...proposals.map(item => button(item.title + ' · ' + (item.targetId ? '수정 제안' : '새 문서'), () => { if (canLeave()) reviewProposal(item.id); }, 'document-row')));
-      if (!items.length) list.append(node('p', 'detail-path', query.value ? '검색 조건에 맞는 문서가 없습니다.' : '아직 문서가 없습니다. 새 문서로 내용을 정리하세요.')); renderSelection();
+      if (!visible.length) list.append(node('p', 'detail-path',pinnedOnly.checked?'이 범위에 고정한 문서가 없습니다.':query.value ? '검색 조건에 맞는 문서가 없습니다.' : '아직 문서가 없습니다. 새 문서로 내용을 정리하세요.')); renderSelection();
     } catch (reason) { if (token === listing) error.textContent = reason.message; }
   }
   async function loadDocument(id) {
     const token = ++epoch; error.textContent = ''; busy = true; update();
-    try { const item = await api('get', { id }); if (token === epoch && dialog.open) show(item); }
-    catch (reason) { if (token === epoch) error.textContent = reason.message; }
+    try { const item = await api('get', { id,conversationId }); if (token === epoch && dialog.open) show(item); }
+    catch (reason) { if (token === epoch){if(record?.readOnlyShared){reset();name.value=body.value='';preview.replaceChildren();}error.textContent = reason.message;} }
     finally { busy = false; update(); }
   }
   async function open() {
@@ -100,7 +124,7 @@
     catch (reason) { error.textContent = reason.message; } finally { busy = false; update(); }
   }
   async function saveDocument(asCopy = false) {
-    if (busy || archived() || !baseline || !name.value.trim() || !asCopy && deleted) return;
+    if (busy || archived() || record?.readOnlyShared || !baseline || !name.value.trim() || !asCopy && deleted) return;
     busy = true; update(); error.textContent = '';
     const current = record;
     try {
@@ -143,8 +167,15 @@
     try { const item = await api('save', { id: current.id, expectedRevision: current.revision, title: version.title, body: version.body }); show(item); await refreshList(); }
     catch (reason) { error.textContent = reason.message; await checkConflict(current); } finally { busy = false; update(); }
   }
+  async function exportSaved(){
+    if(busy||!record||proposal||deleted||dirty())return;
+    busy=true;update();error.textContent='';let result;
+    try{result=await window.room.request('workspace.document.download',{id:record.id,expectedRevision:record.revision});}
+    catch(reason){error.textContent=reason.message;}
+    finally{busy=false;update();if(result?.saved)status.textContent='저장본 내보냄 · 버전 '+result.revision;}
+  }
   async function deleteDocument() {
-    if (!record || !canLeave() || archived() || deleted || !confirm('이 문서와 버전 기록을 모두 삭제할까요? 되돌릴 수 없습니다.')) return;
+    if (!record || record.readOnlyShared || !canLeave() || archived() || deleted || !confirm('이 문서와 버전 기록을 모두 삭제할까요? 되돌릴 수 없습니다.')) return;
     busy = true; update(); error.textContent = ''; const current = record;
     try { await api('delete', { id: current.id, expectedRevision: current.revision }); reset(); await refreshList(); }
     catch (reason) { error.textContent = reason.message; await checkConflict(current); } finally { busy = false; update(); }
@@ -166,6 +197,11 @@
   preview.addEventListener('click', event => { const link = event.target.closest('a'); if (link) { event.preventDefault(); window.room.request('workspace.link.open', { url: link.href }).catch(reason => { error.textContent = reason.message; }); } });
   window.room.subscribe(event => {
     if (!dialog.open) return;
+    if(record?.readOnlyShared&&event.type==='workspace.document.deleted'&&event.id===record.id){reset();name.value=body.value='';preview.replaceChildren();refreshList();return;}
+    if(record?.readOnlyShared&&event.type==='workspace.updated'&&event.kind==='conversation'&&event.item.id===record.conversationId&&event.item.archived){loadDocument(record.id);refreshList();}
+    if(event.type==='workspace.updated'&&event.kind==='document_share'){refreshList();if(record?.readOnlyShared&&record.id===event.item.documentId&&conversationId===event.item.targetConversationId&&!busy)loadDocument(record.id);}
+    if(event.type==='workspace.updated'&&event.kind==='document'&&record?.readOnlyShared&&record.id===event.item.id&&!busy)loadDocument(record.id);
+    if(event.type==='workspace.updated'&&event.kind==='document_pin'&&event.item.conversationId===conversationId)refreshList();
     if (event.type === 'workspace.updated' && event.kind === 'document_proposal' && event.item.conversationId === conversationId) refreshList();
     if (event.type === 'workspace.updated' && event.kind === 'document' && event.item.conversationId === conversationId) { refreshList(); if (!busy && event.item.id === record?.id && event.item.revision !== record.revision) error.textContent = '다른 곳에서 문서가 변경됐습니다. 저장 시 최신 버전을 확인합니다.'; }
     if (event.type === 'workspace.updated' && event.kind === 'conversation') { const index = conversations.findIndex(item => item.id === event.item.id); if (index >= 0) conversations[index] = event.item; update(); }

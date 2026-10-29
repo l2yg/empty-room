@@ -2,6 +2,7 @@ import hashlib
 import math
 import time
 from .workspace_routines import next_monthly, monthly_schedule, next_weekly, weekly_schedule
+from .workspace_routine_events import event_trigger
 
 
 class WorkspaceProposals:
@@ -50,25 +51,34 @@ class WorkspaceProposals:
                 raise ValueError("현재 에이전트에서 사용하는 스킬만 수정할 수 있습니다.")
         payload = {"instructions": w.text(source.get("instructions"), "작업 절차", 12000)} if action == "save" else {}
         if action == "delete":
-            payload = {key: target[key] for key in ("instructions", "name", "description", "title", "intervalSeconds", "nextAt", "weekly", "monthly") if key in target}
+            payload = {key: target[key] for key in ("instructions", "name", "description", "title", "intervalSeconds", "nextAt", "weekly", "monthly", "trigger") if key in target}
         elif kind == "skill":
             payload.update(name=w.text(source.get("name"), "스킬 이름", 80), description=w.text(source.get("description", (target or {}).get("description", "")), "스킬 설명", 500, False))
+            payload["inputVariables"] = w.skills.variables(source.get("inputVariables", (target or {}).get("inputVariables", [])), payload["instructions"])
+            if root.get("demonstrationId"):
+                w.get("skill_demonstration", root["demonstrationId"])
+                payload["demonstrationId"] = root["demonstrationId"]
         else:
             weekly = weekly_schedule(source.get("weekly", (target or {}).get("weekly")))
             monthly = monthly_schedule(source.get("monthly", (target or {}).get("monthly")))
-            interval = source.get("intervalSeconds", 0 if weekly or monthly else (target or {}).get("intervalSeconds", 0))
+            trigger = event_trigger(w, source.get("trigger", (target or {}).get("trigger")), conversation["id"])
+            interval = source.get("intervalSeconds", 0 if weekly or monthly or trigger else (target or {}).get("intervalSeconds", 0))
             if type(interval) is not int or (interval != 0 and not 300 <= interval <= 31536000):
                 raise ValueError("반복 간격은 최소 5분, 최대 1년입니다.")
-            if sum(bool(value) for value in (weekly, monthly, interval)) > 1:
-                raise ValueError("주간 일정·월간 일정·고정 간격은 하나만 지정해주세요.")
+            if sum(bool(value) for value in (weekly, monthly, interval, trigger)) > 1:
+                raise ValueError("주간 일정·월간 일정·고정 간격·이벤트는 하나만 지정해주세요.")
             next_at = source.get("nextAt", (target or {}).get("nextAt", time.time() + max(300, interval)))
-            if type(next_at) not in (float, int) or not math.isfinite(next_at) or next_at <= 0:
-                raise ValueError("다음 실행 시각을 확인해주세요.")
-            if weekly or monthly:
+            if trigger:
+                if "nextAt" in source and next_at is not None:
+                    raise ValueError("이벤트 초안에는 다음 실행 시각을 지정하지 마세요.")
+                next_at = None
+            elif weekly or monthly:
                 if "nextAt" in source and (not target or next_at != target["nextAt"]):
                     raise ValueError("주간·월간 일정의 다음 실행은 달력과 시간대로 계산합니다.")
                 next_at = target["nextAt"] if target and weekly == target.get("weekly") and monthly == target.get("monthly") else next_weekly(weekly, time.time()) if weekly else next_monthly(monthly, time.time())
-            payload.update(title=w.text(source.get("title"), "루틴 이름", 100), intervalSeconds=interval, nextAt=next_at, weekly=weekly, monthly=monthly)
+            if not trigger and (type(next_at) not in (float, int) or not math.isfinite(next_at) or next_at <= 0):
+                raise ValueError("다음 실행 시각을 확인해주세요.")
+            payload.update(title=w.text(source.get("title"), "루틴 이름", 100), intervalSeconds=interval, nextAt=next_at, weekly=weekly, monthly=monthly, trigger=trigger)
         item = {"id": identity, "kind": kind, "conversationId": conversation["id"], "agentId": agent["id"],
                 "rootId": root["id"], "payload": payload, "status": "pending", "createdAt": time.time()}
         item["action"] = action
@@ -99,7 +109,7 @@ class WorkspaceProposals:
             source = params.get("changes", {})
             if not isinstance(source, dict):
                 raise ValueError("수정 내용을 확인해주세요.")
-            allowed = {"name", "description", "instructions"} if item["kind"] == "skill" else {"title", "instructions", "nextAt", "intervalSeconds", "weekly", "monthly"}
+            allowed = {"name", "description", "instructions", "inputVariables"} if item["kind"] == "skill" else {"title", "instructions", "nextAt", "intervalSeconds", "weekly", "monthly", "trigger"}
             if set(source) - allowed:
                 raise ValueError("초안의 대화·소유자·사용 대상을 변경할 수 없습니다.")
             payload = {**item["payload"], **source}
@@ -122,7 +132,7 @@ class WorkspaceProposals:
                 result = w.skills.save({**payload, **({"id": target["id"], "enabledAgentIds": target["enabledAgentIds"]} if target else {"enabledAgentIds": [item["agentId"]] if enabled else []})}, create_id=None if target else item["id"], proposal_id=item["id"])
             else:
                 values = {**payload, **({"id": target["id"]} if target else {}), "conversationId": item["conversationId"], "enabled": enabled}
-                if payload.get("weekly") or payload.get("monthly"):
+                if payload.get("weekly") or payload.get("monthly") or payload.get("trigger"):
                     values.pop("nextAt", None)
                 result = w.routines.save(values, create_id=None if target else item["id"], proposal_id=item["id"])
             item.update(status="accepted", resultId=result["id"], appliedPayload={key: result[key] for key in payload if key in result}, enabled=result.get("enabled", item["agentId"] in result.get("enabledAgentIds", [])))

@@ -7,11 +7,21 @@ from apps.domains.orchestration.attachments import validate_attachments
 from apps.domains.orchestration.memory import ProjectMemory
 from apps.domains.workspace_routines import WorkspaceRoutines
 from apps.domains.workspace_skills import WorkspaceSkills
+from apps.domains.workspace_holidays import holiday_calendars
 from apps.domains.workspace_proposals import WorkspaceProposals
 from apps.domains.workspace_ownership import WorkspaceOwnership
 from apps.domains.workspace_templates import WorkspaceTemplates
 from apps.domains.workspace_documents import WorkspaceDocuments
 from apps.domains.workspace_agent_lifecycle import WorkspaceAgentLifecycle
+from apps.domains.workspace_file_shares import WorkspaceFileShares
+from apps.domains.workspace_legacy import WorkspaceLegacy
+from apps.domains.workspace_spreadsheets import WorkspaceSpreadsheets
+from apps.domains.workspace_spreadsheet_drafts import WorkspaceSpreadsheetDrafts
+from apps.domains.workspace_presentations import WorkspacePresentations
+from apps.domains.workspace_presentation_drafts import WorkspacePresentationDrafts
+from apps.domains.workspace_presentation_proposals import WorkspacePresentationProposals
+from apps.domains.workspace_artifact_recovery import WorkspaceArtifactRecovery
+from apps.domains.workspace_tool_files import WorkspaceToolFiles
 
 
 class AgentWorkspace:
@@ -40,6 +50,9 @@ class AgentWorkspace:
         self.templates = WorkspaceTemplates(self)
         self.documents = WorkspaceDocuments(self)
         self.agent_lifecycle = WorkspaceAgentLifecycle(self)
+        self.file_shares = WorkspaceFileShares(self)
+        self.spreadsheets = WorkspaceSpreadsheets()
+        self.presentations = WorkspacePresentations()
 
     def all(self, kind):
         return [json.loads(row[0]) for row in self.db.execute("SELECT data FROM workspace_objects WHERE kind=? ORDER BY rowid", (kind,))]
@@ -66,8 +79,56 @@ class AgentWorkspace:
         return {"agents": self.all("agent"), "conversations": self.all("conversation")}
 
     async def call(self, method, params):
+        if method == "workspace.runtime.tool.files.save":
+            return WorkspaceToolFiles(self).save(params)
+        if method == "workspace.tool.files.read":
+            return WorkspaceToolFiles(self).read(params)
+        if method == "workspace.runtime.artifact.recovery.prepare":
+            return WorkspaceArtifactRecovery(self).prepare(params)
+        if method == "workspace.runtime.artifact.recovery.get":
+            return WorkspaceArtifactRecovery(self).read(params)
+        if method == "workspace.runtime.artifact.recovery.ack":
+            return WorkspaceArtifactRecovery(self).acknowledge(params)
+        if method == "workspace.runtime.presentation.propose":
+            return await WorkspacePresentationProposals(self).create(params)
+        if method == "workspace.runtime.presentation.proposals":
+            return WorkspacePresentationProposals(self).list(params)
+        if method == "workspace.runtime.presentation.proposal.get":
+            return WorkspacePresentationProposals(self).get(params)
+        if method == "workspace.runtime.presentation.proposal.resolve":
+            return WorkspacePresentationProposals(self).resolve(params)
+        if method == "workspace.runtime.presentation.draft.get":
+            return WorkspacePresentationDrafts(self).read(params)
+        if method == "workspace.runtime.presentation.draft.list":
+            return WorkspacePresentationDrafts(self).list_versions(params)
+        if method == "workspace.runtime.presentation.draft.save":
+            return WorkspacePresentationDrafts(self).save(params)
+        if method == "workspace.runtime.presentation.read":
+            return await self.presentations.call("read", params)
+        if method == "workspace.runtime.presentation.export":
+            return await self.presentations.call("export", params)
+        if method == "workspace.runtime.presentation.review":
+            return await self.presentations.call("review", params)
         if method == "workspace.migration.status":
             return self.all("migration")
+        if method == "workspace.runtime.spreadsheet.read":
+            return await self.spreadsheets.read(params)
+        if method == "workspace.runtime.spreadsheet.export":
+            return await self.spreadsheets.export(params)
+        if method == "workspace.runtime.spreadsheet.draft.get":
+            return WorkspaceSpreadsheetDrafts(self).read(params)
+        if method == "workspace.runtime.spreadsheet.draft.save":
+            return WorkspaceSpreadsheetDrafts(self).save(params)
+        if method == "workspace.runtime.spreadsheet.draft.list":
+            return WorkspaceSpreadsheetDrafts(self).list_versions(params)
+        if method == "workspace.runtime.spreadsheet.draft.check":
+            return await self.spreadsheets.check_draft(params)
+        if method == "workspace.migration.sources":
+            return WorkspaceLegacy(self).sources(params)
+        if method == "workspace.migration.import":
+            return WorkspaceLegacy(self).import_source(params)
+        if method == "workspace.runtime.terminal.document":
+            return WorkspaceLegacy(self).terminal_document(params)
         if method == "workspace.runtime.files.check":
             return self.ownership.check(params)
         if method == "workspace.runtime.files.list":
@@ -120,18 +181,32 @@ class AgentWorkspace:
             return {"messages": [{**{key: item.get(key) for key in ("id", "senderId", "createdAt", "status")}, "body": item["body"][:4000], "truncated": len(item["body"]) > 4000, "attachments": [{key: file.get(key) for key in ("id", "name", "kind")} for file in item.get("attachments", [])], "skills": [{"id": skill["id"], "name": skill["name"]} for skill in item.get("skills", [])]} for item in page], "beforeId": page[0]["id"] if len(messages) > 20 else None}
         if method == "workspace.runtime.proposal":
             return self.proposals.create(params)
+        if method == "workspace.runtime.library":
+            return self.file_shares.runtime(params)
         if method == "workspace.proposal.list":
             return self.proposals.list()
         if method == "workspace.proposal.resolve":
             return self.proposals.resolve(params)
         if method == "workspace.skill.list":
             return self.all("skill")
+        if method == "workspace.skill.demonstration":
+            return self.skills.demonstration(params)
+        if method == "workspace.skill.demonstration.get":
+            return self.get("skill_demonstration", params.get("id"))
+        if method == "workspace.skill.demonstration.list":
+            return self.skills.demonstrations()
+        if method == "workspace.skill.demonstration.delete":
+            return self.skills.delete_demonstration(params.get("id"))
         if method == "workspace.skill.save":
             return self.skills.save(params)
         if method == "workspace.skill.delete":
             return self.skills.delete(params.get("id"))
         if method == "workspace.routine.list":
             return self.routines.list()
+        if method == "workspace.routine.calendars":
+            return holiday_calendars()
+        if method == "workspace.routine.retry":
+            return self.routines.events.retry_event(params)
         if method == "workspace.template.list":
             return self.all("agent_template")
         if method == "workspace.template.builtins":
@@ -153,9 +228,19 @@ class AgentWorkspace:
         if method == "workspace.runtime.document":
             return self.documents.runtime(params)
         if method == "workspace.document.get":
+            if params.get("conversationId"):
+                return self.documents.read_scoped(params.get("id"), params["conversationId"], params.get("revision"))
             return self.documents.get(params.get("id"), params.get("revision"))
+        if method == "workspace.document.shares":
+            return self.documents.shares(params.get("id"))
+        if method == "workspace.document.share":
+            return self.documents.share(params)
+        if method == "workspace.document.share-history":
+            return self.documents.share_history(params.get("id"))
         if method == "workspace.document.history":
             return self.documents.history(params.get("id"))
+        if method == "workspace.document.pin":
+            return self.documents.pin(params.get("id"), params.get("pinned"))
         if method == "workspace.document.save":
             return self.documents.save(params)
         if method == "workspace.document.delete":
@@ -170,6 +255,12 @@ class AgentWorkspace:
             return self.routines.run(params.get("id"), params.get("operationId"))
         if method == "workspace.routine.delete":
             return self.routines.delete(params.get("id"))
+        if method == "workspace.webhook.rotate":
+            return self.routines.events.rotate_webhook_key(params.get("id"))
+        if method == "workspace.webhook.receipts":
+            return self.routines.events.receipts(params.get("id"))
+        if method == "workspace.runtime.webhook.receive":
+            return self.routines.events.receive_webhook(params)
         if method == "workspace.runtime.agent":
             return self.active_agent(params.get("id"))
         if method == "workspace.runtime.session":
@@ -200,10 +291,22 @@ class AgentWorkspace:
             conversation = self.get("conversation", params.get("conversationId"))
             if params.get("senderId") not in conversation["members"]:
                 raise ValueError("대화 참여자의 산출물이 아닙니다.")
-            attachment = validate_attachments([params.get("attachment")])[0]
-            item = {"id": self.text(params.get("id"), "파일 ID", 300), "conversationId": conversation["id"],
-                    "senderId": params["senderId"], "attachment": attachment, "createdAt": time.time()}
+            identity = self.text(params.get("id"), "파일 ID", 300)
+            source = params.get("attachment")
+            if not isinstance(source, dict):
+                raise ValueError("산출물 첨부 정보를 확인해주세요.")
+            metadata = {key: source[key] for key in ("id", "path", "name", "kind", "size", "characters") if key in source}
             with self.db:
+                if not self.db.in_transaction:
+                    self.db.execute("BEGIN IMMEDIATE")
+                row = self.db.execute("SELECT data FROM workspace_objects WHERE kind='artifact' AND id=?", (identity,)).fetchone()
+                if row:
+                    existing = json.loads(row[0])
+                    if existing.get("conversationId") != conversation["id"] or existing.get("senderId") != params["senderId"] or existing.get("attachment") != metadata:
+                        raise ValueError("같은 산출물 ID에 다른 대화·작성자·첨부를 저장할 수 없습니다. 기존 기록은 유지합니다.")
+                    return existing
+                attachment = validate_attachments([source])[0]
+                item = {"id": identity, "conversationId": conversation["id"], "senderId": params["senderId"], "attachment": attachment, "createdAt": time.time()}
                 self.put("artifact", item)
             self.publish("artifact", item)
             return item
@@ -256,15 +359,41 @@ class AgentWorkspace:
                       "files": sorted([item for item in self.all("artifact") if query in item["attachment"]["name"].casefold()], key=lambda item: item["createdAt"], reverse=True)[:100],
                       "documents": self.documents.search(query, limit=20)}
         if method == "workspace.library":
-            conversation_id = params.get("conversationId")
-            if conversation_id:
-                self.get("conversation", conversation_id)
-            items = self.all("artifact")
-            for message in self.all("message"):
-                items.extend({"id": "attachment:" + message["id"] + ":" + item["id"], "conversationId": message["conversationId"],
-                              "senderId": message["senderId"], "attachment": item, "createdAt": message["createdAt"]} for item in message.get("attachments", []))
-            return sorted([item for item in items if not conversation_id or item["conversationId"] == conversation_id], key=lambda item: item["createdAt"], reverse=True)
+            return self.library(params.get("conversationId"))
+        if method == "workspace.library.shares":
+            return self.file_shares.list(params.get("id"))
+        if method == "workspace.library.share":
+            return self.file_shares.change(params)
+        if method == "workspace.library.share-history":
+            return self.file_shares.history(params.get("id"))
+        if method == "workspace.library.pin":
+            if type(params.get("pinned")) is not bool:
+                raise ValueError("파일 고정 여부는 참/거짓이어야 합니다.")
+            identity = self.text(params.get("id"), "파일 ID", 600)
+            source = next((item for item in self.library() if item["id"] == identity), None)
+            if not source:
+                raise ValueError("보관함에서 파일을 찾을 수 없습니다.")
+            item = {"id": identity, "conversationId": source["conversationId"], "pinned": params["pinned"], "updatedAt": time.time()}
+            with self.db:
+                if item["pinned"]:
+                    self.put("library_pin", item)
+                else:
+                    self.db.execute("DELETE FROM workspace_objects WHERE kind='library_pin' AND id=?", (identity,))
+            self.publish("library_pin", item)
+            return item
         raise ValueError("허용되지 않은 워크스페이스 요청입니다.")
+
+    def library(self, conversation_id=None):
+        if conversation_id:
+            self.get("conversation", conversation_id)
+        items = self.all("artifact")
+        for message in self.all("message"):
+            items.extend({"id": "attachment:" + message["id"] + ":" + attachment["id"], "conversationId": message["conversationId"],
+                          "senderId": message["senderId"], "attachment": attachment, "createdAt": message["createdAt"]} for attachment in message.get("attachments", []))
+        pins = {item["id"]: item for item in self.all("library_pin")}
+        shared = self.file_shares.visible_ids(conversation_id, items) if conversation_id else set()
+        result = [{**item, "readOnlyShared": bool(conversation_id and item["conversationId"] != conversation_id), "pinned": item["id"] in pins, "pinnedAt": pins.get(item["id"], {}).get("updatedAt")} for item in items if not conversation_id or item["conversationId"] == conversation_id or item["id"] in shared]
+        return sorted(result, key=lambda item: (item["pinned"], item["pinnedAt"] or 0, item["createdAt"]), reverse=True)
 
     def runtime_message(self, params):
         conversation = self.get("conversation", params.get("conversationId"))
@@ -283,7 +412,7 @@ class AgentWorkspace:
         item.update(body=self.text(params.get("body", ""), "응답", 200000, False), status=status,
                     kind=params.get("kind", "message"), updatedAt=time.time())
         if params.get("details") is not None:
-            details = params["details"]
+            details = copy.deepcopy(params["details"])
             if not isinstance(details, dict) or len(json.dumps(details, ensure_ascii=False)) > 32000:
                 raise ValueError("실행 기록 크기를 확인해주세요.")
             item["details"] = details
@@ -291,6 +420,32 @@ class AgentWorkspace:
         if not previous:
             conversation["unread"] += 1
         with self.db:
+            if not self.db.in_transaction:
+                self.db.execute("BEGIN IMMEDIATE")
+            if item["kind"] == "tool":
+                details = item.setdefault("details", {})
+                pending = self.db.execute("SELECT json_extract(data,'$.id'),json_extract(data,'$.conversationId'),json_extract(data,'$.senderId'),json_type(data,'$.pending'),json_array_length(data,'$.pending'),json_type(data,'$.references'),json_array_length(data,'$.references') FROM workspace_objects WHERE kind='artifact_recovery' AND id=?", (identity,)).fetchone()
+                if pending:
+                    if pending[0] != identity or pending[1] != conversation["id"] or pending[2] != sender or pending[3] != "array" or type(pending[4]) is not int or pending[5] != "array" or type(pending[6]) is not int or not 0 <= pending[4] <= pending[6] <= 1000:
+                        raise ValueError("보관 대기 목록과 실행 기록의 연결을 확인할 수 없습니다.")
+                    details["pendingArtifactCount"] = pending[4]
+                    details.pop("pendingArtifacts", None)
+                    counts = details.setdefault("resultFiles", {})
+                    if not isinstance(counts, dict) or any(type(counts.get(key, 0)) is not int or counts.get(key, 0) < 0 for key in ("saved", "failed")):
+                        raise ValueError("산출물 보관 결과 개수를 확인할 수 없습니다.")
+                    requested = counts.get("requested", pending[6])
+                    if type(requested) is not int or requested < pending[6]:
+                        raise ValueError("산출물 보관 시도 개수를 확인할 수 없습니다.")
+                    counts["saved"] = max(min(requested, counts.get("saved", 0)), pending[6] - pending[4])
+                    counts["failed"] = min(counts.get("failed", 0), requested - counts["saved"])
+                manifest = self.db.execute("SELECT json_extract(data,'$.id'),json_extract(data,'$.conversationId'),json_extract(data,'$.senderId'),json_extract(data,'$.revision'),json_type(data,'$.files'),json_array_length(data,'$.files') FROM workspace_objects WHERE kind='tool_file_manifest' AND id=?", (identity,)).fetchone()
+                if manifest:
+                    if manifest[0] != identity or manifest[1] != conversation["id"] or manifest[2] != sender or details.get("type") != "fileChange" or not isinstance(manifest[3], str) or len(manifest[3]) != 64 or any(char not in "0123456789abcdef" for char in manifest[3]) or manifest[4] != "array" or type(manifest[5]) is not int or not 0 <= manifest[5] <= 10000:
+                        raise ValueError("전체 파일 목록과 실행 기록의 연결을 확인할 수 없습니다.")
+                    details.update(fileListAvailable=True, fileListRevision=manifest[3], fileListTotal=manifest[5])
+                    details.pop("fileListError", None)
+                if len(json.dumps(details, ensure_ascii=False)) > 32000:
+                    raise ValueError("보관 정보가 합쳐진 실행 기록의 크기를 확인해주세요.")
             self.put("message", item)
             self.put("conversation", conversation)
         self.publish("message", item)
@@ -342,7 +497,7 @@ class AgentWorkspace:
 
     def agent_settings(self, params, existing=None):
         item = existing or {}
-        for key in ("canCommunicate", "requestPermissions"):
+        for key in ("canCommunicate", "requestPermissions", "shellTools"):
             if key in params and type(params[key]) is not bool:
                 raise ValueError(key + " 값은 참/거짓이어야 합니다.")
         provider = params.get("provider", item.get("provider", "codex"))
@@ -356,7 +511,8 @@ class AgentWorkspace:
                     effort=self.text(params.get("effort", item.get("effort", "")), "추론 강도", 64, False),
                     projectRoot=self.text(params.get("projectRoot", item.get("projectRoot", "")), "프로젝트", 4096, False),
                     canCommunicate=params.get("canCommunicate", item.get("canCommunicate", True)),
-                    requestPermissions=params.get("requestPermissions", item.get("requestPermissions", False)))
+                    requestPermissions=params.get("requestPermissions", item.get("requestPermissions", False)),
+                    shellTools=params.get("shellTools", item.get("shellTools", True)))
 
     def active_agent(self, identity):
         agent = self.get("agent", identity)
@@ -424,7 +580,7 @@ class AgentWorkspace:
             raise ValueError("실패하거나 중단된 대상이 없습니다.")
         return self.message_send({"conversationId": source["conversationId"], "clientOperationId": operation,
                                   "body": source["body"], "targets": targets, "attachments": source.get("attachments", []),
-                                  "skillIds": [skill["id"] for skill in source.get("skills", [])], "replyTo": source.get("replyTo")}, retry_of=source["id"])
+                                  "skillIds": [skill["id"] for skill in source.get("skills", [])], "skillInputs": {skill["id"]: skill.get("inputValues", {}) for skill in source.get("skills", [])}, "replyTo": source.get("replyTo"), **({"demonstrationId": source["demonstrationId"]} if source.get("demonstrationId") else {})}, retry_of=source["id"])
 
     def message_send(self, params, retry_of=None):
         conversation = self.get("conversation", params.get("conversationId"))
@@ -446,11 +602,15 @@ class AgentWorkspace:
         if reply and self.get("message", reply)["conversationId"] != conversation["id"]:
             raise ValueError("같은 대화의 메시지에만 답할 수 있습니다.")
         attachments = validate_attachments(params.get("attachments"))
-        skills = self.skills.resolve(params.get("skillIds"), targets)
+        skills = self.skills.resolve(params.get("skillIds"), targets, params.get("skillInputs"), require_inputs=True)
         item = {"id": uuid.uuid4().hex, "conversationId": conversation["id"], "senderId": "user",
                 "body": self.text(params.get("body", ""), "메시지", required=not attachments and not skills), "targets": list(dict.fromkeys(targets)), "attachments": attachments, "skills": skills,
                 "replyTo": reply, "status": "queued", "reactions": {}, "createdAt": time.time()}
         conversation["updatedAt"] = item["createdAt"]
+        if "demonstrationId" in params:
+            demonstration_id = self.text(params["demonstrationId"], "시연 자료 ID", 80)
+            self.get("skill_demonstration", demonstration_id)
+            item["demonstrationId"] = demonstration_id
         if retry_of:
             item["retryOf"] = retry_of
         with self.db:

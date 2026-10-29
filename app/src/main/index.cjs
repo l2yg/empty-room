@@ -1,4 +1,10 @@
-const { app, BrowserWindow, ipcMain, dialog, shell, Menu, clipboard, nativeImage } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, Menu, clipboard, nativeImage, protocol, safeStorage } = require('electron');
+const { installMediaProtocol } = require('./workspace-media.cjs');
+const { captureToolResult } = require('./workspace-tool-results.cjs');
+const { WorkspaceVault } = require('./workspace-vault.cjs');
+const { WorkspaceMcpConfig } = require('./workspace-mcp-config.cjs');
+const { WorkspaceCommandRules } = require('./workspace-command-rules.cjs');
+const { WorkspaceTerminalHistory } = require('./workspace-terminal-history.cjs');
 const fs = require('node:fs');
 const path = require('node:path');
 const { findCodex } = require('./cli-discovery.cjs');
@@ -11,10 +17,16 @@ const { TerminalOrchestrator } = require('./terminal-orchestrator.cjs');
 const { WorkspaceRuntime } = require('./workspace-runtime.cjs');
 const { registerProjectFiles } = require('./workspace-files.cjs');
 const { exportTemplate } = require('./workspace-template-export.cjs');
+const { exportDocument,downloadAttachment,exportTable,exportSpreadsheet,exportSpreadsheetDraft,importSpreadsheetDraft,exportPresentation,exportPresentationDraft,importPresentationDraft } = require('./workspace-exports.cjs');
+const { WorkspaceWebhooks } = require('./workspace-webhooks.cjs');
 const { EmbeddedBrowsers, prepareBrowserProcess, openBrowserWindow } = require('./embedded-browser.cjs');
 
 const browserProcess = process.argv.includes('--room-browser');
-if (browserProcess) prepareBrowserProcess(app);
+let commandRules,commandRulesSaving=false,commandRulesReloading=false;
+let terminalHistory;
+const artifactRelinks=new Set();
+const browserPrepared = browserProcess ? prepareBrowserProcess(app) : false;
+if (!browserProcess) protocol.registerSchemesAsPrivileged([{ scheme: 'room-media', privileges: { standard: true, secure: true, stream: true } }]);
 
 let window;
 let backend;
@@ -28,6 +40,7 @@ let chatAttachments;
 let orchestrator;
 let embeddedBrowsers;
 let workspaceRuntime;
+let workspaceWebhooks;
 
 function trusted(event) {
   if (closing) throw new Error('앱 종료 중에는 새 요청을 처리할 수 없습니다.');
@@ -41,10 +54,30 @@ function publishRoom(channel,value) {
 async function nativeDialog(event,open) {
   return open(BrowserWindow.fromWebContents(event.sender));
 }
+function vaultScopeParams(params,vault){
+  if(!params?.scopeMode)return params;
+  const {scopeMode,...result}=params;
+  if(!['preserve','turn','message','once','persistent'].includes(scopeMode)||!Array.isArray(params.allowedTargets)||params.allowedTargets.length>20)throw new Error('비밀의 작업 사용 범위를 확인해주세요.');
+  const existing=params.id?vault.list().items.find(item=>item.id===params.id):null;
+  result.allowedTargets=params.allowedTargets.map(target=>{
+    if(!target||Object.keys(target).some(key=>!['runId','workerId','turnId','expiresAt','singleUse','messageScope'].includes(key))||!['runId','workerId'].every(key=>typeof target[key]==='string'&&target[key].length>0&&target[key].length<=300))throw new Error('사용할 작업 공간·에이전트를 확인해주세요.');
+    const base={runId:target.runId,workerId:target.workerId};
+    if(scopeMode==='persistent')return base;
+    const previous=existing?.allowedTargets.find(item=>item.runId===target.runId&&item.workerId===target.workerId);
+    if(scopeMode==='preserve'&&previous)return previous;
+    const turnId=workspaceRuntime.vaultTurn(target.runId,target.workerId);
+    if(!turnId)throw new Error('선택한 작업 공간의 진행 중인 새 에이전트 작업을 확인해주세요. 임시 범위는 현재 작업에만 설정할 수 있습니다.');
+    const messageScope=scopeMode==='message'?workspaceRuntime.vaultMessage(target.runId,target.workerId):null;
+    if(scopeMode==='message'&&!messageScope)throw new Error('현재 처리 중인 사용자 메시지를 확인해주세요. 동료 인계나 메시지 전송 중에는 메시지 범위를 설정할 수 없습니다.');
+    return {...base,turnId,expiresAt:Date.now()+15*60*1000,...(scopeMode==='once'?{singleUse:true}:{}),...(messageScope?{messageScope}:{})};
+  });return result;
+}
 
 app.whenReady().then(async () => {
-  if (browserProcess) { openBrowserWindow(app, BrowserWindow); return; }
+  if (browserProcess) { if(browserPrepared)openBrowserWindow(app, BrowserWindow);return; }
   chatAttachments = new ChatAttachments(app);
+  const workspaceVault = new WorkspaceVault(app, safeStorage);
+  const workspaceMcpConfig = new WorkspaceMcpConfig();
   ipcMain.handle('room:attachments', async (event, action, params = {}) => {
     trusted(event);
     if (action === 'choose') {
@@ -54,6 +87,7 @@ app.whenReady().then(async () => {
     if (action === 'register') return chatAttachments.register(params.paths);
     if (action === 'text') return chatAttachments.pastedText(params.text);
     if (action === 'image') return chatAttachments.pastedImage(params.bytes);
+    if (action === 'audio') return chatAttachments.audioMemo(params.bytes);
     if (action === 'preview') return chatAttachments.preview(params.id);
     if (action === 'thumbnail') return chatAttachments.describe(chatAttachments.get(params.id)).thumbnail || '';
     if (action === 'reveal') { shell.showItemInFolder(chatAttachments.get(params.id).path); return; }
@@ -83,17 +117,25 @@ app.whenReady().then(async () => {
   });
   ipcMain.on('room:terminal-focus', (event, focused) => { if (closing) return; trusted(event); terminalFocused = focused === true; });
   backend = new Backend(app);
+  workspaceWebhooks=new WorkspaceWebhooks({backend,publish:event=>publishRoom('room:event',event)});
   agentRegistry ||= new AgentRegistry(app, findCodex);
   embeddedBrowsers = new EmbeddedBrowsers(app);
   embeddedBrowsers.on('changed', () => publishRoom('room:event', { type: 'browser.changed' }));
-  ipcMain.handle('room:browser', (event, action, params = {}) => {
+  ipcMain.handle('room:browser', async (event, action, params = {}) => {
     trusted(event);
     if (action === 'list') return embeddedBrowsers.list();
+    if(['demonstration-start','demonstration-stop','demonstration-discard'].includes(action)&&typeof params.runId==='string'&&typeof params.workerId==='string')return embeddedBrowsers.demonstration(params.runId,params.workerId,action.slice('demonstration-'.length));
+    if(action==='capture-demonstration'&&typeof params.runId==='string'&&typeof params.workerId==='string'){
+      const bytes=await embeddedBrowsers.captureDemonstration(params.runId,params.workerId);trusted(event);
+      return chatAttachments.pastedImage(bytes);
+    }
+    if (action === 'recover' && typeof params.runId === 'string' && typeof params.workerId === 'string') return embeddedBrowsers.recover(params.runId, params.workerId);
+    if (['takeover','resume'].includes(action) && typeof params.runId === 'string' && typeof params.workerId === 'string') return embeddedBrowsers.control(params.runId, params.workerId, action === 'takeover');
     if (action === 'show' && typeof params.runId === 'string' && typeof params.workerId === 'string') return embeddedBrowsers.show(params.runId, params.workerId);
     throw new Error('허용되지 않은 브라우저 요청입니다.');
   });
   orchestrator = new TerminalOrchestrator({ app, terminals, registry: agentRegistry, backend, browsers: embeddedBrowsers });
-  workspaceRuntime = new WorkspaceRuntime({backend,resolveExecutable:()=>agentRegistry.terminal('codex')?.executable||findCodex(),home:app.getPath('home'),publish:event=>publishRoom('room:event',event),registerArtifact:(agent,files)=>registerProjectFiles(agent,files,{home:app.getPath('home'),attachments:chatAttachments})});
+  workspaceRuntime = new WorkspaceRuntime({backend,resolveExecutable:()=>agentRegistry.terminal('codex')?.executable||findCodex(),home:app.getPath('home'),publish:event=>publishRoom('room:event',event),readAttachment:(id,options)=>chatAttachments.readForModel(id,options),browserWorkspace:packet=>embeddedBrowsers.workspace(packet),registerToolResult:result=>captureToolResult(result,chatAttachments),registerArtifact:(agent,files)=>registerProjectFiles(agent,files,{home:app.getPath('home'),attachments:chatAttachments,withStatus:true})});
   backend.on('event', event => {
     if(event.type==='workspace.execute'){workspaceRuntime.execute(event.message).catch(error=>publishRoom('room:event',{type:'workspace.error',message:error.message}));return;}
     if (event.type === 'run.updated' && ['completed', 'failed', 'stopped', 'blocked'].includes(event.run?.status)) embeddedBrowsers.closeRun(event.run.id).catch(error => console.error('내장 브라우저 종료 실패:', error.message));
@@ -104,14 +146,179 @@ app.whenReady().then(async () => {
   ipcMain.handle('room:request', async (event, method, params) => {
     trusted(event);
     validateMethod(method);
+    if(method==='workspace.artifact.relink'){
+      if(!params||Object.keys(params).some(key=>key!=='id')||typeof params.id!=='string'||!params.id||params.id.trim()!==params.id||params.id.length>240)throw new Error('다시 연결할 실행 기록을 선택해주세요.');
+      if(artifactRelinks.has(params.id))throw new Error('이 실행 기록의 보관을 다시 연결하는 중입니다.');
+      const active=()=>[...workspaceRuntime.contexts.values()].some(context=>[...context.items.values()].some(item=>item.id===params.id));
+      if(active())throw new Error('현재 실행의 산출물 처리가 끝난 뒤 다시 연결해주세요.');
+      artifactRelinks.add(params.id);
+      try{
+        await starting;if(startupError)throw new Error(startupError);trusted(event);
+        const source=await backend.request('workspace.runtime.artifact.recovery.get',{id:params.id});trusted(event);
+        if(active())throw new Error('해당 실행 기록을 현재 처리 중입니다. 완료 후 다시 연결해주세요.');
+        const results=[];
+        for(let offset=0;offset<source.pending.length;offset+=100){
+          results.push(...await Promise.allSettled(source.pending.slice(offset,offset+100).map(async ref=>{
+            const attachment=chatAttachments.metadata(ref.attachmentId);
+            return backend.request('workspace.runtime.artifact',{id:ref.id,conversationId:source.conversationId,senderId:source.senderId,attachment});
+          })));
+        }
+        const accepted=source.pending.filter((_,index)=>results[index].status==='fulfilled').map(ref=>ref.id);
+        const result=await backend.request('workspace.runtime.artifact.recovery.ack',{id:params.id,accepted});trusted(event);
+        if(results.some(result=>result.status==='rejected'))throw new Error('일부 보관 연결에 실패했습니다. 남은 항목은 실행 기록에 유지합니다. 원본 파일과 대화 권한을 확인해주세요.');
+        return result;
+      }finally{artifactRelinks.delete(params.id);}
+    }
+    if(method==='workspace.presentation.draft.export'){
+      await starting;if(startupError)throw new Error(startupError);trusted(event);
+      return exportPresentationDraft({attachments:chatAttachments,backend,showSaveDialog:options=>nativeDialog(event,parent=>dialog.showSaveDialog(parent,options)),writeFile:fs.promises.writeFile},params);
+    }
+    if(method==='workspace.presentation.draft.import'){
+      await starting;if(startupError)throw new Error(startupError);trusted(event);
+      const result=await importPresentationDraft({attachments:chatAttachments,backend,showOpenDialog:options=>nativeDialog(event,parent=>dialog.showOpenDialog(parent,options))},params);trusted(event);return result;
+    }
+    if(['workspace.presentation.proposals','workspace.presentation.proposal.get','workspace.presentation.proposal.resolve'].includes(method)){
+      if(!params||Object.keys(params).some(key=>!['id','revision','proposalId','approved','expectedRevision','selectedIndexes'].includes(key))||typeof params.id!=='string'||typeof params.revision!=='string'||!/^[a-f0-9]{64}$/.test(params.revision)||JSON.stringify(params).length>32000)throw new Error('PPTX 제안의 원본 버전을 확인해주세요.');
+      const source=chatAttachments.metadata(params.id);if(!/\.pptx$/i.test(source.name))throw new Error('PPTX 첨부를 선택해주세요.');
+      await starting;if(startupError)throw new Error(startupError);trusted(event);
+      const {id,...data}=params;const result=await backend.request(method.replace('workspace.presentation.','workspace.runtime.presentation.'),{...data,attachmentId:id});trusted(event);return result;
+    }
+    if(method==='workspace.presentation.draft.get'||method==='workspace.presentation.draft.save'||method==='workspace.presentation.draft.list'){
+      if(!params||Object.keys(params).some(key=>!['id','revision','expectedRevision','edits','slideIndex','slideOrder','unsaved','cursor'].includes(key))||typeof params.id!=='string'||typeof params.revision!=='string'||!/^[a-f0-9]{64}$/.test(params.revision)||JSON.stringify(params).length>2000000)throw new Error('PPTX 초안의 원본과 한도를 확인해주세요.');
+      const source=chatAttachments.metadata(params.id);if(!/\.pptx$/i.test(source.name))throw new Error('PPTX 첨부를 선택해주세요.');
+      await starting;if(startupError)throw new Error(startupError);trusted(event);
+      const {id,...data}=params;const result=await backend.request(method.replace('workspace.presentation.','workspace.runtime.presentation.'),{...data,attachmentId:id});trusted(event);return result;
+    }
+    if(method==='workspace.presentation.read'){
+      if(!params||Object.keys(params).some(key=>!['id','revision','slideIndex'].includes(key))||typeof params.id!=='string'||params.revision!==undefined&&(typeof params.revision!=='string'||!/^[a-f0-9]{64}$/.test(params.revision))||params.slideIndex!==undefined&&(!Number.isSafeInteger(params.slideIndex)||params.slideIndex<1||params.slideIndex>200))throw new Error('PPTX 첨부·원본 버전·슬라이드를 확인해주세요.');
+      const source=chatAttachments.metadata(params.id);if(!/\.pptx$/i.test(source.name))throw new Error('PPTX 첨부를 선택해주세요.');
+      await starting;if(startupError)throw new Error(startupError);trusted(event);
+      const result=await backend.request('workspace.runtime.presentation.read',{path:source.path,...(params.revision!==undefined?{revision:params.revision}:{}),...(params.slideIndex!==undefined?{slideIndex:params.slideIndex}:{})});trusted(event);return result;
+    }
+    if(method==='workspace.presentation.download'){
+      await starting;if(startupError)throw new Error(startupError);trusted(event);
+      return exportPresentation({attachments:chatAttachments,backend,showSaveDialog:options=>nativeDialog(event,parent=>dialog.showSaveDialog(parent,options)),writeFile:fs.promises.writeFile},params);
+    }
+    if(method==='workspace.spreadsheet.draft.export'){
+      await starting;if(startupError)throw new Error(startupError);trusted(event);
+      return exportSpreadsheetDraft({attachments:chatAttachments,backend,showSaveDialog:options=>nativeDialog(event,parent=>dialog.showSaveDialog(parent,options)),writeFile:fs.promises.writeFile},params);
+    }
+    if(method==='workspace.spreadsheet.draft.import'){
+      await starting;if(startupError)throw new Error(startupError);trusted(event);
+      const result=await importSpreadsheetDraft({attachments:chatAttachments,backend,showOpenDialog:options=>nativeDialog(event,parent=>dialog.showOpenDialog(parent,options))},params);trusted(event);return result;
+    }
+    if(method==='workspace.spreadsheet.draft.get'||method==='workspace.spreadsheet.draft.save'||method==='workspace.spreadsheet.draft.list'){
+      if(!params||Object.keys(params).some(key=>!['id','revision','expectedRevision','edits','unsaved','view','cursor'].includes(key))||typeof params.id!=='string'||typeof params.revision!=='string'||!/^[a-f0-9]{64}$/.test(params.revision))throw new Error('초안의 스프레드시트 원본을 확인해주세요.');
+      const source=chatAttachments.metadata(params.id);if(!/\.xlsx$/i.test(source.name))throw new Error('XLSX 첨부 파일을 선택해주세요.');
+      if(method.endsWith('.save')&&(!Array.isArray(params.edits)||params.edits.length>5000||JSON.stringify(params).length>2000000))throw new Error('초안의 셀 수·크기를 확인해주세요.');
+      await starting;if(startupError)throw new Error(startupError);trusted(event);
+      const {id,...data}=params;const result=await backend.request(method.replace('workspace.spreadsheet.','workspace.runtime.spreadsheet.'),{...data,attachmentId:id});trusted(event);return result;
+    }
+    if(method==='workspace.spreadsheet.download'){
+      await starting;if(startupError)throw new Error(startupError);trusted(event);
+      return exportSpreadsheet({attachments:chatAttachments,backend,showSaveDialog:options=>nativeDialog(event,parent=>dialog.showSaveDialog(parent,options)),writeFile:fs.promises.writeFile},params);
+    }
+    if(method==='workspace.spreadsheet.read'){
+      if(!params||Object.keys(params).some(key=>!['id','sheet','revision','startRow','startColumn'].includes(key))||typeof params.id!=='string'||params.startRow!==undefined&&(!Number.isSafeInteger(params.startRow)||params.startRow<1||params.startRow>1048576)||params.startColumn!==undefined&&(!Number.isSafeInteger(params.startColumn)||params.startColumn<1||params.startColumn>16384))throw new Error('미리볼 스프레드시트와 시작 셀을 확인해주세요.');
+      const source=chatAttachments.metadata(params.id);if(!/\.xlsx$/i.test(source.name))throw new Error('XLSX 첨부 파일을 선택해주세요.');
+      await starting;if(startupError)throw new Error(startupError);trusted(event);
+      const result=await backend.request('workspace.runtime.spreadsheet.read',{path:source.path,sheet:params.sheet,revision:params.revision,...(params.startRow!==undefined?{startRow:params.startRow}:{}),...(params.startColumn!==undefined?{startColumn:params.startColumn}:{})});
+      trusted(event);return result;
+    }
+    if(method==='workspace.terminalHistory.list'||method==='workspace.terminalHistory.read')return (terminalHistory??=new WorkspaceTerminalHistory(app)).request(method.endsWith('.list')?'list':'read',params||{});
+    if(method==='workspace.terminalHistory.document'){
+      if(typeof params?.conversationId!=='string'||!params.conversationId||params.conversationId.length>100)throw new Error('기록을 보관할 대화를 선택해주세요.');
+      const source=await (terminalHistory??=new WorkspaceTerminalHistory(app)).request('read',{id:params.id,revision:params.revision});
+      trusted(event);await starting;if(startupError)throw new Error(startupError);
+      return backend.request('workspace.runtime.terminal.document',{conversationId:params.conversationId,source});
+    }
+    if(method==='workspace.rules.list')return (commandRules??=new WorkspaceCommandRules(app)).list();
+    if(method==='workspace.rules.history')return (commandRules??=new WorkspaceCommandRules(app)).history().slice().reverse();
+    if(method==='workspace.rules.reload'){
+      if(commandRulesSaving||commandRulesReloading)throw new Error('명령 규칙을 저장하거나 새 연결을 준비 중입니다.');
+      commandRulesReloading=true;
+      try{
+      if(typeof params?.revision!=='string'||!/^[a-f0-9]{64}$/.test(params.revision))throw new Error('적용할 규칙 목록을 다시 확인해주세요.');
+      workspaceRuntime.assertAuthIdle();
+      const manager=commandRules??=new WorkspaceCommandRules(app),before=manager.managed();
+      if(before.revision!==params.revision)throw new Error('명령 규칙이 변경됐습니다. 목록을 다시 확인해주세요.');
+      const result=await nativeDialog(event,parent=>dialog.showMessageBox(parent,{type:'warning',title:'저장된 명령 규칙 적용',message:'유휴 실행 연결을 새로 준비할까요?',detail:'이 앱이 소유한 Codex 실행 서버만 종료하고 새로 연결합니다. 저장된 영구 명령 규칙은 새 연결에서 읽습니다. 프로젝트·대화·구독 인증·앱 창·내장 브라우저는 유지합니다. 실제 유효 정책과 명령별 적용 결과를 검사하는 동작은 아닙니다.',buttons:['취소','새 연결 준비'],defaultId:0,cancelId:0,noLink:true}));
+      if(result.response!==1)return {canceled:true};
+      trusted(event);
+      if(commandRulesSaving||manager.managed().revision!==before.revision)throw new Error('확인하는 동안 규칙이 변경됐습니다. 목록을 다시 확인해주세요.');
+      return await workspaceRuntime.reloadCommandRules();
+      }finally{commandRulesReloading=false;}
+    }
+    if(method==='workspace.rules.save'){
+      if(commandRulesSaving||commandRulesReloading)throw new Error('다른 명령 규칙을 저장하거나 새 연결을 준비 중입니다.');
+      commandRulesSaving=true;
+      try{
+        const manager=commandRules??=new WorkspaceCommandRules(app),prepared=manager.prepare(params);
+        const allows=prepared.rules.filter(rule=>rule.decision==='allow').length;
+        const result=await nativeDialog(event,parent=>dialog.showMessageBox(parent,{type:'warning',title:'영구 명령 규칙 저장',message:'사용자 공통 명령 규칙 '+prepared.rules.length+'개를 저장할까요?',detail:'확인 없이 샌드박스 밖 실행을 허용하는 규칙: '+allows+'개. 같은 Codex 설정을 사용하는 다른 앱/CLI에도 적용될 수 있습니다. 다른 규칙 파일은 유지하며 겹치는 규칙은 더 제한적인 결정이 우선합니다. 실행 중 연결에는 즉시 반영되지 않을 수 있어 새 실행 연결이 필요합니다.',buttons:['취소','규칙 저장'],defaultId:0,cancelId:0,noLink:true}));
+        if(result.response!==1)return {saved:false,canceled:true};
+        trusted(event);return await manager.save(prepared);
+      }finally{commandRulesSaving=false;}
+    }
+    if(method==='workspace.vault.list')return workspaceVault.list();
+    if(method==='workspace.vault.save')return workspaceVault.save(vaultScopeParams(params,workspaceVault));
+    if(method==='workspace.vault.delete')return workspaceVault.delete(params?.id,params?.expectedRevision);
+    if(method==='workspace.vault.history')return workspaceVault.history().slice(-100).reverse();
+    if(method==='workspace.vault.scope')return workspaceVault.scope(vaultScopeParams(params,workspaceVault));
+    if(method==='workspace.vault.use'){
+      if(!['account','value','cardNumber','cardholder','expiry'].includes(params?.field)||typeof params.runId!=='string'||typeof params.workerId!=='string')throw new Error('비밀을 입력할 브라우저와 항목을 선택해주세요.');
+      const metadata=workspaceVault.list(),item=metadata.items.find(item=>item.id===params.id);
+      if(!metadata.available||!item||item.revision!==params.expectedRevision)throw new Error('저장소와 항목 버전을 다시 확인해주세요.');
+      const auditId=await workspaceVault.beginUse(item,params.field,params.runId,params.workerId);let inputStarted=false,origin='';
+      try{
+      if(!workspaceVault.allowsTarget(item,params.runId,params.workerId,workspaceRuntime.vaultTurn(params.runId,params.workerId),workspaceRuntime.vaultMessage(params.runId,params.workerId)))throw new Error('현재 메시지/작업의 사용을 허용한 뒤 다시 시도해주세요. 임시 범위는 대상 변경·작업 종료·앱 재시작·15분 경과 시 만료됩니다.');
+      const target=await embeddedBrowsers.vaultRequest(params.runId,params.workerId,'vault-target');origin=target.origin;
+      const paymentField=['cardNumber','cardholder','expiry'].includes(params.field);
+      if(paymentField&&(item.kind!=='payment'||!['text','tel'].includes(target.type)))throw new Error('결제 정보는 선택한 사이트의 텍스트/전화번호 형식 입력칸에만 입력할 수 있습니다.');
+      if(!item.allowedOrigins.includes(target.origin)||params.field==='value'&&target.type!=='password'||params.field==='account'&&(item.kind!=='login'||!['text','email','tel'].includes(target.type)))throw new Error('허용된 사이트의 계정/비밀번호 입력칸을 선택해주세요.');
+      const fieldName={account:'계정',value:'비밀 값',cardNumber:'카드 번호',cardholder:'카드 명의',expiry:'유효기간 (MM/YY)'}[params.field];
+      const result=await nativeDialog(event,parent=>dialog.showMessageBox(parent,{type:'question',title:'비밀 항목 사용 확인',message:item.label+' · '+fieldName+' 입력',detail:'대상: '+target.origin+'\n현재 선택한 입력칸에 이번 한 번 입력합니다. 자동 제출하지 않습니다. 사이트가 입력 내용을 읽을 수 있습니다. 로그인·결제 제출은 별도 사용자 조작이며, 직접 절차를 마친 뒤 자동화를 재개하세요.',buttons:['취소','이번 한 번 입력'],defaultId:0,cancelId:0,noLink:true}));
+      if(result.response!==1){await workspaceVault.updateUse(auditId,'canceled',origin);return {inserted:false,canceled:true};}
+      trusted(event);
+      await workspaceVault.updateUse(auditId,'approved',origin);
+      let value=await workspaceVault.useValue(item.id,item.revision,target.origin,params.field,params.runId,params.workerId,()=>({turnId:workspaceRuntime.vaultTurn(params.runId,params.workerId),messageScope:workspaceRuntime.vaultMessage(params.runId,params.workerId)}));
+      try{
+        trusted(event);
+        if(!workspaceVault.allowsTarget(item,params.runId,params.workerId,workspaceRuntime.vaultTurn(params.runId,params.workerId),workspaceRuntime.vaultMessage(params.runId,params.workerId)))throw new Error('입력 직전 사용 범위가 만료됐습니다. 일회성 허용은 소진됐을 수 있으므로 목록을 확인해주세요.');
+        inputStarted=true;const result=await embeddedBrowsers.vaultRequest(params.runId,params.workerId,'vault-fill',{target,field:params.field,value});
+        if(result.inserted!==true)throw new Error('입력 결과를 확인하지 못했습니다.');
+        try{await workspaceVault.updateUse(auditId,'inserted',origin);return {inserted:true,auditSaved:true};}
+        catch{return {inserted:true,auditSaved:false};}
+      }
+      finally{value=null;}
+      }catch(error){
+        try{await workspaceVault.updateUse(auditId,inputStarted?'unknown':'failed',origin);}catch{}
+        if(inputStarted)throw new Error('비밀 입력 결과를 확인하지 못했습니다. 중복 입력하지 말고 브라우저를 직접 확인하세요.');
+        throw error;
+      }
+    }
     if (['run.start', 'run.message', 'workspace.message.send'].includes(method)) params = { ...params, attachments: chatAttachments.resolve(params?.attachments) };
+    if(method==='workspace.skill.demonstration')params={...params,materials:chatAttachments.resolve(params?.materials)};
     await starting;
     if (startupError) throw new Error(startupError);
     if(method==='workspace.agent.delete')workspaceRuntime.assertAgentIdle(params?.id);
+    if(method==='workspace.webhook.status')return workspaceWebhooks.status();
+    if(method==='workspace.webhook.start')return workspaceWebhooks.start(params?.port);
+    if(method==='workspace.webhook.stop')return workspaceWebhooks.stop();
     if(method==='workspace.template.download')return exportTemplate({backend,showSaveDialog:options=>nativeDialog(event,parent=>dialog.showSaveDialog(parent,options)),writeFile:fs.promises.writeFile},params?.id);
+    if(method==='workspace.document.download')return exportDocument({backend,showSaveDialog:options=>nativeDialog(event,parent=>dialog.showSaveDialog(parent,options)),writeFile:fs.promises.writeFile},params);
+    if(method==='workspace.file.download')return downloadAttachment({attachments:chatAttachments,showSaveDialog:options=>nativeDialog(event,parent=>dialog.showSaveDialog(parent,options)),copyFile:fs.promises.copyFile},params?.id);
+    if(method==='workspace.table.download')return exportTable({attachments:chatAttachments,showSaveDialog:options=>nativeDialog(event,parent=>dialog.showSaveDialog(parent,options)),writeFile:fs.promises.writeFile},params);
     if(method==='workspace.provider.status')return workspaceRuntime.status();
     if(method==='workspace.provider.models')return workspaceRuntime.models();
     if(method==='workspace.mcp.list')return workspaceRuntime.mcpServers(params);
+    if(method==='workspace.mcp.config.list')return workspaceMcpConfig.list(await workspaceRuntime.server());
+    if(method==='workspace.mcp.config.save'){
+      const confirmation=await nativeDialog(event,parent=>dialog.showMessageBox(parent,{type:'question',title:'외부 도구 연결 설정 저장',message:String(params?.name||'연결')+' 설정을 저장할까요?',detail:'Codex 공통 사용자 설정에 반영되므로 다른 Codex 클라이언트에도 영향을 줄 수 있습니다. 기존 인증·환경 설정은 유지합니다. 사용을 켜면 해당 프로그램 실행/서버 연결이 발생할 수 있습니다.\n'+(params?.transport==='http'?String(params.url||'기존 주소 유지'):String(params?.command||'')),buttons:['취소','저장하고 다시 불러오기'],defaultId:0,cancelId:0,noLink:true}));
+      if(confirmation.response!==1)return {saved:false};trusted(event);
+      const result=await workspaceMcpConfig.save(await workspaceRuntime.server(),params);
+      try{await workspaceRuntime.mcpReload();return {...result,reloadQueued:true};}catch{return {...result,reloadQueued:false};}
+    }
     if(method==='workspace.mcp.reload')return workspaceRuntime.mcpReload();
     if(method==='workspace.mcp.login'){
       const result=await workspaceRuntime.mcpLogin(params?.name,{conversationId:params?.conversationId,agentId:params?.agentId});
@@ -119,9 +326,28 @@ app.whenReady().then(async () => {
       try{await shell.openExternal(url.href);}catch{throw new Error('인증 안내를 열지 못했습니다. 기본 브라우저를 확인해주세요.');}return {started:true};
     }
     if(method==='workspace.provider.login'){
-      const result=await workspaceRuntime.login();
-      if(result.authUrl)await shell.openExternal(externalUrl(result.authUrl,['auth.openai.com','chatgpt.com','openai.com'],'허용되지 않은 로그인 주소입니다.'));
-      return {started:true};
+      const result=await workspaceRuntime.login(params||{});
+      trusted(event);
+      const url=result.type==='chatgptDeviceCode'?result.verificationUrl:result.authUrl;
+      try{await shell.openExternal(externalUrl(url,['auth.openai.com','chatgpt.com','openai.com'],'허용되지 않은 로그인 주소입니다.'));}
+      catch{throw new Error('로그인 안내를 열지 못했습니다. 계정 화면에서 안내 다시 열기 또는 로그인 취소를 선택해주세요.');}
+      return {started:true,mode:result.type==='chatgptDeviceCode'?'device':'browser',...(result.type==='chatgptDeviceCode'?{userCode:result.userCode}:{})};
+    }
+    if(method==='workspace.provider.login.cancel')return workspaceRuntime.cancelLogin();
+    if(method==='workspace.provider.recover'){
+      workspaceRuntime.assertAuthIdle();
+      const result=await nativeDialog(event,parent=>dialog.showMessageBox(parent,{type:'question',title:'인증 연결 복구',message:'이 앱의 인증 실행 연결을 다시 준비할까요?',detail:'이 앱이 소유한 유휴 Codex 실행 서버를 종료하고 다음 조회에서 새로 연결합니다. 진행 중인 로그인 안내는 더 이상 사용할 수 없습니다. 프로젝트·대화·저장된 구독 인증은 삭제하지 않으며 앱 창과 내장 브라우저는 종료하지 않습니다.',buttons:['취소','연결 복구'],defaultId:0,cancelId:0,noLink:true}));
+      if(result.response!==1)return {recovered:false,canceled:true};
+      trusted(event);return workspaceRuntime.recoverAuthConnection();
+    }
+    if(method==='workspace.provider.logout'){
+      workspaceRuntime.assertAuthIdle();
+      const account=await workspaceRuntime.status();
+      if(account.loginPending)throw new Error('진행 중인 로그인을 먼저 취소해주세요.');
+      if(!account.accountType)return {signedOut:true};
+      const result=await nativeDialog(event,parent=>dialog.showMessageBox(parent,{type:'question',title:'구독 계정 연결 해제',message:(account.accountLabel||'현재 Codex 계정')+' 연결을 해제할까요?',detail:'Codex가 관리하는 공통 로그인 정보가 해제되어 같은 인증을 사용하는 다른 앱/CLI에도 영향을 줄 수 있습니다. 프로젝트·대화·에이전트 설정은 유지됩니다. 이후 다른 계정으로 대화를 재개하면 기존 대화 맥락이 해당 계정으로 전송될 수 있습니다.',buttons:['취소','연결 해제'],defaultId:0,cancelId:0,noLink:true}));
+      if(result.response!==1)return {signedOut:false,canceled:true};
+      trusted(event);return workspaceRuntime.logout(account.accountVersion);
     }
     if(method==='workspace.execution.stop')return workspaceRuntime.stop(params?.conversationId);
     if(method==='workspace.execution.list')return workspaceRuntime.executions();
@@ -220,6 +446,7 @@ app.whenReady().then(async () => {
     icon: path.join(__dirname, '../../resources/app-icon.png'),
     titleBarStyle: 'hidden', titleBarOverlay: { color: '#1B1917', symbolColor: '#EEE8DF', height: 38 },
     webPreferences: { preload: path.join(__dirname, '../preload/index.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true, backgroundThrottling: false } });
+  installMediaProtocol(window.webContents.session.protocol, chatAttachments);
   window.once('ready-to-show', () => window.show());
   window.on('close', event => { if (!closing) { event.preventDefault(); app.quit(); } });
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
@@ -245,7 +472,7 @@ app.on('before-quit', event => {
   closing = true;
   (async () => {
     const failures = [];
-    for (const stop of [() => workspaceRuntime?.close(), () => embeddedBrowsers?.close(), () => orchestrator?.close({ terminate: false }), () => terminals?.close(), () => backend?.close()]) {
+    for (const stop of [() => workspaceWebhooks?.stop(), () => workspaceRuntime?.close(), () => embeddedBrowsers?.close(), () => orchestrator?.close({ terminate: false }), () => terminals?.close(), () => backend?.close()]) {
       try { await stop(); } catch (error) { failures.push(error.message); }
     }
     if (failures.length) console.error('앱 종료 정리 실패:', failures.join('\n'));

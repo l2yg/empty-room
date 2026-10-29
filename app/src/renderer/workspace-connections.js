@@ -5,7 +5,7 @@
   const launch=button('외부 도구 연결',async()=>{dialog.showModal();if(await loadScopes())load();});launch.id='connections-open';launch.className='sidebar-link';document.querySelector('.workspace-tools').append(launch);
   const dialog=node('dialog','routine-dialog');dialog.id='connections-dialog';dialog.setAttribute('aria-labelledby','connections-title');
   const content=node('div','dialog-form'),heading=node('div','dialog-heading'),title=node('h2','','외부 도구 연결');title.id='connections-title';heading.append(title,button('닫기',()=>dialog.close()));
-  const description=node('p','field-help','Codex 실행 서버에 설정된 MCP 연결입니다. 인증 상태와 실행 연결 상태를 따로 표시합니다. 새 연결 추가·권한 규칙 편집은 아직 지원하지 않습니다.');
+  const description=node('p','field-help','Codex 실행 서버에 설정된 MCP 연결입니다. 인증 상태와 실행 연결 상태를 따로 표시합니다. 연결 설정에서 추가·편집할 수 있으며 인증 원문과 영구 권한 규칙 편집은 별도입니다.');
   const notice=node('p','field-help'),error=node('p','form-error'),list=node('div','routine-list');notice.setAttribute('role','status');error.setAttribute('role','alert');
   const scopeLabel=node('label','','조회 범위'),scope=node('select');scope.id='connection-scope';scopeLabel.append(scope);
   const scopeHint=node('p','field-help','설정 전체는 공통 설정, 대화 에이전트는 현재 실행 중인 앱의 해당 대화 연결을 조회합니다.');
@@ -16,6 +16,7 @@
     finally{reconnect.disabled=false;}
   }),actions=node('div','detail-actions');actions.append(refresh,reconnect);
   let version=0,scopeVersion=0,scopeConversation=null,items=[];
+  actions.append(button('연결 설정',()=>window.dispatchEvent(new Event('workspace:mcp-config-open'))));
   async function loadScopes(){const current=++scopeVersion,conversation=document.querySelector('#composer').dataset.conversationId,previous=scopeConversation===conversation?scope.value:'';scope.disabled=true;error.textContent='';
     try{const [snapshot,chat]=await Promise.all([api('workspace.snapshot'),conversation?api('workspace.conversation.get',{id:conversation}):Promise.resolve(null)]);if(current!==scopeVersion)return false;scopeConversation=conversation;const all=node('option','','설정 전체');all.value='';scope.replaceChildren(all);
       for(const id of chat?.members||[]){const agent=snapshot.agents.find(item=>item.id===id),option=node('option','','현재 대화 · '+(agent?.name||'에이전트'));option.value=id;scope.append(option);}if([...scope.options].some(option=>option.value===previous))scope.value=previous;return true;

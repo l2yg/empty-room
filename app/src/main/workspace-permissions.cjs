@@ -48,4 +48,15 @@ function grantPermissions(requested,selected) {
   return result;
 }
 
-module.exports={validPermissions,grantPermissions};
+function permissionWritePaths(granted){
+  if(!validPermissions(granted))throw new Error('허용할 파일 권한을 확인해주세요.');
+  const fs=granted.fileSystem||{},files=[...(fs.write||[])];
+  for(const entry of fs.entries||[]){
+    if(entry.access!=='write')continue;
+    if(entry.path.type!=='path')throw new Error('쓰기 권한은 소유권을 확인할 개별 파일 경로로만 허용할 수 있습니다. 패턴·특수 경로 대신 개별 파일을 요청하세요.');
+    files.push(entry.path.path);
+  }
+  return [...new Set(files)];
+}
+
+module.exports={validPermissions,grantPermissions,permissionWritePaths};

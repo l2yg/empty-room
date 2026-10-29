@@ -1,0 +1,230 @@
+import asyncio
+import base64
+import hashlib
+import io
+import json
+import os
+import posixpath
+import stat
+import time
+import zipfile
+from collections import OrderedDict
+from pathlib import Path
+from apps.domains.workspace_xlsx_archive import parse_xml, xml_bytes, REL, XML
+from apps.domains.workspace_presentation_layout import text_layout
+from apps.domains.workspace_presentation_drafts import WorkspacePresentationDrafts
+from apps.domains.workspace_presentation_notes import read_notes
+
+
+P = "http://schemas.openxmlformats.org/presentationml/2006/main"
+A = "http://schemas.openxmlformats.org/drawingml/2006/main"
+
+
+class WorkspacePresentations:
+    def __init__(self):
+        self.job = None
+        self.preview_cache = OrderedDict()
+
+    async def call(self, action, params):
+        if self.job is not None and not self.job.done():
+            raise ValueError("다른 프레젠테이션을 처리 중입니다.")
+        job = asyncio.create_task(asyncio.to_thread(self.process, action, params, self.preview_cache))
+        self.job = job
+        job.add_done_callback(self.finished)
+        return await asyncio.shield(job)
+
+    def finished(self, job):
+        if not job.cancelled():
+            job.exception()
+        if self.job is job:
+            self.job = None
+
+    @staticmethod
+    def snapshot(filename, expected):
+        if not isinstance(filename, str) or not Path(filename).is_absolute() or Path(filename).suffix.lower() != ".pptx":
+            raise ValueError("등록된 PPTX 첨부를 선택해주세요.")
+        before = os.lstat(filename)
+        if not stat.S_ISREG(before.st_mode) or stat.S_ISLNK(before.st_mode) or before.st_size > 20 * 1024 * 1024:
+            raise ValueError("PPTX는 최대 20MiB의 일반 파일이어야 합니다.")
+        with open(filename, "rb") as handle:
+            opened = os.fstat(handle.fileno())
+            if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
+                raise ValueError("PPTX가 교체됐습니다. 미리보기를 다시 열어주세요.")
+            raw = handle.read(20 * 1024 * 1024 + 1)
+            after = os.fstat(handle.fileno())
+            if len(raw) > 20 * 1024 * 1024 or len(raw) != opened.st_size or opened.st_size != after.st_size or opened.st_mtime_ns != after.st_mtime_ns:
+                raise ValueError("읽는 동안 PPTX가 변경됐습니다.")
+        revision = hashlib.sha256(raw).hexdigest()
+        if expected is not None and revision != expected:
+            raise ValueError("PPTX 원본이 변경됐습니다. 미리보기를 다시 열어주세요. 편집한 내용은 유지합니다.")
+        return raw, revision
+
+    @staticmethod
+    def slides(source):
+        entries = source.infolist()
+        names = {entry.filename for entry in entries}
+        if len(entries) > 2000 or len(names) != len(entries) or sum(entry.file_size for entry in entries) > 64 * 1024 * 1024 or any(entry.file_size > 16 * 1024 * 1024 or entry.flag_bits & 1 or entry.filename.lower().endswith("vbaproject.bin") for entry in entries):
+            raise ValueError("PPTX의 압축/XML 한도 또는 매크로/암호화 제한을 확인해주세요.")
+        presentation, _ = parse_xml(source.read("ppt/presentation.xml"))
+        if presentation.tag != "{" + P + "}presentation":
+            raise ValueError("지원하는 PPTX 구조가 아닙니다.")
+        relations, _ = parse_xml(source.read("ppt/_rels/presentation.xml.rels"))
+        result = []
+        for slide in presentation.findall("{" + P + "}sldIdLst/{" + P + "}sldId"):
+            matches = [item for item in relations if item.get("Id") == slide.get("{" + REL + "}id")]
+            if len(matches) != 1 or matches[0].get("Type") != REL + "/slide" or matches[0].get("TargetMode", "Internal") != "Internal":
+                raise ValueError("슬라이드의 내부 연결을 확인할 수 없습니다.")
+            target = matches[0].get("Target", "")
+            filename = posixpath.normpath(target.lstrip("/") if target.startswith("/") else "ppt/" + target)
+            if not filename.startswith("ppt/slides/") or filename not in names or filename in result:
+                raise ValueError("중복되거나 확인할 수 없는 슬라이드 경로입니다.")
+            result.append(filename)
+            if len(result) > 200:
+                raise ValueError("슬라이드는 최대 200개까지 지원합니다.")
+        reason = ""
+        if any(name.lower().startswith("_xmlsignatures/") for name in names) or b"digital-signature" in source.read("[Content_Types].xml").lower():
+            reason = "전자 서명이 있는 PPTX는 읽기 전용입니다."
+        if presentation.find("{" + P + "}modifyVerifier") is not None:
+            reason = "수정 보호가 있는 PPTX는 읽기 전용입니다."
+        return result, reason
+
+    @staticmethod
+    def fields(raw):
+        root, namespaces = parse_xml(raw)
+        if root.tag != "{" + P + "}sld":
+            raise ValueError("슬라이드 XML 루트를 확인해주세요.")
+        parents, stack = {}, [(root, 1)]
+        while stack:
+            element, depth = stack.pop()
+            if depth > 100:
+                raise ValueError("슬라이드 XML 깊이 한도를 넘었습니다.")
+            for child in element:
+                parents[child] = element
+                stack.append((child, depth + 1))
+        tree = root.find("{" + P + "}cSld/{" + P + "}spTree")
+        nodes = list(tree.iter("{" + A + "}t")) if tree is not None else []
+        if len(nodes) > 200 or sum(len(item.text or "") for item in nodes) > 200000 or any(len(item.text or "") > 10000 for item in nodes):
+            raise ValueError("한 슬라이드의 텍스트는 최대 200구간·200,000자이며 구간당 10,000자입니다.")
+        fields = []
+        for index, item in enumerate(nodes):
+            name, cursor = "텍스트", parents.get(item)
+            while cursor is not None and cursor is not tree:
+                if cursor.tag in {"{" + P + "}" + kind for kind in ("sp", "graphicFrame", "grpSp")}:
+                    properties = next((entry for child in cursor for entry in child if entry.tag == "{" + P + "}cNvPr"), None)
+                    if properties is not None:
+                        name = properties.get("name") or name
+                    break
+                cursor = parents.get(cursor)
+            fields.append({"index": index, "text": item.text or "", "label": name[:200], "readOnly": parents[item].tag != "{" + A + "}r"})
+        return root, namespaces, nodes, fields
+
+    @staticmethod
+    def process(action, params, cache=None):
+        if action not in {"read", "export", "review"}:
+            raise ValueError("프레젠테이션 작업을 확인해주세요.")
+        expected = params.get("revision")
+        if expected is not None and (not isinstance(expected, str) or len(expected) != 64):
+            raise ValueError("원본 PPTX 버전을 확인해주세요.")
+        try:
+            now = time.monotonic()
+            if cache is not None:
+                for key in list(cache):
+                    if now - cache[key][0] >= 300:
+                        del cache[key]
+            raw, revision = WorkspacePresentations.snapshot(params.get("path"), expected)
+            cache_key = None
+            if action == "read":
+                selected = params.get("slideIndex", 1)
+                if type(selected) is not int or not 1 <= selected <= 200:
+                    raise ValueError("표시할 슬라이드 번호를 확인해주세요.")
+                cache_key = (os.path.normcase(os.path.abspath(params["path"])), revision, selected)
+                if cache is not None:
+                    for key in list(cache):
+                        if key[0] == cache_key[0] and key[1] != revision:
+                            del cache[key]
+                    if cache_key in cache:
+                        cache.move_to_end(cache_key)
+                        return json.loads(cache[cache_key][1])
+            with zipfile.ZipFile(io.BytesIO(raw)) as source:
+                slides, reason = WorkspacePresentations.slides(source)
+                if action == "read":
+                    selected = params.get("slideIndex", 1)
+                    if type(selected) is not int or not 1 <= selected <= len(slides):
+                        raise ValueError("표시할 슬라이드가 없거나 선택한 번호가 범위를 벗어났습니다.")
+                    root, _, nodes, fields = WorkspacePresentations.fields(source.read(slides[selected - 1]))
+                    layout = text_layout(source, root, nodes, slides[selected - 1])
+                    notes = read_notes(source, slides[selected - 1])
+                    result = {"revision": revision, "slideIndex": selected, "slideCount": len(slides), "fields": fields, "readOnlyReason": reason, "layout": layout, "notes": notes}
+                    if cache is not None:
+                        serialized = json.dumps(result, ensure_ascii=False)
+                        cache[cache_key] = (time.monotonic(), serialized, len(serialized.encode("utf-8")))
+                        while len(cache) > 20 or sum(item[2] for item in cache.values()) > 8 * 1024 * 1024:
+                            cache.popitem(last=False)
+                    return result
+                if expected is None or reason:
+                    raise ValueError(reason or "사본 저장에 원본 버전이 필요합니다.")
+                order = params.get("slideOrder", [])
+                WorkspacePresentationDrafts.validate_order(order)
+                if order and len(order) != len(slides):
+                    raise ValueError("슬라이드 순서와 원본 슬라이드 수가 다릅니다.")
+                edits = params.get("edits")
+                if not isinstance(edits, list) or len(edits) > 1000:
+                    raise ValueError("누적 텍스트 편집은 최대 1,000구간입니다.")
+                groups, seen, length = {}, set(), 0
+                for item in edits:
+                    if not isinstance(item, dict) or set(item) != {"slideIndex", "textIndex", "text"} or type(item["slideIndex"]) is not int or not 1 <= item["slideIndex"] <= len(slides) or type(item["textIndex"]) is not int or not 0 <= item["textIndex"] < 200 or not isinstance(item["text"], str) or len(item["text"]) > 10000 or any(ord(char) < 32 and char not in "\t\r\n" for char in item["text"]):
+                        raise ValueError("편집할 슬라이드·텍스트 위치·문자 형식을 확인해주세요.")
+                    key = (item["slideIndex"], item["textIndex"])
+                    if any(0xD800 <= ord(char) <= 0xDFFF or ord(char) in {0xFFFE, 0xFFFF} for char in item["text"]):
+                        raise ValueError("XML에 저장할 수 없는 문자가 포함되어 있습니다. 현재 편집과 원본은 유지합니다.")
+                    length += len(item["text"])
+                    if key in seen or length > 200000:
+                        raise ValueError("누적 텍스트의 중복 위치 또는 200,000자 한도를 확인해주세요.")
+                    seen.add(key)
+                    groups.setdefault(item["slideIndex"], []).append(item)
+                replacements = {}
+                reviewed = []
+                for slide_index, changes in groups.items():
+                    filename = slides[slide_index - 1]
+                    root, namespaces, nodes, fields = WorkspacePresentations.fields(source.read(filename))
+                    for item in changes:
+                        index = item["textIndex"]
+                        if index >= len(nodes) or fields[index]["readOnly"]:
+                            raise ValueError("자동 필드/미확인 텍스트 구간은 편집하지 않습니다.")
+                        reviewed.append({**item, "before": nodes[index].text or "", "label": fields[index]["label"]})
+                        nodes[index].text = item["text"]
+                        nodes[index].set("{" + XML + "}space", "preserve")
+                    if sum(len(node.text or "") for node in nodes) > 200000:
+                        raise ValueError("편집 후 한 슬라이드의 텍스트가 200,000자를 넘습니다.")
+                    if action == "export":
+                        replacements[filename] = xml_bytes(root, namespaces)
+                if action == "review":
+                    WorkspacePresentations.snapshot(params["path"], revision)
+                    return {"revision": revision, "edits": reviewed, "slideOrder": order}
+                if order and order != list(range(1, len(slides) + 1)):
+                    presentation, namespaces = parse_xml(source.read("ppt/presentation.xml"))
+                    slide_list = presentation.find("{" + P + "}sldIdLst")
+                    entries = list(slide_list)
+                    if len(entries) != len(slides) or any(entry.tag != "{" + P + "}sldId" for entry in entries):
+                        raise ValueError("슬라이드 순서 목록에 지원하지 않는 항목이 있습니다.")
+                    for entry in entries:
+                        slide_list.remove(entry)
+                    for index in order:
+                        slide_list.append(entries[index - 1])
+                    replacements["ppt/presentation.xml"] = xml_bytes(presentation, namespaces)
+                if any(len(value) > 16 * 1024 * 1024 for value in replacements.values()) or sum(len(replacements.get(entry.filename, b"")) if entry.filename in replacements else entry.file_size for entry in source.infolist()) > 64 * 1024 * 1024:
+                    raise ValueError("PPTX 사본의 XML/압축 해제 크기 한도를 넘었습니다.")
+                output = io.BytesIO()
+                with zipfile.ZipFile(output, "w") as target:
+                    target.comment = source.comment
+                    for entry in source.infolist():
+                        target.writestr(entry, replacements[entry.filename] if entry.filename in replacements else source.read(entry.filename))
+                result = output.getvalue()
+                if len(result) > 20 * 1024 * 1024:
+                    raise ValueError("PPTX 사본이 20MiB 한도를 넘었습니다.")
+                WorkspacePresentations.snapshot(params["path"], revision)
+                return {"data": base64.b64encode(result).decode("ascii"), "revision": revision}
+        except ValueError:
+            raise
+        except Exception:
+            raise ValueError("PPTX를 처리하지 못했습니다. 파일 형식·손상·암호화·읽기 권한을 확인해주세요. 원본과 현재 편집은 유지합니다.") from None

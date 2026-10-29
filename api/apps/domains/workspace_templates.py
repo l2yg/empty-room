@@ -4,7 +4,7 @@ import uuid
 
 
 class WorkspaceTemplates:
-    PORTABLE_FIELDS = {"name", "instructions", "provider", "model", "effort", "canCommunicate"}
+    PORTABLE_FIELDS = {"name", "instructions", "provider", "model", "effort", "canCommunicate", "shellTools"}
 
     def __init__(self, workspace):
         self.workspace = workspace
@@ -21,7 +21,7 @@ class WorkspaceTemplates:
             source = w.active_agent(params.get("sourceAgentId"))
             if source.get("legacy", {}).get("providerUnconfirmed"):
                 raise ValueError("원본 에이전트의 제공자를 확인하고 저장한 뒤 템플릿으로 만드세요.")
-            item["settings"] = {key: source[key] for key in ("name", "instructions", "provider", "model", "effort", "projectRoot", "canCommunicate", "requestPermissions") if key in source}
+            item["settings"] = {key: source[key] for key in ("name", "instructions", "provider", "model", "effort", "projectRoot", "canCommunicate", "requestPermissions", "shellTools") if key in source}
         item.update(name=w.text(params.get("name", item.get("name")), "템플릿 이름", 80),
                     description=w.text(params.get("description", item.get("description", "")), "설명", 500, False), updatedAt=time.time())
         with w.db:
