@@ -329,8 +329,15 @@ app.whenReady().then(async () => {
       await starting;if(startupError)throw new Error(startupError);trusted(event);
       const {id,...data}=params;const result=await backend.request(method.replace('workspace.presentation.','workspace.runtime.presentation.'),{...data,attachmentId:id});trusted(event);return result;
     }
+    if(method==='workspace.pdfText.read'){
+      if(!params||Array.isArray(params)||Object.keys(params).some(key=>!['id','revision','pageIndex','offset'].includes(key))||typeof params.id!=='string'||params.pageIndex!==undefined&&(!Number.isSafeInteger(params.pageIndex)||params.pageIndex<1||params.pageIndex>200)||params.offset!==undefined&&(!Number.isSafeInteger(params.offset)||params.offset<0||params.offset>200000)||params.revision!==undefined&&(typeof params.revision!=='string'||!/^[a-f0-9]{64}$/.test(params.revision)))throw new Error('PDF 첨부·페이지·읽기 위치·원본 버전을 확인해주세요.');
+      const source=chatAttachments.metadata(params.id);if(!/\.pdf$/i.test(source.name))throw new Error('등록된 PDF를 선택해주세요.');
+      await starting;if(startupError)throw new Error(startupError);trusted(event);
+      const {id,...selection}=params,result=await backend.request('workspace.runtime.pdfText.read',{...selection,path:source.path});trusted(event);
+      if(chatAttachments.metadata(id).path!==source.path)throw new Error('PDF 첨부 연결이 변경됐습니다. 다시 열어주세요.');return result;
+    }
     if(method==='workspace.officeText.read'){
-      if(!params||Array.isArray(params)||Object.keys(params).some(key=>!['id','revision','part','offset'].includes(key))||typeof params.id!=='string'||params.part!==undefined&&!['body','footnotes','endnotes'].includes(params.part)||params.offset!==undefined&&(!Number.isSafeInteger(params.offset)||params.offset<0||params.offset>2000000)||params.revision!==undefined&&(typeof params.revision!=='string'||!/^[a-f0-9]{64}$/.test(params.revision)))throw new Error('DOCX 첨부·부분·읽기 위치·원본 버전을 확인해주세요.');
+      if(!params||Array.isArray(params)||Object.keys(params).some(key=>!['id','revision','part','offset'].includes(key))||typeof params.id!=='string'||params.part!==undefined&&!['body','footnotes','endnotes','headers','footers','comments'].includes(params.part)||params.offset!==undefined&&(!Number.isSafeInteger(params.offset)||params.offset<0||params.offset>2000000)||params.revision!==undefined&&(typeof params.revision!=='string'||!/^[a-f0-9]{64}$/.test(params.revision)))throw new Error('DOCX 첨부·부분·읽기 위치·원본 버전을 확인해주세요.');
       const source=chatAttachments.metadata(params.id);if(!/\.docx$/i.test(source.name))throw new Error('등록된 DOCX를 선택해주세요.');
       await starting;if(startupError)throw new Error(startupError);trusted(event);
       const {id,...selection}=params,result=await backend.request('workspace.runtime.officeText.read',{...selection,path:source.path});trusted(event);

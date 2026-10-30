@@ -104,7 +104,7 @@ def remove_slides(source, slides, deleted, replacements):
         if any(item.tag != "{" + PACKAGE + "}Relationship" or not item.get("Id") for item in root) or len({item.get("Id") for item in root}) != len(root):
             raise ValueError("패키지 관계 ID의 형식과 중복을 확인해주세요.")
         relations[owner] = (name, root, namespaces)
-    removed_notes, kept_notes = set(), set()
+    removed_notes, kept_notes, note_owners = set(), set(), {}
     for slide in slides:
         if slide not in relations:
             continue
@@ -117,9 +117,22 @@ def remove_slides(source, slides, deleted, replacements):
                 if note_root.tag != "{" + P + "}notes":
                     raise ValueError("삭제 대상 노트의 XML 형식을 확인할 수 없습니다.")
                 (removed_notes if slide in removed else kept_notes).add(note)
-    if removed_notes & kept_notes:
-        raise ValueError("삭제할 슬라이드가 남은 슬라이드와 노트 파일을 공유합니다. 원본을 정리한 뒤 다시 시도해주세요.")
-    removed.update(removed_notes)
+                note_owners.setdefault(note, []).append(slide)
+    for note in removed_notes & kept_notes:
+        if note not in relations:
+            raise ValueError("공유 노트를 보존할 역방향 슬라이드 관계가 없습니다.")
+        name, root, namespaces = relations[note]
+        links = [item for item in root if item.get("Type") == REL + "/slide"]
+        if len(links) != 1 or links[0].get("TargetMode", "Internal") != "Internal":
+            raise ValueError("공유 노트의 역방향 슬라이드 관계를 확인해주세요.")
+        target = target_part(note, links[0].get("Target", ""))
+        if target not in note_owners[note]:
+            raise ValueError("공유 노트가 소유 슬라이드와 다른 슬라이드를 참조합니다.")
+        if target in removed:
+            kept = next(slide for slide in note_owners[note] if slide not in removed)
+            links[0].set("Target", posixpath.relpath(kept, posixpath.dirname(note)))
+            replacements[name] = xml_bytes(root, namespaces)
+    removed.update(removed_notes - kept_notes)
     skipped = set(removed)
     skipped.update(relations[part][0] for part in removed if part in relations)
     for owner, (name, root, namespaces) in relations.items():

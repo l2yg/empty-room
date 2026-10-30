@@ -13,7 +13,8 @@ from pathlib import Path
 from apps.domains.workspace_xlsx_archive import parse_xml, xml_bytes, REL
 from apps.domains.workspace_presentation_layout import text_layout
 from apps.domains.workspace_presentation_drafts import WorkspacePresentationDrafts
-from apps.domains.workspace_presentation_notes import read_notes, editable_notes, notes_owners
+from apps.domains.workspace_presentation_notes import read_notes, editable_notes, notes_owners, notes_part
+from apps.domains.workspace_presentation_notes_create import install_notes, notes_filename, copy_notes_relations
 from apps.domains.workspace_presentation_removal import remove_slides, clean_show_range
 from apps.domains.workspace_presentation_text import replace_text
 
@@ -156,19 +157,34 @@ class WorkspacePresentations:
                     root, _, nodes, fields = WorkspacePresentations.fields(source.read(slides[selected - 1]))
                     layout = text_layout(source, root, nodes, slides[selected - 1])
                     notes = read_notes(source, slides[selected - 1])
-                    if notes.get("available"):
+                    if not notes.get("available") and not notes.get("unavailable"):
                         try:
-                            note_file, _, _, _, note_fields = editable_notes(source, slides[selected - 1])
+                            notes_owners(source, slides)
+                            filename, note_root, note_namespaces, _, note_fields = editable_notes(source, slides[selected - 1])
+                            install_notes(source, [(slides[selected - 1], filename)], {filename: xml_bytes(note_root, note_namespaces)}, set())
+                            notes["fields"] = note_fields
+                            notes.update(available=True, createdInCopy=True, blocks=[], message="사본에 새 발표자 노트를 만들 수 있습니다. 입력을 되돌리면 원본의 노트 없음 상태를 유지합니다.")
+                        except Exception:
+                            notes["message"] = "새 노트 연결을 확인하지 못했습니다. 원본에서 노트를 추가한 뒤 다시 열어주세요."
+                    if notes.get("available") and not notes.get("createdInCopy"):
+                        try:
+                            note_file, note_root, note_namespaces, _, note_fields = editable_notes(source, slides[selected - 1])
                             if notes_owners(source, slides).get(note_file) != [selected]:
-                                notes["fields"] = [{**field, "readOnly": True} for field in note_fields]
-                                notes["editUnavailable"] = True
-                                notes["message"] = "여러 슬라이드가 같은 노트 파일을 공유하므로 읽기 전용입니다. 원본에서 노트를 분리한 뒤 다시 열어주세요."
+                                filename = notes_filename(source, slides[selected - 1])
+                                preview = {filename: xml_bytes(note_root, note_namespaces)}
+                                copy_notes_relations(source, note_file, filename, preview)
+                                install_notes(source, [(slides[selected - 1], filename)], preview, set())
+                                notes["fields"] = note_fields
+                                notes["detachedInCopy"] = True
+                                notes["message"] = "여러 슬라이드가 같은 노트를 공유합니다. 사본 저장 시 이 슬라이드의 노트를 분리하며 다른 슬라이드의 노트는 유지합니다."
                             else:
                                 notes["fields"] = note_fields
                                 notes["message"] = "기존 노트 텍스트와 빈 문단에 입력할 수 있습니다. 노트 파일 생성·마스터·서식·이미지는 지원하지 않습니다."
                         except Exception:
                             notes["editUnavailable"] = True
                             notes["message"] = "노트 편집 위치나 전체 슬라이드의 노트 소유 관계를 확인하지 못했습니다. 기존 노트는 읽기 전용으로 표시합니다."
+                    if isinstance(notes.get("fields"), list) and not notes.get("editUnavailable") and len(notes["fields"]) < 200 and note_root.find("{" + P + "}cSld/{" + P + "}spTree") is not None:
+                        notes["appendIndex"] = len(notes["fields"])
                     result = {"revision": revision, "slideIndex": selected, "slideCount": len(slides), "fields": fields, "readOnlyReason": reason, "layout": layout, "notes": notes}
                     if cache is not None:
                         serialized = json.dumps(result, ensure_ascii=False)
@@ -203,15 +219,25 @@ class WorkspacePresentations:
                     seen.add(key)
                     groups.setdefault((item.get("target", "slide"), item["slideIndex"]), []).append(item)
                 replacements = {}
+                new_notes = []
                 reviewed = []
                 edited_parts = set()
                 note_owners = notes_owners(source, slides) if any(target == "notes" for target, _ in groups) else {}
                 for (target_kind, slide_index), changes in groups.items():
                     filename = slides[slide_index - 1]
                     if target_kind == "notes":
+                        original_slide = filename
+                        creating = notes_part(source, original_slide, required=False) is None
                         filename, root, namespaces, nodes, fields = editable_notes(source, filename, {item["textIndex"] for item in changes if item["text"]})
-                        if note_owners.get(filename) != [slide_index]:
-                            raise ValueError("여러 슬라이드가 공유하거나 소유 관계를 확인하지 못한 노트 파일은 편집하지 않습니다. 원본에서 노트를 분리한 뒤 다시 시도해주세요.")
+                        if not creating and note_owners.get(filename) != [slide_index]:
+                            if slide_index not in note_owners.get(filename, []):
+                                raise ValueError("노트와 원본 슬라이드의 연결을 확인할 수 없습니다.")
+                            original_notes = filename
+                            filename = notes_filename(source, original_slide)
+                            copy_notes_relations(source, original_notes, filename, replacements)
+                            creating = True
+                        if creating:
+                            new_notes.append((original_slide, filename))
                     else:
                         root, namespaces, nodes, fields = WorkspacePresentations.fields(source.read(filename))
                     if filename in edited_parts:
@@ -232,7 +258,7 @@ class WorkspacePresentations:
                         replace_text(nodes[index], item["text"], parents)
                     if text_length > 200000:
                         raise ValueError("편집 후 한 슬라이드의 텍스트가 200,000자를 넘습니다.")
-                    if action == "export":
+                    if action in {"export", "review"}:
                         replacements[filename] = xml_bytes(root, namespaces)
                 if order and order != list(range(1, len(slides) + 1)):
                     presentation, namespaces = parse_xml(source.read("ppt/presentation.xml"))
@@ -249,13 +275,19 @@ class WorkspacePresentations:
                 if order and not deleted and order != list(range(1, len(slides) + 1)):
                     original, _ = parse_xml(source.read("ppt/presentation.xml"))
                     clean_show_range(source, original, presentation, [], replacements)
+                for slide, filename in new_notes:
+                    if slide in skipped:
+                        replacements.pop(filename, None)
+                        replacements.pop(posixpath.join(posixpath.dirname(filename), "_rels", posixpath.basename(filename) + ".rels"), None)
+                install_notes(source, [(slide, filename) for slide, filename in new_notes if slide not in skipped], replacements, skipped)
+                for filename in skipped:
+                    replacements.pop(filename, None)
+                new_parts = set(replacements) - set(source.namelist())
+                if len((set(source.namelist()) - skipped) | new_parts) > 2000 or any(len(value) > 16 * 1024 * 1024 for value in replacements.values()) or sum(len(replacements.get(entry.filename, b"")) if entry.filename in replacements else entry.file_size for entry in source.infolist() if entry.filename not in skipped) + sum(len(replacements[name]) for name in new_parts) > 64 * 1024 * 1024:
+                    raise ValueError("PPTX 사본의 XML/압축 해제 크기 한도를 넘었습니다.")
                 if action == "review":
                     WorkspacePresentations.snapshot(params["path"], revision)
                     return {"revision": revision, "edits": reviewed, "slideOrder": order, "deletedSlides": deleted}
-                for filename in skipped:
-                    replacements.pop(filename, None)
-                if any(len(value) > 16 * 1024 * 1024 for value in replacements.values()) or sum(len(replacements.get(entry.filename, b"")) if entry.filename in replacements else entry.file_size for entry in source.infolist()) > 64 * 1024 * 1024:
-                    raise ValueError("PPTX 사본의 XML/압축 해제 크기 한도를 넘었습니다.")
                 output = io.BytesIO()
                 with zipfile.ZipFile(output, "w") as target:
                     target.comment = source.comment
@@ -263,6 +295,8 @@ class WorkspacePresentations:
                         if entry.filename in skipped:
                             continue
                         target.writestr(entry, replacements[entry.filename] if entry.filename in replacements else source.read(entry.filename))
+                    for filename in sorted(new_parts):
+                        target.writestr(filename, replacements[filename], compress_type=zipfile.ZIP_DEFLATED)
                 result = output.getvalue()
                 if len(result) > 20 * 1024 * 1024:
                     raise ValueError("PPTX 사본이 20MiB 한도를 넘었습니다.")

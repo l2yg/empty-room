@@ -105,6 +105,7 @@
       else if(/\.xlsx$/i.test(value.name||file.name)){tableEditor=window.WorkspaceSpreadsheetPreview({id:file.id,name:value.name||file.name});$('file-preview').replaceChildren(tableEditor.element);}
       else if(/\.pptx$/i.test(value.name||file.name)){tableEditor=window.WorkspacePresentationPreview({id:file.id});$('file-preview').replaceChildren(tableEditor.element);}
       else if(/\.docx$/i.test(value.name||file.name)){tableEditor=window.WorkspaceOfficeTextPreview({id:file.id});$('file-preview').replaceChildren(tableEditor.element);}
+      else if(/\.pdf$/i.test(value.name||file.name)){tableEditor=window.WorkspacePdfTextPreview({id:file.id});$('file-preview').replaceChildren(tableEditor.element);}
       else $('file-preview').replaceChildren(node('p','detail-path',value.path),node('p','muted','이 파일은 폴더에서 열어볼 수 있어요.'));
     }catch(error){if(previewVersion!==version)return;$('file-preview').replaceChildren();$('file-error').textContent=error.message;}
   }
@@ -214,14 +215,16 @@
         if(message.skills?.length)heading.append(node('span','muted','스킬 · '+message.skills.map(skill=>skill.name).join(', ')));
         if(message.retryOf)heading.append(node('span','muted','재시도 요청'));
         const status=node('span','message-status'),duration=node('span','message-duration');meta.append(status,duration,button('답글',()=>{state.reply=message;renderComposer();$('message-input').focus();}),button('복사',()=>navigator.clipboard.writeText(state.messages.get(message.id)?.body||'').catch(report)));
-        if(message.senderId!=='user')meta.append(button('확인',()=>api('workspace.message.react',{id:message.id,reaction:'확인'}).catch(report)));
-        root.append(heading,body,attachments,meta);$('messages').append(root);entry={root,body,attachments,status,duration,lastBody:null,lastAttachments:null};rendered.set(message.id,entry);
+        const reaction=message.senderId!=='user'?button('확인',async()=>{if(reaction.disabled)return;const current=state.messages.get(message.id);if(!current)return;reaction.disabled=true;try{const result=await api('workspace.message.react',{id:message.id,reaction:'확인',selected:!current.reactions?.확인?.includes('user'),expectedRevision:current.reactionRevision??0});const latest=state.messages.get(message.id);if(latest&&(result.reactionRevision??0)>=(latest.reactionRevision??0)){const updated={...latest,reactions:result.reactions,reactionRevision:result.reactionRevision??0};state.messages.set(message.id,updated);renderMessages([updated],false);}}catch(error){report(error);}finally{reaction.disabled=false;}}):null;
+        if(reaction)meta.append(reaction);
+        root.append(heading,body,attachments,meta);$('messages').append(root);entry={root,body,attachments,status,duration,reaction,lastBody:null,lastAttachments:null};rendered.set(message.id,entry);
         if(message.senderId==='user'){
           entry.retry=button(message.verificationRequest?'검증 재배정 확인':'실패한 대상 다시 시도',async()=>{if(message.verificationRequest){const chat=current();window.WorkspaceVerifications.open(chat.id,{title:chat.title,rootId:message.rootId,memberIds:chat.members,names:Object.fromEntries([...state.agents].map(([id,agent])=>[id,agent.name]))});return;}entry.retry.disabled=true;entry.retryOperation||=crypto.randomUUID();try{await api('workspace.message.retry',{id:message.id,clientOperationId:entry.retryOperation});entry.retry.hidden=true;}catch(error){report(error);}finally{entry.retry.disabled=false;}});
           entry.retry.title='실패하거나 중단된 대상에게 새 요청으로 보냅니다. 현재 스킬 설정을 사용하며 이전 작업이 반복될 수 있습니다.';meta.append(entry.retry);
         }
       }
       entry.root.className='message'+(message.senderId==='user'?' message-user':'')+(message.kind==='handoff'?' message-handoff':'')+(message.kind==='internal'?' message-internal':'');
+      renderTimings(entry,message);
       const files=message.attachments||[],fileKey=files.map(file=>file.id).join(':');
       if(entry.lastAttachments!==fileKey){entry.attachments.replaceChildren(...files.map(attachmentButton));entry.attachments.hidden=!files.length;entry.lastAttachments=fileKey;}
       if(message.kind==='tool'){
@@ -244,6 +247,7 @@
       entry.status.textContent=error||(message.senderId==='user'&&message.cancelledAt&&message.status==='completed'?'후속 작업 중단됨':({queued:'전달 대기',accepted:'전달됨',running:message.senderId==='user'?'진행 중':'작성 중',completed:message.senderId==='user'?'처리 완료':'완료',failed:'실행 실패',interrupted:'중단됨',waiting:'응답 대기'}[message.status]||''));
       entry.status.classList.toggle('message-error',message.status==='failed');
       if(message.reactions?.확인)entry.status.textContent+=' · 확인함';
+      if(entry.reaction){const selected=!!message.reactions?.확인?.includes('user');entry.reaction.textContent=selected?'확인 취소':'확인';entry.reaction.setAttribute('aria-pressed',String(selected));}
       if(entry.retry)entry.retry.hidden=current()?.archived||!Object.values(message.deliveries||{}).some(delivery=>['failed','interrupted'].includes(delivery.status));
     }
     if(atBottom)scroll.scrollTop=scroll.scrollHeight;if(updateComposer)renderComposer();updateDurations(changed?.map(message=>message.id));
@@ -255,6 +259,15 @@
       if(starts.length){const active=deliveries.some(item=>!item.endedAt),end=active?Date.now()/1000:Math.max(...deliveries.map(item=>item.endedAt||0)),seconds=Math.max(0,Math.floor(end-Math.min(...starts)));
         entry.duration.textContent='작업 시간 · '+(seconds>=60?Math.floor(seconds/60)+'분 ':'')+seconds%60+'초';}
     }
+  }
+  function renderTimings(entry,message){
+    const records=Object.entries(message?.deliveries||{}).filter(([,value])=>value.timing?.version===1&&value.timing.scope==='native-observed'),key=JSON.stringify(records.map(([id,value])=>[id,value.timing]));
+    if(entry.timingKey===key)return;entry.timingKey=key;
+    if(!records.length){if(entry.timing)entry.timing.hidden=true;return;}
+    if(!entry.timing){entry.timing=node('details','tool-record');entry.timing.append(node('summary','','실행 구간'));entry.timingBody=node('div','tool-output');entry.timing.append(entry.timingBody);entry.root.append(entry.timing);}
+    entry.timing.hidden=false;entry.timingBody.replaceChildren(node('p','','앱 수신 이후 누적 시간입니다. 준비에는 인증·설정·세션 연결, 요청 응답에는 입력 대기가 포함될 수 있습니다. 화면 반영·서버 내부 처리 시간이나 통신 방식 간 속도 비교가 아닙니다.'));
+    const labels={claimedMs:'실행 선점',readyMs:'세션 준비',dispatchMs:'제공자 요청 시작',acceptedMs:'제공자 요청 응답',firstTextMs:'첫 텍스트 관찰',endedMs:'종료 상태 저장 요청'};
+    for(const [id,{timing}]of records){const row=node('section');row.append(node('strong','',name(id)+(timing.mode==='steer'?' · 실행 중 추가 입력':'')));const list=node('ul');for(const [stage,label]of Object.entries(labels)){const ms=timing.stages?.[stage];if(Number.isFinite(ms)&&ms>=0)list.append(node('li','',label+' · '+(ms/1000).toLocaleString('ko-KR',{maximumFractionDigits:3})+'초'));}row.append(list);if(timing.mode==='steer')row.append(node('p','','같은 턴에서 추가 입력 이후 관찰한 출력이며, 이 입력에 대한 개별 응답 시간으로 단정할 수 없습니다.'));entry.timingBody.append(row);}
   }
   setInterval(()=>{if(document.visibilityState==='visible')updateDurations();},1000);
 

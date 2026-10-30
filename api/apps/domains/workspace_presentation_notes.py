@@ -3,6 +3,7 @@ from copy import deepcopy
 from urllib.parse import unquote
 from xml.etree import ElementTree as ET
 from apps.domains.workspace_xlsx_archive import parse_xml, REL
+from apps.domains.workspace_presentation_notes_create import notes_filename, notes_document
 
 
 P = "http://schemas.openxmlformats.org/presentationml/2006/main"
@@ -43,8 +44,12 @@ def notes_owners(source, slides):
 
 
 def editable_notes(source, slide_filename, create_indexes=None):
-    filename = notes_part(source, slide_filename)
-    root, namespaces = parse_xml(source.read(filename))
+    filename = notes_part(source, slide_filename, required=False)
+    if filename is None:
+        filename = notes_filename(source, slide_filename)
+        root, namespaces = notes_document()
+    else:
+        root, namespaces = parse_xml(source.read(filename))
     if root.tag != "{" + P + "}notes":
         raise ValueError("발표자 노트 XML 형식을 확인해주세요.")
     parents, stack = {}, [(root, 1)]
@@ -56,7 +61,7 @@ def editable_notes(source, slide_filename, create_indexes=None):
             parents[child] = element
             stack.append((child, depth + 1))
     tree = root.find("{" + P + "}cSld/{" + P + "}spTree")
-    nodes, fields, empty_paragraphs = [], [], []
+    nodes, fields, empty_paragraphs, append_body = [], [], [], None
     for shape in tree.iter("{" + P + "}sp") if tree is not None else []:
         placeholder = shape.find("{" + P + "}nvSpPr/{" + P + "}nvPr/{" + P + "}ph")
         if placeholder is not None and placeholder.get("type", "obj") != "body":
@@ -64,6 +69,7 @@ def editable_notes(source, slide_filename, create_indexes=None):
         body = shape.find("{" + P + "}txBody")
         if body is None:
             continue
+        append_body = body
         properties = shape.find("{" + P + "}nvSpPr/{" + P + "}cNvPr")
         label = (properties.get("name", "발표자 노트") if properties is not None else "발표자 노트")[:200]
         for node in body.iter("{" + A + "}t"):
@@ -86,6 +92,46 @@ def editable_notes(source, slide_filename, create_indexes=None):
         nodes.append(text)
         if create_indexes is not None and index in create_indexes:
             paragraph.insert(list(paragraph).index(ending) if ending is not None else len(paragraph), run)
+    if create_indexes and max(create_indexes) >= len(nodes):
+        if any(type(index) is not int or not 0 <= index < 200 for index in create_indexes) or tree is None:
+            raise ValueError("추가할 노트 문단 위치와 본문 구조를 확인해주세요.")
+        if append_body is None:
+            template, _ = notes_document()
+            shape = deepcopy(template.find("{" + P + "}cSld/{" + P + "}spTree/{" + P + "}sp"))
+            used = set()
+            for properties in tree.iter("{" + P + "}cNvPr"):
+                value = properties.get("id", "")
+                if not value.isascii() or not value.isdecimal() or len(value) > 10 or int(value) > 4294967295:
+                    raise ValueError("새 노트 본문 도형의 ID를 확인할 수 없습니다.")
+                used.add(int(value))
+            identity = next(index for index in range(1, len(used) + 2) if index not in used)
+            shape.find("{" + P + "}nvSpPr/{" + P + "}cNvPr").set("id", str(identity))
+            append_body = shape.find("{" + P + "}txBody")
+            for paragraph in append_body.findall("{" + A + "}p"):
+                append_body.remove(paragraph)
+            position = next((index for index, child in enumerate(tree) if child.tag == "{" + P + "}extLst"), len(tree))
+            tree.insert(position, shape)
+        paragraphs = append_body.findall("{" + A + "}p")
+        template = paragraphs[-1] if paragraphs else None
+        for index in range(len(nodes), max(create_indexes) + 1):
+            paragraph = ET.Element("{" + A + "}p")
+            if template is not None and template.find("{" + A + "}pPr") is not None:
+                paragraph.append(deepcopy(template.find("{" + A + "}pPr")))
+            run = ET.SubElement(paragraph, "{" + A + "}r")
+            if template is not None:
+                properties = template.find("{" + A + "}endParaRPr")
+                if properties is None:
+                    runs = template.findall("{" + A + "}r/{" + A + "}rPr")
+                    properties = runs[-1] if runs else None
+                if properties is not None:
+                    properties = deepcopy(properties)
+                    properties.tag = "{" + A + "}rPr"
+                    run.append(properties)
+            text = ET.SubElement(run, "{" + A + "}t")
+            fields.append({"index": index, "text": "", "label": "추가 노트 문단", "readOnly": False, "newParagraph": True})
+            nodes.append(text)
+            if index in create_indexes:
+                append_body.append(paragraph)
     if len(nodes) > 200 or sum(len(node.text or "") for node in nodes) > 200000 or any(len(node.text or "") > 10000 for node in nodes):
         raise ValueError("발표자 노트의 텍스트 편집 한도를 넘었습니다.")
     return filename, root, namespaces, nodes, fields

@@ -8,6 +8,7 @@ for(const method of ['workspace.rules.list','workspace.rules.save','workspace.ru
 workspaceMethods.add('workspace.rules.reload');
 workspaceMethods.add('workspace.spreadsheet.read');
 workspaceMethods.add('workspace.officeText.read');
+workspaceMethods.add('workspace.pdfText.read');
 workspaceMethods.add('workspace.spreadsheet.download');
 for(const action of ['read','download','draft.get','draft.save','draft.list','draft.export','draft.import','proposals','proposal.get','proposal.resolve'])workspaceMethods.add('workspace.presentation.'+action);
 workspaceMethods.add('workspace.artifact.relink');

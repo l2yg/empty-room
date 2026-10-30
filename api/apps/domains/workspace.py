@@ -28,6 +28,7 @@ from apps.domains.workspace_presentation_proposals import WorkspacePresentationP
 from apps.domains.workspace_artifact_recovery import WorkspaceArtifactRecovery
 from apps.domains.workspace_tool_files import WorkspaceToolFiles
 from apps.domains.workspace_office_text import WorkspaceOfficeText
+from apps.domains.workspace_pdf_text import WorkspacePdfText
 
 
 class AgentWorkspace:
@@ -66,6 +67,7 @@ class AgentWorkspace:
         self.spreadsheets = WorkspaceSpreadsheets()
         self.presentations = WorkspacePresentations()
         self.office_text = WorkspaceOfficeText()
+        self.pdf_text = WorkspacePdfText()
 
     def all(self, kind):
         return [json.loads(row[0]) for row in self.db.execute("SELECT data FROM workspace_objects WHERE kind=? ORDER BY rowid", (kind,))]
@@ -132,6 +134,8 @@ class AgentWorkspace:
             return await self.spreadsheets.model_read(params)
         if method == "workspace.runtime.officeText.read":
             return await self.office_text.read(params)
+        if method == "workspace.runtime.pdfText.read":
+            return await self.pdf_text.read(params)
         if method == "workspace.runtime.spreadsheet.export":
             return await self.spreadsheets.export(params)
         if method == "workspace.runtime.spreadsheet.draft.get":
@@ -327,6 +331,11 @@ class AgentWorkspace:
             return item
         if method == "workspace.runtime.message":
             return self.runtime_message(params)
+        if method == "workspace.runtime.message.receipt":
+            item = self.get("message", params.get("id"))
+            if item["conversationId"] != params.get("conversationId") or item["senderId"] != params.get("senderId"):
+                raise ValueError("실행 기록의 원래 대화와 작성자를 확인해주세요.")
+            return {"matched": bool(params.get("writeId")) and item.get("lastWriteId") == params["writeId"], "recordRevision": item.get("recordRevision", 0)}
         if method == "workspace.runtime.handoff":
             return self.runtime_handoff(params)
         if method == "workspace.runtime.artifact":
@@ -579,32 +588,53 @@ class AgentWorkspace:
         return sorted(result, key=lambda item: (item["pinned"], item["pinnedAt"] or 0, item["createdAt"]), reverse=True)
 
     def runtime_message(self, params):
-        conversation = self.get("conversation", params.get("conversationId"))
-        sender = params.get("senderId")
-        if sender not in conversation["members"]:
-            raise ValueError("대화 참여자만 응답할 수 있습니다.")
-        identity = self.text(params.get("id"), "메시지 ID", 240)
-        row = self.db.execute("SELECT data FROM workspace_objects WHERE kind='message' AND id=?", (identity,)).fetchone()
-        previous = json.loads(row[0]) if row else None
-        if previous and (previous["conversationId"] != conversation["id"] or previous["senderId"] != sender):
-            raise ValueError("다른 메시지를 덮어쓸 수 없습니다.")
-        status = params.get("status", "running")
-        if status not in {"running", "completed", "failed", "interrupted", "waiting"}:
-            raise ValueError("응답 상태를 확인해주세요.")
-        item = previous or {"id": identity, "conversationId": conversation["id"], "senderId": sender, "createdAt": time.time(), "reactions": {}}
-        item.update(body=self.text(params.get("body", ""), "응답", 200000, False), status=status,
-                    kind=params.get("kind", "message"), updatedAt=time.time())
-        if params.get("details") is not None:
-            details = copy.deepcopy(params["details"])
-            if not isinstance(details, dict) or len(json.dumps(details, ensure_ascii=False)) > 32000:
-                raise ValueError("실행 기록 크기를 확인해주세요.")
-            item["details"] = details
-        conversation["updatedAt"] = item["updatedAt"]
-        if not previous:
-            conversation["unread"] += 1
         with self.db:
             if not self.db.in_transaction:
                 self.db.execute("BEGIN IMMEDIATE")
+            conversation = self.get("conversation", params.get("conversationId"))
+            sender = params.get("senderId")
+            if sender not in conversation["members"]:
+                raise ValueError("현재 대화 참여자만 응답을 저장할 수 있습니다.")
+            identity = self.text(params.get("id"), "메시지 ID", 240)
+            row = self.db.execute("SELECT data FROM workspace_objects WHERE kind='message' AND id=?", (identity,)).fetchone()
+            previous = json.loads(row[0]) if row else None
+            if previous and (previous["conversationId"] != conversation["id"] or previous["senderId"] != sender):
+                raise ValueError("다른 메시지를 덮어쓸 수 없습니다.")
+            status = params.get("status", "running")
+            if status not in {"running", "completed", "failed", "interrupted", "waiting"}:
+                raise ValueError("응답 상태를 확인해주세요.")
+            revision = previous.get("recordRevision", 0) if previous else 0
+            if type(revision) is not int or not 0 <= revision < 9007199254740991:
+                raise ValueError("실행 기록의 저장 버전을 확인할 수 없습니다.")
+            write_id, expected = params.get("writeId"), params.get("expectedRevision")
+            digest = None
+            if write_id is not None or expected is not None:
+                if not isinstance(write_id, str) or len(write_id) != 32 or any(char not in "0123456789abcdef" for char in write_id) or type(expected) is not int or not 0 <= expected <= 9007199254740991:
+                    raise ValueError("실행 기록의 저장 요청 ID와 기준 버전을 확인해주세요.")
+                payload = {key: params.get(key) for key in ("body", "status", "kind", "details")}
+                encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, allow_nan=False).encode("utf-8")
+                if len(encoded) > 1024 * 1024:
+                    raise ValueError("실행 기록 저장 요청이 너무 큽니다.")
+                digest = hashlib.sha256(encoded).hexdigest()
+                if previous and previous.get("lastWriteId") == write_id:
+                    if previous.get("lastWriteDigest") != digest:
+                        raise ValueError("같은 실행 기록 저장 요청의 내용을 바꿀 수 없습니다.")
+                    return previous
+                if expected != revision:
+                    raise ValueError("실행 기록이 다른 저장으로 변경됐습니다. 오래된 본문으로 덮어쓰지 않습니다.")
+            if previous and previous.get("status") in {"completed", "failed", "interrupted"} and previous["status"] != status:
+                return previous
+            item = previous or {"id": identity, "conversationId": conversation["id"], "senderId": sender, "createdAt": time.time(), "reactions": {}}
+            item.update(body=self.text(params.get("body", ""), "응답", 200000, False), status=status,
+                        kind=params.get("kind", "message"), updatedAt=time.time())
+            if params.get("details") is not None:
+                details = copy.deepcopy(params["details"])
+                if not isinstance(details, dict) or len(json.dumps(details, ensure_ascii=False)) > 32000:
+                    raise ValueError("실행 기록 크기를 확인해주세요.")
+                item["details"] = details
+            conversation["updatedAt"] = max(conversation["updatedAt"], item["updatedAt"])
+            if not previous:
+                conversation["unread"] += 1
             if item["kind"] == "tool":
                 details = item.setdefault("details", {})
                 pending = self.db.execute("SELECT json_extract(data,'$.id'),json_extract(data,'$.conversationId'),json_extract(data,'$.senderId'),json_type(data,'$.pending'),json_array_length(data,'$.pending'),json_type(data,'$.references'),json_array_length(data,'$.references') FROM workspace_objects WHERE kind='artifact_recovery' AND id=?", (identity,)).fetchone()
@@ -629,6 +659,12 @@ class AgentWorkspace:
                     details.pop("fileListError", None)
                 if len(json.dumps(details, ensure_ascii=False)) > 32000:
                     raise ValueError("보관 정보가 합쳐진 실행 기록의 크기를 확인해주세요.")
+            item["recordRevision"] = revision + 1
+            if write_id is not None:
+                item.update(lastWriteId=write_id, lastWriteDigest=digest)
+            else:
+                item.pop("lastWriteId", None)
+                item.pop("lastWriteDigest", None)
             self.put("message", item)
             self.put("conversation", conversation)
         self.publish("message", item)
@@ -690,6 +726,14 @@ class AgentWorkspace:
         return item, True
 
     def agent_save(self, params):
+        with self.db:
+            if not self.db.in_transaction:
+                self.db.execute("BEGIN IMMEDIATE")
+            item = self.agent_save_locked(params)
+        self.publish("agent", item)
+        return item
+
+    def agent_save_locked(self, params):
         existing = self.active_agent(params["id"]) if params.get("id") else None
         item = existing or {"id": uuid.uuid4().hex, "createdAt": time.time(), "pinned": False, "hidden": False}
         for key in ("pinned", "hidden"):
@@ -700,9 +744,7 @@ class AgentWorkspace:
         item.update(self.agent_settings(params, item), pinned=params.get("pinned", item["pinned"]), hidden=params.get("hidden", item["hidden"]), updatedAt=time.time())
         if "provider" in params and item.get("legacy"):
             item["legacy"].pop("providerUnconfirmed", None)
-        with self.db:
-            self.put("agent", item)
-        self.publish("agent", item)
+        self.put("agent", item)
         return item
 
     def agent_settings(self, params, existing=None):
@@ -731,6 +773,15 @@ class AgentWorkspace:
         return agent
 
     def conversation_create(self, params):
+        with self.db:
+            if not self.db.in_transaction:
+                self.db.execute("BEGIN IMMEDIATE")
+            item, created = self.conversation_create_locked(params)
+        if created:
+            self.publish("conversation", item)
+        return item
+
+    def conversation_create_locked(self, params):
         members = params.get("members")
         if not isinstance(members, list) or not 1 <= len(members) <= 6 or any(not isinstance(member, str) for member in members) or len(set(members)) != len(members):
             raise ValueError("대화에는 서로 다른 에이전트 1~6명이 필요합니다.")
@@ -742,17 +793,23 @@ class AgentWorkspace:
             # 저장 시각이 같으면 마지막으로 복원하거나 읽은 대화를 우선한다.
             existing = next(iter(sorted([item for item in reversed(self.all("conversation")) if item["members"] == members and not item["archived"]], key=lambda item: item["updatedAt"], reverse=True)), None)
             if existing:
-                return existing
+                return existing, False
         title = params.get("title") or ", ".join(agent["name"] for agent in agents)
         item = {"id": uuid.uuid4().hex, "title": self.text(title, "대화 이름", 200), "members": members,
                 "resultOwnerId": owner, "kind": "direct" if len(members) == 1 else "group", "archived": False,
                 "pinned": False, "unread": 0, "createdAt": time.time(), "updatedAt": time.time()}
+        self.put("conversation", item)
+        return item, True
+
+    def conversation_update(self, params):
         with self.db:
-            self.put("conversation", item)
+            if not self.db.in_transaction:
+                self.db.execute("BEGIN IMMEDIATE")
+            item = self.conversation_update_locked(params)
         self.publish("conversation", item)
         return item
 
-    def conversation_update(self, params):
+    def conversation_update_locked(self, params):
         item = self.get("conversation", params.get("id"))
         if params.get("archived") is False:
             for member in item["members"]:
@@ -769,9 +826,7 @@ class AgentWorkspace:
         if params.get("markRead") is True:
             item["unread"] = 0
         item["updatedAt"] = time.time()
-        with self.db:
-            self.put("conversation", item)
-        self.publish("conversation", item)
+        self.put("conversation", item)
         return item
 
     def message_retry(self, params):
@@ -880,13 +935,36 @@ class AgentWorkspace:
         return item, conversation, True
 
     def message_react(self, params):
-        item = self.get("message", params.get("id"))
         reaction = self.text(params.get("reaction"), "반응", 16)
-        if reaction in item["reactions"]:
-            item["reactions"].pop(reaction)
-        else:
-            item["reactions"][reaction] = ["user"]
+        explicit = "selected" in params
+        expected = params.get("expectedRevision")
+        if explicit and type(params["selected"]) is not bool or expected is not None and (not explicit or type(expected) is not int or not 0 <= expected <= 9007199254740991):
+            raise ValueError("반응의 선택 상태와 현재 버전을 확인해주세요.")
         with self.db:
+            if not self.db.in_transaction:
+                self.db.execute("BEGIN IMMEDIATE")
+            item = self.get("message", params.get("id"))
+            revision = item.get("reactionRevision", 0)
+            members = item["reactions"].get(reaction, [])
+            if type(revision) is not int or not 0 <= revision < 9007199254740991 or not isinstance(members, list) or any(not isinstance(member, str) for member in members):
+                raise ValueError("저장된 반응 상태를 확인할 수 없습니다.")
+            if explicit and ("user" in members) == params["selected"]:
+                return item
+            if expected is not None and expected != revision:
+                raise ValueError("반응 상태가 변경됐습니다. 최신 표시를 확인한 뒤 다시 선택해주세요.")
+            if explicit:
+                remaining = [member for member in members if member != "user"]
+                if params["selected"]:
+                    remaining.append("user")
+                if remaining:
+                    item["reactions"][reaction] = remaining
+                else:
+                    item["reactions"].pop(reaction, None)
+            elif reaction in item["reactions"]:
+                item["reactions"].pop(reaction)
+            else:
+                item["reactions"][reaction] = ["user"]
+            item["reactionRevision"] = revision + 1
             self.put("message", item)
         self.publish("message", item)
         return item

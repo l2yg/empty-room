@@ -12,6 +12,8 @@ class WorkspaceDeliveries:
         item["deliveries"][agent_id] = {**previous, "status": status, "error": str(error or "")[:2000], "startedAt": previous.get("startedAt", now), "endedAt": now if status in {"completed", "failed", "interrupted"} else None}
         if attempt_id is not None:
             item["deliveries"][agent_id]["attemptId"] = attempt_id
+            if previous.get("attemptId") != attempt_id:
+                item["deliveries"][agent_id].pop("timing", None)
         states = [item["deliveries"].get(target, {}).get("status", "queued") for target in item["targets"]]
         item["status"] = "failed" if "failed" in states else "completed" if all(state == "completed" for state in states) else "interrupted" if all(state in {"completed", "interrupted"} for state in states) else "running" if "running" in states else "waiting" if "waiting" in states else "accepted"
 
@@ -45,6 +47,12 @@ class WorkspaceDeliveries:
         status = params.get("status")
         if status not in {"accepted", "running", "waiting", "completed", "failed", "interrupted"}:
             raise ValueError("전달 상태를 확인해주세요.")
+        timing = params.get("timing")
+        if timing is not None:
+            stages = timing.get("stages") if isinstance(timing, dict) else None
+            allowed = {"claimedMs", "readyMs", "dispatchMs", "acceptedMs", "firstTextMs", "endedMs"}
+            if not isinstance(timing, dict) or set(timing) != {"version", "scope", "mode", "stages"} or type(timing["version"]) is not int or timing["version"] != 1 or timing["scope"] != "native-observed" or timing["mode"] not in {"start", "steer"} or not isinstance(stages, dict) or set(stages) - allowed or any(type(value) is not int or not 0 <= value <= 31536000000 for value in stages.values()) or not isinstance(params.get("attemptId"), str):
+                raise ValueError("실행 구간 측정 형식을 확인해주세요.")
         with w.db:
             if not w.db.in_transaction:
                 w.db.execute("BEGIN IMMEDIATE")
@@ -65,6 +73,13 @@ class WorkspaceDeliveries:
                 status, error = "interrupted", "중단되었거나 현재 대화에서 실행할 수 없는 요청입니다."
                 item["cancelledAt"] = item.get("cancelledAt") or root.get("cancelledAt") or time.time()
             self.apply(item, agent_id, status, error)
+            if timing is not None:
+                delivery = item["deliveries"][agent_id]
+                previous = delivery.get("timing")
+                if previous is not None and (previous.get("scope") != timing["scope"] or previous.get("mode") != timing["mode"]):
+                    raise ValueError("같은 실행 시도의 측정 범위가 변경됐습니다.")
+                stages = {**timing["stages"], **(previous or {}).get("stages", {})}
+                delivery["timing"] = {**timing, "stages": stages}
             w.put("message", item)
         w.publish("message", item)
         return item

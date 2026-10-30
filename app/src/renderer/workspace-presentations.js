@@ -5,14 +5,16 @@
     status.setAttribute('role','status');error.setAttribute('role','alert');label.append(select);toolbar.append(label);root.append(node('p','field-help','텍스트 보기 · 실제 배치는 저장한 사본에서 확인하세요. 같은 문장도 문자 서식을 보존하기 위해 여러 구간으로 나뉩니다. 텍스트 양을 바꾸면 줄바꿈이나 배치를 확인해주세요.'),toolbar,status,error,body);
     let busy=false,revision=null,loaded=null,patches=new Map(),slideOrder=[],deletedSlides=[],savedSignature='{"edits":[],"slideOrder":[],"deletedSlides":[]}',fields=[];
     let draftRevision=0,draftReady=false,draftError='',draftTimer=null,draftChain=Promise.resolve(),persisted='';
-    const notesView=node('details'),notesBody=node('div','document-editor');notesView.hidden=true;notesView.append(node('summary','','발표자 노트'),notesBody);root.append(notesView);let noteFields=[];
+    const notesView=node('details'),notesBody=node('div','document-editor');notesView.hidden=true;notesView.append(node('summary','','발표자 노트'),notesBody);root.append(notesView);let noteFields=[],addParagraph=null;const paragraphCounts=new Map();
     function renderNotes(){
-      notesView.hidden=false;notesBody.replaceChildren();noteFields=[];const notes=loaded.notes;
+      notesView.hidden=false;notesBody.replaceChildren();noteFields=[];addParagraph=null;const notes=loaded.notes;
       notesBody.append(node('p','field-help',notes?.message||'이 슬라이드의 발표자 노트를 확인할 수 없습니다.'));
       if(!notes?.available)return;
       if(Array.isArray(notes.fields)){
-        notesBody.append(node('p','field-help','기존 노트의 텍스트 구간과 빈 문단을 편집합니다. 전체 입력 위치는 최대 200개이며 이를 넘는 빈 문단은 표시하지 않습니다. 사본 저장과 초안 보관에 함께 포함됩니다. 노트 파일 생성·서식 변경은 지원하지 않습니다.'));
-        for(const field of notes.fields){const label=node('label','document-editor',field.label+' · 노트 텍스트 '+(field.index+1)+(field.emptyParagraph?' · 빈 문단':'')+(field.readOnly?' · 자동 필드/읽기 전용':'')),input=node('textarea');input.rows=3;input.maxLength=10000;input.value=patches.get(key(loaded.slideIndex,field.index,'notes'))?.text??field.text;input.oninput=()=>editText(input,field,'notes');label.append(input);notesBody.append(label);noteFields.push({input,field});}
+        notesBody.append(node('p','field-help',notes.createdInCopy?'원본에는 노트가 없습니다. 입력한 노트는 초안에 보관하고 PPTX 사본 저장 시 새 파일로 만듭니다. 입력을 비우면 생성하지 않습니다. 기본 노트 배치이며 원본 슬라이드는 유지합니다.':'기존 노트의 텍스트 구간과 빈 문단을 편집합니다. 전체 입력 위치는 최대 200개이며 이를 넘는 빈 문단은 표시하지 않습니다. 사본 저장과 초안 보관에 함께 포함됩니다. 서식 변경은 지원하지 않습니다.'));
+        const shown=[...notes.fields],start=notes.appendIndex;
+        if(Number.isInteger(start)){const edits=[...patches.values()].filter(item=>item.target==='notes'&&item.slideIndex===loaded.slideIndex&&item.textIndex>=start),end=Math.min(200,Math.max(start,paragraphCounts.get(loaded.slideIndex)||start,...edits.map(item=>item.textIndex+1)));for(let index=start;index<end;index++)shown.push({index,text:'',label:'추가 노트 문단',readOnly:false,newParagraph:true});addParagraph=node('button','secondary-button','노트 문단 추가');addParagraph.type='button';addParagraph.disabled=end>=200;addParagraph.onclick=()=>{if(busy||!draftReady||loaded.readOnlyReason||end>=200)return;paragraphCounts.set(loaded.slideIndex,end+1);renderNotes();sync();noteFields.at(-1)?.input.focus();};notesBody.append(node('p','field-help','내용을 입력한 추가 문단만 초안과 사본에 포함합니다. 기존 구간 번호를 유지하며 마지막 노트 본문에 추가합니다.'),addParagraph);}
+        for(const field of shown){const label=node('label','document-editor',field.label+' · 노트 텍스트 '+(field.index+1)+(field.emptyParagraph?' · 빈 문단':'')+(field.readOnly?' · 자동 필드/읽기 전용':'')),input=node('textarea');input.rows=3;input.maxLength=10000;input.value=patches.get(key(loaded.slideIndex,field.index,'notes'))?.text??field.text;input.oninput=()=>editText(input,field,'notes');label.append(input);notesBody.append(label);noteFields.push({input,field});}
         if(!notes.fields.length)notesBody.append(node('p','field-help','편집할 기존 노트 텍스트 구간이 없습니다.'));
         return;
       }
@@ -182,6 +184,7 @@
       moveBefore.disabled=busy||!draftReady||!loaded||!!loaded.readOnlyReason||position<=0;moveAfter.disabled=busy||!draftReady||!loaded||!!loaded.readOnlyReason||position>=order().length-1;
       removeSlide.disabled=busy||!draftReady||!loaded||!!loaded.readOnlyReason||order().length<2;restoreSlides.disabled=busy||!draftReady||!deletedSlides.length;
       for(const {input,field}of [...fields,...noteFields]){input.disabled=busy;input.readOnly=!!loaded.readOnlyReason||field.readOnly;}
+      if(addParagraph)addParagraph.disabled=busy||!draftReady||!!loaded.readOnlyReason||noteFields.length>=200;
       notesBody.inert=busy;
       retry.hidden=!draftError;retry.disabled=busy||!draftReady;
       historyRefresh.disabled=busy||!revision;historyMore.disabled=busy;history.inert=busy;
