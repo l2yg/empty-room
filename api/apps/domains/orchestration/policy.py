@@ -1,4 +1,5 @@
 from pathlib import Path, PureWindowsPath
+from stat import S_ISREG
 
 
 TERMINAL = {"completed", "failed", "stopped", "blocked"}
@@ -25,13 +26,30 @@ def canonical_file(root, value):
     return target.relative_to(Path(root).resolve()).as_posix()
 
 
+def file_identity(root, value):
+    target = Path(root).resolve() / canonical_file(root, value)
+    try:
+        info = target.stat()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise ValueError("파일 식별자를 읽지 못했습니다. 기존 배정과 파일 권한을 확인해주세요.") from None
+    if not S_ISREG(info.st_mode):
+        raise ValueError("일반 파일만 소유권으로 배정할 수 있습니다.")
+    if not info.st_ino:
+        if info.st_nlink > 1:
+            raise ValueError("하드링크의 파일 식별자를 확인하지 못해 배정하지 않습니다.")
+        return None
+    return info.st_dev, info.st_ino
+
+
 def validate_plan(root, plan, limit):
     if not isinstance(plan, dict) or not isinstance(plan.get("workers"), list):
         raise ValueError("코디네이터 계획 형식이 올바르지 않습니다.")
     workers = plan["workers"]
     if len(workers) > limit:
         raise ValueError("워커 수가 설정 상한을 초과했습니다.")
-    owners, roles = set(), set()
+    owners, identities, roles = set(), set(), set()
     for index, worker in enumerate(workers):
         role = worker.get("role", "").strip()
         if not role or role.casefold() in roles or not worker.get("spec", "").strip():
@@ -45,6 +63,11 @@ def validate_plan(root, plan, limit):
         for value in files:
             if value.casefold() in owners:
                 raise ValueError("여러 워커가 같은 파일을 소유할 수 없습니다: " + value)
+            identity = file_identity(root, value)
+            if identity is not None and identity in identities:
+                raise ValueError("이름이 달라도 같은 실제 파일을 여러 번 배정할 수 없습니다: " + value)
+            if identity is not None:
+                identities.add(identity)
             owners.add(value.casefold())
         worker["ownedFiles"] = files
         deps = worker.get("dependencies", [])

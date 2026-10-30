@@ -24,6 +24,7 @@ const { exportTemplate } = require('./workspace-template-export.cjs');
 const { exportDocument,downloadAttachment,exportTable,exportSpreadsheet,exportSpreadsheetDraft,importSpreadsheetDraft,exportPresentation,exportPresentationDraft,importPresentationDraft } = require('./workspace-exports.cjs');
 const { WorkspaceWebhooks } = require('./workspace-webhooks.cjs');
 const { WorkspaceWebhookSignatures } = require('./workspace-webhook-signatures.cjs');
+const { WorkspaceSpeech } = require('./workspace-speech.cjs');
 const { EmbeddedBrowsers, prepareBrowserProcess, openBrowserWindow } = require('./embedded-browser.cjs');
 
 const browserProcess = process.argv.includes('--room-browser');
@@ -74,6 +75,7 @@ let embeddedBrowsers;
 let workspaceRuntime;
 let workspaceWebhooks;
 let workspaceWebhookSignatures;
+let workspaceSpeech;
 let mainWindowReady=false,focusRequested=false;
 
 function focusMainWindow(){
@@ -162,6 +164,7 @@ app.whenReady().then(async () => {
   ipcMain.on('room:terminal-focus', (event, focused) => { if (closing) return; trusted(event); terminalFocused = focused === true; });
   backend = new Backend(app);
   workspaceWebhookSignatures=new WorkspaceWebhookSignatures(app,safeStorage,backend);
+  workspaceSpeech=new WorkspaceSpeech();
   workspaceWebhooks=new WorkspaceWebhooks({backend,signatures:workspaceWebhookSignatures,publish:event=>publishRoom('room:event',event)});
   agentRegistry ||= new AgentRegistry(app, findCodex);
   embeddedBrowsers = new EmbeddedBrowsers(app);
@@ -194,6 +197,12 @@ app.whenReady().then(async () => {
   ipcMain.handle('room:request', async (event, method, params) => {
     trusted(event);
     validateMethod(method);
+    if(method.startsWith('workspace.speech.')){
+      const action=method.slice('workspace.speech.'.length),keys=action==='transcribe'?['jobId','culture','bytes']:['jobId'];
+      if(!params||typeof params!=='object'||Array.isArray(params)||Object.keys(params).some(key=>!keys.includes(key))||typeof params.jobId!=='string'||!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(params.jobId))throw new Error('음성 처리 요청 항목을 확인해주세요.');
+      if(action==='cancel')return workspaceSpeech.cancel(event.sender,params.jobId);
+      return workspaceSpeech.run(event.sender,{...params,action});
+    }
     if(method==='workspace.composer.save'&&params?.draft!==null){
       await starting;if(startupError)throw new Error(startupError);trusted(event);
       if(!params?.draft||!Array.isArray(params.draft.attachments)||params.draft.attachments.length>16)throw new Error('작성 초안의 첨부 목록을 확인해주세요.');
@@ -319,6 +328,13 @@ app.whenReady().then(async () => {
       const source=chatAttachments.metadata(params.id);if(!/\.pptx$/i.test(source.name))throw new Error('PPTX 첨부를 선택해주세요.');
       await starting;if(startupError)throw new Error(startupError);trusted(event);
       const {id,...data}=params;const result=await backend.request(method.replace('workspace.presentation.','workspace.runtime.presentation.'),{...data,attachmentId:id});trusted(event);return result;
+    }
+    if(method==='workspace.officeText.read'){
+      if(!params||Array.isArray(params)||Object.keys(params).some(key=>!['id','revision','part','offset'].includes(key))||typeof params.id!=='string'||params.part!==undefined&&!['body','footnotes','endnotes'].includes(params.part)||params.offset!==undefined&&(!Number.isSafeInteger(params.offset)||params.offset<0||params.offset>2000000)||params.revision!==undefined&&(typeof params.revision!=='string'||!/^[a-f0-9]{64}$/.test(params.revision)))throw new Error('DOCX 첨부·부분·읽기 위치·원본 버전을 확인해주세요.');
+      const source=chatAttachments.metadata(params.id);if(!/\.docx$/i.test(source.name))throw new Error('등록된 DOCX를 선택해주세요.');
+      await starting;if(startupError)throw new Error(startupError);trusted(event);
+      const {id,...selection}=params,result=await backend.request('workspace.runtime.officeText.read',{...selection,path:source.path});trusted(event);
+      if(chatAttachments.metadata(id).path!==source.path)throw new Error('DOCX 첨부 연결이 변경됐습니다. 미리보기를 다시 열어주세요.');return result;
     }
     if(method==='workspace.presentation.read'){
       if(!params||Object.keys(params).some(key=>!['id','revision','slideIndex'].includes(key))||typeof params.id!=='string'||params.revision!==undefined&&(typeof params.revision!=='string'||!/^[a-f0-9]{64}$/.test(params.revision))||params.slideIndex!==undefined&&(!Number.isSafeInteger(params.slideIndex)||params.slideIndex<1||params.slideIndex>200))throw new Error('PPTX 첨부·원본 버전·슬라이드를 확인해주세요.');
@@ -633,7 +649,7 @@ app.on('before-quit', event => {
   closing = true;
   (async () => {
     const failures = [];
-    for (const stop of [() => workspaceWebhooks?.stop(), () => workspaceWebhookSignatures?.flush(), () => workspaceRuntime?.close(), () => embeddedBrowsers?.close(), () => orchestrator?.close({ terminate: false }), () => terminals?.close(), () => backend?.close()]) {
+    for (const stop of [() => workspaceWebhooks?.stop(), () => workspaceWebhookSignatures?.flush(), () => workspaceSpeech?.close(), () => workspaceRuntime?.close(), () => embeddedBrowsers?.close(), () => orchestrator?.close({ terminate: false }), () => terminals?.close(), () => backend?.close()]) {
       try { await stop(); } catch (error) { failures.push(error.message); }
     }
     if (failures.length) console.error('앱 종료 정리 실패:', failures.join('\n'));

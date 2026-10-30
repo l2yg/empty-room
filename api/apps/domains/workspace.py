@@ -27,6 +27,7 @@ from apps.domains.workspace_presentation_drafts import WorkspacePresentationDraf
 from apps.domains.workspace_presentation_proposals import WorkspacePresentationProposals
 from apps.domains.workspace_artifact_recovery import WorkspaceArtifactRecovery
 from apps.domains.workspace_tool_files import WorkspaceToolFiles
+from apps.domains.workspace_office_text import WorkspaceOfficeText
 
 
 class AgentWorkspace:
@@ -64,6 +65,7 @@ class AgentWorkspace:
         self.file_shares = WorkspaceFileShares(self)
         self.spreadsheets = WorkspaceSpreadsheets()
         self.presentations = WorkspacePresentations()
+        self.office_text = WorkspaceOfficeText()
 
     def all(self, kind):
         return [json.loads(row[0]) for row in self.db.execute("SELECT data FROM workspace_objects WHERE kind=? ORDER BY rowid", (kind,))]
@@ -126,6 +128,10 @@ class AgentWorkspace:
             return self.all("migration")
         if method == "workspace.runtime.spreadsheet.read":
             return await self.spreadsheets.read(params)
+        if method == "workspace.runtime.spreadsheet.model.read":
+            return await self.spreadsheets.model_read(params)
+        if method == "workspace.runtime.officeText.read":
+            return await self.office_text.read(params)
         if method == "workspace.runtime.spreadsheet.export":
             return await self.spreadsheets.export(params)
         if method == "workspace.runtime.spreadsheet.draft.get":

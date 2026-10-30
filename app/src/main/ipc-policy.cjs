@@ -7,6 +7,7 @@ workspaceMethods.add('workspace.provider.recover');
 for(const method of ['workspace.rules.list','workspace.rules.save','workspace.rules.history'])workspaceMethods.add(method);
 workspaceMethods.add('workspace.rules.reload');
 workspaceMethods.add('workspace.spreadsheet.read');
+workspaceMethods.add('workspace.officeText.read');
 workspaceMethods.add('workspace.spreadsheet.download');
 for(const action of ['read','download','draft.get','draft.save','draft.list','draft.export','draft.import','proposals','proposal.get','proposal.resolve'])workspaceMethods.add('workspace.presentation.'+action);
 workspaceMethods.add('workspace.artifact.relink');
@@ -19,6 +20,7 @@ for(const method of ['workspace.migration.sources','workspace.migration.import']
 for(const action of ['delete','restore'])workspaceMethods.add('workspace.agent.'+action);
 workspaceMethods.add('workspace.library');
 workspaceMethods.add('workspace.library.page');
+for(const action of ['status','transcribe','cancel'])workspaceMethods.add('workspace.speech.'+action);
 workspaceMethods.add('workspace.library.pin');
 workspaceMethods.add('workspace.table.download');
 workspaceMethods.add('workspace.webhook.rotate');

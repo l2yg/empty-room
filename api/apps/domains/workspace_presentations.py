@@ -10,11 +10,12 @@ import time
 import zipfile
 from collections import OrderedDict
 from pathlib import Path
-from apps.domains.workspace_xlsx_archive import parse_xml, xml_bytes, REL, XML
+from apps.domains.workspace_xlsx_archive import parse_xml, xml_bytes, REL
 from apps.domains.workspace_presentation_layout import text_layout
 from apps.domains.workspace_presentation_drafts import WorkspacePresentationDrafts
-from apps.domains.workspace_presentation_notes import read_notes, editable_notes
+from apps.domains.workspace_presentation_notes import read_notes, editable_notes, notes_owners
 from apps.domains.workspace_presentation_removal import remove_slides, clean_show_range
+from apps.domains.workspace_presentation_text import replace_text
 
 
 P = "http://schemas.openxmlformats.org/presentationml/2006/main"
@@ -157,10 +158,17 @@ class WorkspacePresentations:
                     notes = read_notes(source, slides[selected - 1])
                     if notes.get("available"):
                         try:
-                            notes["fields"] = editable_notes(source, slides[selected - 1])[4]
-                            notes["message"] = "기존 노트 텍스트 구간을 편집할 수 있습니다. 노트 마스터·서식·이미지는 표시하지 않습니다."
+                            note_file, _, _, _, note_fields = editable_notes(source, slides[selected - 1])
+                            if notes_owners(source, slides).get(note_file) != [selected]:
+                                notes["fields"] = [{**field, "readOnly": True} for field in note_fields]
+                                notes["editUnavailable"] = True
+                                notes["message"] = "여러 슬라이드가 같은 노트 파일을 공유하므로 읽기 전용입니다. 원본에서 노트를 분리한 뒤 다시 열어주세요."
+                            else:
+                                notes["fields"] = note_fields
+                                notes["message"] = "기존 노트 텍스트와 빈 문단에 입력할 수 있습니다. 노트 파일 생성·마스터·서식·이미지는 지원하지 않습니다."
                         except Exception:
                             notes["editUnavailable"] = True
+                            notes["message"] = "노트 편집 위치나 전체 슬라이드의 노트 소유 관계를 확인하지 못했습니다. 기존 노트는 읽기 전용으로 표시합니다."
                     result = {"revision": revision, "slideIndex": selected, "slideCount": len(slides), "fields": fields, "readOnlyReason": reason, "layout": layout, "notes": notes}
                     if cache is not None:
                         serialized = json.dumps(result, ensure_ascii=False)
@@ -197,23 +205,32 @@ class WorkspacePresentations:
                 replacements = {}
                 reviewed = []
                 edited_parts = set()
+                note_owners = notes_owners(source, slides) if any(target == "notes" for target, _ in groups) else {}
                 for (target_kind, slide_index), changes in groups.items():
                     filename = slides[slide_index - 1]
                     if target_kind == "notes":
-                        filename, root, namespaces, nodes, fields = editable_notes(source, filename)
+                        filename, root, namespaces, nodes, fields = editable_notes(source, filename, {item["textIndex"] for item in changes if item["text"]})
+                        if note_owners.get(filename) != [slide_index]:
+                            raise ValueError("여러 슬라이드가 공유하거나 소유 관계를 확인하지 못한 노트 파일은 편집하지 않습니다. 원본에서 노트를 분리한 뒤 다시 시도해주세요.")
                     else:
                         root, namespaces, nodes, fields = WorkspacePresentations.fields(source.read(filename))
                     if filename in edited_parts:
                         raise ValueError("여러 슬라이드가 같은 노트 파일을 공유합니다. 중복 편집하지 않습니다.")
                     edited_parts.add(filename)
+                    parents = {child: element for element in root.iter() for child in element}
+                    output_count = sum(node in parents for node in nodes)
+                    text_length = sum(len(node.text or "") for node in nodes)
                     for item in changes:
                         index = item["textIndex"]
                         if index >= len(nodes) or fields[index]["readOnly"]:
                             raise ValueError("자동 필드/미확인 텍스트 구간은 편집하지 않습니다.")
+                        output_count += item["text"].replace("\r\n", "\n").replace("\r", "\n").count("\n")
+                        if output_count > 200:
+                            raise ValueError("줄바꿈을 포함한 저장 결과가 슬라이드/노트당 200개 텍스트 구간 한도를 넘습니다. 입력을 줄이거나 원본에서 구간을 나눠주세요.")
+                        text_length += len(item["text"]) - len(nodes[index].text or "")
                         reviewed.append({**item, "before": nodes[index].text or "", "label": fields[index]["label"]})
-                        nodes[index].text = item["text"]
-                        nodes[index].set("{" + XML + "}space", "preserve")
-                    if sum(len(node.text or "") for node in nodes) > 200000:
+                        replace_text(nodes[index], item["text"], parents)
+                    if text_length > 200000:
                         raise ValueError("편집 후 한 슬라이드의 텍스트가 200,000자를 넘습니다.")
                     if action == "export":
                         replacements[filename] = xml_bytes(root, namespaces)

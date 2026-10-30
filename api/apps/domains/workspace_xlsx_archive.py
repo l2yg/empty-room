@@ -18,17 +18,27 @@ REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 XML = "http://www.w3.org/XML/1998/namespace"
 
 
-def parse_xml(raw):
+def parse_xml(raw, *, max_depth=None, max_elements=None):
     if SafeXML is None:
         raise ValueError("XML 보호 모듈을 사용할 수 없습니다.")
-    namespaces = {}
-    parser = SafeXML.iterparse(io.BytesIO(raw), events=("start-ns", "end"))
+    if any(value is not None and (type(value) is not int or value < 1) for value in (max_depth, max_elements)):
+        raise ValueError("XML 읽기 한도를 확인해주세요.")
+    namespaces, depth, elements = {}, 0, 0
+    limited = max_depth is not None or max_elements is not None
+    parser = SafeXML.iterparse(io.BytesIO(raw), events=("start-ns", "start", "end") if limited else ("start-ns", "end"))
     for event, item in parser:
         if event == "start-ns":
             prefix, uri = item
             if prefix in namespaces and namespaces[prefix] != uri:
                 raise ValueError("중첩된 XML 이름 공간 재정의를 처리할 수 없습니다. 원본은 유지합니다.")
             namespaces[prefix] = uri
+        elif event == "start":
+            depth += 1
+            elements += 1
+            if max_depth is not None and depth > max_depth or max_elements is not None and elements > max_elements:
+                raise ValueError("XML 깊이/요소 한도를 넘었습니다.")
+        elif limited:
+            depth -= 1
     return parser.root, namespaces
 
 

@@ -11,8 +11,8 @@
       notesBody.append(node('p','field-help',notes?.message||'이 슬라이드의 발표자 노트를 확인할 수 없습니다.'));
       if(!notes?.available)return;
       if(Array.isArray(notes.fields)){
-        notesBody.append(node('p','field-help','기존 노트의 텍스트 구간을 편집합니다. 사본 저장과 초안 보관에 함께 포함됩니다. 노트 생성·서식 변경은 지원하지 않습니다.'));
-        for(const field of notes.fields){const label=node('label','document-editor',field.label+' · 노트 텍스트 '+(field.index+1)+(field.readOnly?' · 자동 필드/읽기 전용':'')),input=node('textarea');input.rows=3;input.maxLength=10000;input.value=patches.get(key(loaded.slideIndex,field.index,'notes'))?.text??field.text;input.oninput=()=>editText(input,field,'notes');label.append(input);notesBody.append(label);noteFields.push({input,field});}
+        notesBody.append(node('p','field-help','기존 노트의 텍스트 구간과 빈 문단을 편집합니다. 전체 입력 위치는 최대 200개이며 이를 넘는 빈 문단은 표시하지 않습니다. 사본 저장과 초안 보관에 함께 포함됩니다. 노트 파일 생성·서식 변경은 지원하지 않습니다.'));
+        for(const field of notes.fields){const label=node('label','document-editor',field.label+' · 노트 텍스트 '+(field.index+1)+(field.emptyParagraph?' · 빈 문단':'')+(field.readOnly?' · 자동 필드/읽기 전용':'')),input=node('textarea');input.rows=3;input.maxLength=10000;input.value=patches.get(key(loaded.slideIndex,field.index,'notes'))?.text??field.text;input.oninput=()=>editText(input,field,'notes');label.append(input);notesBody.append(label);noteFields.push({input,field});}
         if(!notes.fields.length)notesBody.append(node('p','field-help','편집할 기존 노트 텍스트 구간이 없습니다.'));
         return;
       }
@@ -26,7 +26,7 @@
       if(!layout?.available){layoutNotice.textContent=layout?.reason||'이 슬라이드의 텍스트 배치도를 확인할 수 없습니다.';return;}
       layoutStage.style.aspectRatio=layout.width+' / '+layout.height;
       layoutStage.style.maxWidth='min(100%, '+(50*layout.width/layout.height)+'vh)';
-      layoutNotice.textContent='텍스트 도형의 위치를 보여주는 배치도입니다. 글꼴·색·자동 줄바꿈·마스터/전체 상속·그룹·이미지·차트는 실제 슬라이드와 다릅니다. 도형을 누르면 해당 입력으로 이동합니다. 레이아웃 위치 사용 '+(layout.inherited||0)+'개 · 생략한 객체 '+layout.omitted+'개. '+(layout.warnings||[]).join(' ');
+      layoutNotice.textContent='텍스트 도형의 위치를 보여주는 배치도입니다. 글꼴·색·자동 줄바꿈·전체 속성 상속·그룹·이미지·차트는 실제 슬라이드와 다릅니다. 도형을 누르면 해당 입력으로 이동합니다. 상속 위치 사용 '+(layout.inherited||0)+'개 · 생략한 객체 '+layout.omitted+'개. '+(layout.warnings||[]).join(' ');
       for(const shape of layout.shapes){
         const box=node('button','presentation-layout-shape');box.type='button';box.title=shape.label+(shape.inherited?' · 레이아웃에서 위치 상속':'');box.setAttribute('aria-label',shape.label+' 텍스트 편집으로 이동');box.style.left=shape.x/layout.width*100+'%';box.style.top=shape.y/layout.height*100+'%';box.style.width=shape.width/layout.width*100+'%';box.style.height=shape.height/layout.height*100+'%';box.style.transform='rotate('+shape.rotation+'deg)';let first=null;
         for(const paragraph of shape.paragraphs){const line=node('span','presentation-layout-paragraph');for(const segment of paragraph){if(segment.break){line.append(node('br'));continue;}const field=loaded.fields.find(item=>item.index===segment.index);if(!field)continue;if(first===null)first=field.index;const run=node('span','',patches.get(key(loaded.slideIndex,field.index))?.text??field.text);if(!layoutRuns.has(field.index))layoutRuns.set(field.index,[]);layoutRuns.get(field.index).push(run);line.append(run);}box.append(line);}
