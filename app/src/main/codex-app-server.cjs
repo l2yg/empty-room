@@ -55,7 +55,7 @@ class CodexAppServer extends EventEmitter {
       this.emit('disconnected',{code,signal,expected:this.closed});
     });
     try {
-      const result=await this.request('initialize',{clientInfo:{name:'empty_room',title:'empty-room',version:'0.1.0'},capabilities:{experimentalApi:this.experimental}},20000);
+      const result=await this.request('initialize',{clientInfo:{name:'empty_room',title:'empty-room',version:'0.1.0'},capabilities:{experimentalApi:this.experimental,...(this.experimental?{mcpServerOpenaiFormElicitation:true}:{})}},20000);
       this.send({method:'initialized'});this.ready=true;return result;
     }catch(error){await this.close();throw error;}
   }
@@ -69,7 +69,7 @@ class CodexAppServer extends EventEmitter {
     const id=this.nextId++;
     this.requestScopes.set(id,{method,threadId:params?.threadId});
     const pending=this.requests.create(id,timeout,'실행 서버 응답 시간이 초과되었습니다: '+method,done=>this.send({id,method,params},done));
-    if(['thread/resume','turn/start','turn/steer'].includes(method))for(const hold of this.inputHolds.values())if(hold.threadId===params?.threadId&&this.requests.pause(id,hold.token))hold.requests.push(id);
+    if(['thread/resume','turn/start','turn/steer'].includes(method))for(const hold of this.inputHolds.values())if(hold.blocking!==false&&hold.threadId===params?.threadId&&this.requests.pause(id,hold.token))hold.requests.push(id);
     return pending.catch(error=>{
       if(error.code==='REQUEST_TIMEOUT'&&['turn/start','turn/steer','turn/interrupt'].includes(method)){
         this.ready=false;
@@ -80,13 +80,14 @@ class CodexAppServer extends EventEmitter {
     }).finally(()=>this.requestScopes.delete(id));
   }
 
-  holdForInput(threadId,requestId) {
+  holdForInput(threadId,requestId,{timeoutMs=inputWaitMs,blocking=true}={}) {
     if(!this.serverRequests.has(requestId)||typeof threadId!=='string'||!threadId)return null;
     if(this.inputHolds.has(requestId))return this.inputHolds.get(requestId).expiresAt;
-    const hold={token:Symbol('user-input'),threadId,requests:[],timer:null,deadline:performance.now()+inputWaitMs,expiresAt:Date.now()+inputWaitMs};
-    for(const [id,scope]of this.requestScopes)if(scope.threadId===threadId&&['thread/resume','turn/start','turn/steer'].includes(scope.method)&&this.requests.pause(id,hold.token))hold.requests.push(id);
+    if(!Number.isSafeInteger(timeoutMs)||timeoutMs<0||typeof blocking!=='boolean')throw new Error('사용자 입력의 대기 설정을 확인해주세요.');
+    const waitMs=Math.min(timeoutMs,inputWaitMs),hold={token:Symbol('user-input'),threadId,blocking,requests:[],timer:null,deadline:performance.now()+waitMs,expiresAt:Date.now()+waitMs};
+    if(blocking)for(const [id,scope]of this.requestScopes)if(scope.threadId===threadId&&['thread/resume','turn/start','turn/steer'].includes(scope.method)&&this.requests.pause(id,hold.token))hold.requests.push(id);
     this.inputHolds.set(requestId,hold);
-    hold.timer=setTimeout(()=>{if(this.inputHolds.get(requestId)===hold)this.expireInput(requestId);},inputWaitMs);hold.timer.unref?.();
+    hold.timer=setTimeout(()=>{if(this.inputHolds.get(requestId)===hold)this.expireInput(requestId);},waitMs);hold.timer.unref?.();
     return hold.expiresAt;
   }
 

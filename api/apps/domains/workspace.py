@@ -295,6 +295,8 @@ class AgentWorkspace:
             return self.routines.events.receipts(params.get("id"))
         if method == "workspace.runtime.webhook.receive":
             return self.routines.events.receive_webhook(params)
+        if method == "workspace.runtime.webhook.verify":
+            return self.routines.events.verify_webhook_key(params)
         if method == "workspace.runtime.agent":
             return self.active_agent(params.get("id"))
         if method == "workspace.runtime.session":
@@ -393,11 +395,13 @@ class AgentWorkspace:
         if method == "workspace.search":
             query = self.text(params.get("query"), "검색어", 200).casefold()
             return {"agents": [item for item in self.all("agent") if not item.get("deletedAt") and query in (item["name"] + " " + item["instructions"]).casefold()],
-                    "messages": sorted([item for item in self.all("message") if query in item["body"].casefold() or any(query in attachment["name"].casefold() for attachment in item.get("attachments", []))], key=lambda item: item["createdAt"], reverse=True)[:100],
+                    "messages": self.search_messages(query),
                       "files": sorted([item for item in self.all("artifact") if query in item["attachment"]["name"].casefold()], key=lambda item: item["createdAt"], reverse=True)[:100],
                       "documents": self.documents.search(query, limit=20)}
         if method == "workspace.library":
             return self.library(params.get("conversationId"))
+        if method == "workspace.library.page":
+            return self.library_page(params)
         if method == "workspace.library.shares":
             return self.file_shares.list(params.get("id"))
         if method == "workspace.library.share":
@@ -408,7 +412,7 @@ class AgentWorkspace:
             if type(params.get("pinned")) is not bool:
                 raise ValueError("파일 고정 여부는 참/거짓이어야 합니다.")
             identity = self.text(params.get("id"), "파일 ID", 600)
-            source = next((item for item in self.library() if item["id"] == identity), None)
+            source = self.library_item(identity)
             if not source:
                 raise ValueError("보관함에서 파일을 찾을 수 없습니다.")
             item = {"id": identity, "conversationId": source["conversationId"], "pinned": params["pinned"], "updatedAt": time.time()}
@@ -466,13 +470,103 @@ class AgentWorkspace:
         messages = [json.loads(row[0]) for row in rows[:100]]
         return {**conversation, "messages": list(reversed(messages)), "previousCursor": messages[-1]["id"] if len(rows) > 100 else None, "anchorId": anchor}
 
+    def search_messages(self, query):
+        rows = self.db.execute("SELECT id,json_extract(data,'$.body'),json_extract(data,'$.attachments') FROM workspace_objects WHERE kind='message' ORDER BY json_extract(data,'$.createdAt') DESC,rowid")
+        result = []
+        for identity, body, attachments in rows:
+            if query in body.casefold() or any(query in attachment["name"].casefold() for attachment in json.loads(attachments or "[]")):
+                result.append(self.get("message", identity))
+                if len(result) == 100:
+                    break
+        return result
+
+    def library_item(self, identity):
+        if not isinstance(identity, str) or not identity or len(identity) > 600:
+            return None
+        row = self.db.execute("SELECT data FROM workspace_objects WHERE kind='artifact' AND id=?", (identity,)).fetchone()
+        if row:
+            item = json.loads(row[0])
+        else:
+            row = self.db.execute("SELECT json_extract(m.data,'$.conversationId'),json_extract(m.data,'$.senderId'),json_extract(m.data,'$.createdAt'),a.value FROM workspace_objects m,json_each(m.data,'$.attachments') a WHERE m.kind='message' AND 'attachment:'||m.id||':'||json_extract(a.value,'$.id')=? ORDER BY m.rowid,a.key LIMIT 1", (identity,)).fetchone()
+            if not row:
+                return None
+            item = {"id": identity, "conversationId": row[0], "senderId": row[1], "createdAt": row[2], "attachment": json.loads(row[3])}
+        pin = self.db.execute("SELECT json_extract(data,'$.updatedAt') FROM workspace_objects WHERE kind='library_pin' AND id=?", (identity,)).fetchone()
+        return {**item, "readOnlyShared": False, "pinned": pin is not None, "pinnedAt": pin[0] if pin else None}
+
+    def library_query(self, conversation_id=None, pinned_only=False):
+        chat = self.get("conversation", conversation_id) if conversation_id is not None else None
+        if type(pinned_only) is not bool:
+            raise ValueError("고정 파일 조회 여부를 확인해주세요.")
+        query = """WITH sources AS (
+            SELECT id,data,json_extract(data,'$.conversationId') AS conversation_id,
+                json_extract(data,'$.attachment.id') AS attachment_id,json_extract(data,'$.createdAt') AS created_at,
+                0 AS source_kind,rowid AS source_row,0 AS source_part
+            FROM workspace_objects WHERE kind='artifact'
+            UNION ALL
+            SELECT 'attachment:'||m.id||':'||json_extract(a.value,'$.id'),
+                json_object('id','attachment:'||m.id||':'||json_extract(a.value,'$.id'),
+                    'conversationId',json_extract(m.data,'$.conversationId'),'senderId',json_extract(m.data,'$.senderId'),
+                    'attachment',json(a.value),'createdAt',json_extract(m.data,'$.createdAt')),
+                json_extract(m.data,'$.conversationId'),json_extract(a.value,'$.id'),json_extract(m.data,'$.createdAt'),1,m.rowid,a.key
+            FROM workspace_objects m,json_each(m.data,'$.attachments') a WHERE m.kind='message'
+        ), ranked AS (
+            SELECT s.*,p.id AS pin_id,json_extract(p.data,'$.updatedAt') AS pinned_at,
+                row_number() OVER (ORDER BY (p.id IS NOT NULL) DESC,COALESCE(json_extract(p.data,'$.updatedAt'),0) DESC,
+                    s.created_at DESC,s.source_kind,s.source_row,s.source_part) AS position
+            FROM sources s LEFT JOIN workspace_objects p ON p.kind='library_pin' AND p.id=s.id
+            WHERE (?=0 OR p.id IS NOT NULL) AND (? IS NULL OR s.conversation_id=? OR (?=1 AND EXISTS (
+                SELECT 1 FROM workspace_objects f JOIN workspace_objects c ON c.kind='conversation' AND c.id=s.conversation_id
+                WHERE f.kind='file_share' AND json_extract(f.data,'$.targetId')=? AND json_extract(f.data,'$.fileId')=s.id
+                    AND json_extract(f.data,'$.conversationId')=s.conversation_id
+                    AND json_extract(f.data,'$.attachmentId')=s.attachment_id AND json_extract(c.data,'$.archived')=0
+            )))
+        ) """
+        values = [int(pinned_only), conversation_id, conversation_id, int(bool(chat and not chat["archived"])), conversation_id]
+        return query, values
+
+    def library_search(self, conversation_id, text):
+        query, values = self.library_query(conversation_id)
+        rows = self.db.execute(query + "SELECT id,conversation_id,json_extract(data,'$.attachment.name'),json_extract(data,'$.attachment.kind'),json_extract(data,'$.attachment.size') FROM ranked ORDER BY position", values)
+        result = []
+        try:
+            for identity, chat_id, name, kind, size in rows:
+                if text in name.casefold():
+                    if len(result) == 20:
+                        return {"files": result, "truncated": True}
+                    result.append({"id": identity, "name": name, "kind": kind, "size": size, "readOnlyShared": chat_id != conversation_id})
+        finally:
+            rows.close()
+        return {"files": result, "truncated": False}
+
+    def library_page(self, params):
+        conversation_id = params.get("conversationId")
+        cursor = params.get("cursor")
+        if cursor is not None and (not isinstance(cursor, dict) or set(cursor) != {"id", "kind", "row", "part"} or not isinstance(cursor["id"], str) or not 1 <= len(cursor["id"]) <= 600 or type(cursor["kind"]) is not int or cursor["kind"] not in {0, 1} or type(cursor["row"]) is not int or not 0 < cursor["row"] <= 2**63 - 1 or type(cursor["part"]) is not int or not 0 <= cursor["part"] <= 2**63 - 1):
+            raise ValueError("보관함의 다음 조회 위치를 확인해주세요.")
+        query, values = self.library_query(conversation_id, params.get("pinnedOnly", False))
+        position = 0
+        if cursor is not None:
+            boundary = self.db.execute(query + "SELECT position FROM ranked WHERE id=? AND source_kind=? AND source_row=? AND source_part=?", (*values, cursor["id"], cursor["kind"], cursor["row"], cursor["part"])).fetchone()
+            if not boundary:
+                raise ValueError("보관함 목록이나 공유 범위가 바뀌었습니다. 새로고침 후 다시 조회해주세요.")
+            position = boundary[0]
+        rows = self.db.execute(query + "SELECT data,pin_id,pinned_at,id,source_kind,source_row,source_part FROM ranked WHERE position>? ORDER BY position LIMIT 51", (*values, position)).fetchall()
+        items = []
+        for row in rows[:50]:
+            item = json.loads(row[0])
+            items.append({**item, "readOnlyShared": bool(conversation_id and item["conversationId"] != conversation_id), "pinned": row[1] is not None, "pinnedAt": row[2]})
+        last = rows[49] if len(rows) > 50 else None
+        return {"items": items, "nextCursor": {"id": last[3], "kind": last[4], "row": last[5], "part": last[6]} if last else None}
+
     def library(self, conversation_id=None):
         if conversation_id:
             self.get("conversation", conversation_id)
         items = self.all("artifact")
-        for message in self.all("message"):
-            items.extend({"id": "attachment:" + message["id"] + ":" + attachment["id"], "conversationId": message["conversationId"],
-                          "senderId": message["senderId"], "attachment": attachment, "createdAt": message["createdAt"]} for attachment in message.get("attachments", []))
+        rows = self.db.execute("SELECT id,json_extract(data,'$.conversationId'),json_extract(data,'$.senderId'),json_extract(data,'$.createdAt'),json_extract(data,'$.attachments') FROM workspace_objects WHERE kind='message' AND json_array_length(data,'$.attachments')>0 ORDER BY rowid")
+        for identity, chat_id, sender, created_at, attachments in rows:
+            items.extend({"id": "attachment:" + identity + ":" + attachment["id"], "conversationId": chat_id,
+                          "senderId": sender, "attachment": attachment, "createdAt": created_at} for attachment in json.loads(attachments))
         pins = {item["id"]: item for item in self.all("library_pin")}
         shared = self.file_shares.visible_ids(conversation_id, items) if conversation_id else set()
         result = [{**item, "readOnlyShared": bool(conversation_id and item["conversationId"] != conversation_id), "pinned": item["id"] in pins, "pinnedAt": pins.get(item["id"], {}).get("updatedAt")} for item in items if not conversation_id or item["conversationId"] == conversation_id or item["id"] in shared]
@@ -792,12 +886,14 @@ class AgentWorkspace:
         return item
 
     def cancel_messages(self, conversation_id):
-        self.get("conversation", conversation_id)
-        changed, now = [], time.time()
+        changed, roots, interrupted, now = {}, set(), [], time.time()
         with self.db:
-            for item in self.all("message"):
-                if item["conversationId"] != conversation_id or not item.get("targets"):
-                    continue
+            if not self.db.in_transaction:
+                self.db.execute("BEGIN IMMEDIATE")
+            self.get("conversation", conversation_id)
+            rows = self.db.execute("SELECT data FROM workspace_objects WHERE kind='message' AND json_extract(data,'$.conversationId')=? AND json_array_length(data,'$.targets')>0 ORDER BY rowid", (conversation_id,)).fetchall()
+            for row in rows:
+                item = json.loads(row[0])
                 deliveries = item.setdefault("deliveries", {})
                 active = [target for target in item["targets"] if deliveries.get(target, {}).get("status") not in {"completed", "failed", "interrupted"}]
                 if not active:
@@ -806,8 +902,18 @@ class AgentWorkspace:
                     deliveries[target] = {**deliveries.get(target, {}), "status": "interrupted", "endedAt": now, "error": "사용자가 작업을 중단했습니다."}
                 states = [deliveries[target]["status"] for target in item["targets"]]
                 item.update(status="failed" if "failed" in states else "interrupted", cancelledAt=now)
+                changed[item["id"]] = item
+                interrupted.append(item["id"])
+                roots.add(item.get("rootId") or item["id"])
+            for identity in roots:
+                root = changed.get(identity) or self.get("message", identity)
+                if root.get("conversationId") != conversation_id or root.get("senderId") != "user":
+                    raise ValueError("중단할 원래 사용자 요청의 대화 연결을 확인해주세요. 기존 실행 상태는 유지합니다.")
+                if not root.get("cancelledAt"):
+                    root["cancelledAt"] = now
+                    changed[identity] = root
+            for item in changed.values():
                 self.put("message", item)
-                changed.append(item)
-        for item in changed:
+        for item in changed.values():
             self.publish("message", item)
-        return {"messageIds": [item["id"] for item in changed]}
+        return {"messageIds": interrupted}

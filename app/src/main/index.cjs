@@ -23,6 +23,7 @@ const { registerProjectFiles } = require('./workspace-files.cjs');
 const { exportTemplate } = require('./workspace-template-export.cjs');
 const { exportDocument,downloadAttachment,exportTable,exportSpreadsheet,exportSpreadsheetDraft,importSpreadsheetDraft,exportPresentation,exportPresentationDraft,importPresentationDraft } = require('./workspace-exports.cjs');
 const { WorkspaceWebhooks } = require('./workspace-webhooks.cjs');
+const { WorkspaceWebhookSignatures } = require('./workspace-webhook-signatures.cjs');
 const { EmbeddedBrowsers, prepareBrowserProcess, openBrowserWindow } = require('./embedded-browser.cjs');
 
 const browserProcess = process.argv.includes('--room-browser');
@@ -72,6 +73,7 @@ let orchestrator;
 let embeddedBrowsers;
 let workspaceRuntime;
 let workspaceWebhooks;
+let workspaceWebhookSignatures;
 let mainWindowReady=false,focusRequested=false;
 
 function focusMainWindow(){
@@ -159,7 +161,8 @@ app.whenReady().then(async () => {
   });
   ipcMain.on('room:terminal-focus', (event, focused) => { if (closing) return; trusted(event); terminalFocused = focused === true; });
   backend = new Backend(app);
-  workspaceWebhooks=new WorkspaceWebhooks({backend,publish:event=>publishRoom('room:event',event)});
+  workspaceWebhookSignatures=new WorkspaceWebhookSignatures(app,safeStorage,backend);
+  workspaceWebhooks=new WorkspaceWebhooks({backend,signatures:workspaceWebhookSignatures,publish:event=>publishRoom('room:event',event)});
   agentRegistry ||= new AgentRegistry(app, findCodex);
   embeddedBrowsers = new EmbeddedBrowsers(app);
   embeddedBrowsers.on('changed', () => publishRoom('room:event', { type: 'browser.changed' }));
@@ -222,14 +225,17 @@ app.whenReady().then(async () => {
     if(method==='workspace.composer.inspect'){
       await starting;if(startupError)throw new Error(startupError);trusted(event);
       const result=await backend.request('workspace.runtime.composer.inspect',{conversationId:params?.conversationId,...(params?.targets!==undefined?{targets:params.targets}:{})});
-      const checks=await Promise.all(result.attachments.map(async reference=>{
+      const checks=[],budget={remaining:128*1024*1024,deadline:performance.now()+10000};
+      for(const reference of result.attachments){
         try{
           const file=chatAttachments.metadata(reference.id),stat=await fs.promises.stat(file.path);
-          if(!stat.isFile())return reference.name+' · 원본이 일반 파일이 아닙니다.';
-          if(stat.size!==reference.size||file.size!==reference.size||file.name!==reference.name)return reference.name+' · 보관 이후 파일 정보가 변경됐습니다. 다시 첨부해주세요.';
-          return null;
-        }catch{return reference.name+' · 등록 정보 또는 원본 파일을 찾을 수 없습니다. 다시 첨부해주세요.';}
-      }));
+          if(!stat.isFile())throw new Error('원본이 일반 파일이 아닙니다.');
+          if(stat.size!==reference.size||file.size!==reference.size||file.name!==reference.name)throw new Error('보관 이후 파일 정보가 변경됐습니다. 다시 첨부해주세요.');
+          if(!reference.fingerprint?.sha256){checks.push(reference.name+' · 보관 당시 해시가 없어 파일 내용의 동일성을 확인하지 못했습니다.');continue;}
+          const current=await artifactOutbox.fingerprint(file,budget);
+          if(current.sha256!==reference.fingerprint.sha256||current.size!==reference.fingerprint.size)throw new Error('보관 이후 파일 내용이 변경됐습니다. 다시 첨부해주세요.');
+        }catch(error){checks.push(reference.name+' · '+(error.code?'등록 정보 또는 원본 파일을 읽을 수 없습니다. 다시 첨부해주세요.':error.message));}
+      }
       trusted(event);const {attachments,...summary}=result;return {...summary,issues:[...result.issues,...checks.filter(Boolean)]};
     }
     if(method==='workspace.artifact.outbox.list')return artifactOutbox.list();
@@ -422,7 +428,22 @@ app.whenReady().then(async () => {
         throw error;
       }
     }
-    if (['run.start', 'run.message', 'workspace.message.send'].includes(method)) params = { ...params, attachments: chatAttachments.resolve(params?.attachments) };
+    if(method==='workspace.message.send'){
+      await starting;if(startupError)throw new Error(startupError);trusted(event);
+      const attachments=chatAttachments.resolve(params?.attachments);
+      if(attachments.length){
+        const saved=await backend.request('workspace.composer.get',{conversationId:params?.conversationId}),budget={remaining:128*1024*1024,deadline:performance.now()+10000};
+        for(const file of attachments){
+          const reference=saved.draft?.attachments.find(item=>item.id===file.id);
+          if(!reference?.fingerprint?.sha256)continue;
+          if(file.name!==reference.name||file.size!==reference.size)throw new Error(file.name+' · 보관 이후 첨부 정보가 변경됐습니다. 다시 첨부해주세요.');
+          const current=await artifactOutbox.fingerprint(file,budget);
+          if(current.sha256!==reference.fingerprint.sha256||current.size!==reference.fingerprint.size)throw new Error(file.name+' · 보관 이후 파일 내용이 변경됐습니다. 다시 첨부해주세요.');
+        }
+      }
+      trusted(event);params={...params,attachments};
+    }
+    if (['run.start', 'run.message'].includes(method)) params = { ...params, attachments: chatAttachments.resolve(params?.attachments) };
     if(method==='workspace.skill.demonstration')params={...params,materials:chatAttachments.resolve(params?.materials)};
     await starting;
     if (startupError) throw new Error(startupError);
@@ -430,6 +451,17 @@ app.whenReady().then(async () => {
     if(method==='workspace.webhook.status')return workspaceWebhooks.status();
     if(method==='workspace.webhook.start')return workspaceWebhooks.start(params?.port);
     if(method==='workspace.webhook.stop')return workspaceWebhooks.stop();
+    if(method==='workspace.routine.delete'){
+      const result=await backend.request(method,params);
+      try{await workspaceWebhookSignatures.cleanup(params?.id);}catch{publishRoom('room:event',{type:'workspace.error',message:'루틴은 삭제했지만 서명 수신 설정 정리를 확인하지 못했습니다. 이전 인증 키는 사용할 수 없습니다.'});}
+      return result;
+    }
+    if(method.startsWith('workspace.webhook.signer.')){
+      trusted(event);if(!params||Object.keys(params).some(key=>!['id','expectedRevision','token','events','repositories'].includes(key)))throw new Error('서명 수신 설정 항목을 확인해주세요.');
+      if(method==='workspace.webhook.signer.status')return workspaceWebhookSignatures.status(params.id);
+      if(method==='workspace.webhook.signer.save')return workspaceWebhookSignatures.save(params);
+      return workspaceWebhookSignatures.remove(params);
+    }
     if(method==='workspace.template.download')return exportTemplate({backend,showSaveDialog:options=>nativeDialog(event,parent=>dialog.showSaveDialog(parent,options)),writeFile:fs.promises.writeFile},params?.id);
     if(method==='workspace.document.download')return exportDocument({backend,showSaveDialog:options=>nativeDialog(event,parent=>dialog.showSaveDialog(parent,options)),writeFile:fs.promises.writeFile},params);
     if(method==='workspace.file.download')return downloadAttachment({attachments:chatAttachments,showSaveDialog:options=>nativeDialog(event,parent=>dialog.showSaveDialog(parent,options)),copyFile:fs.promises.copyFile},params?.id);
@@ -601,7 +633,7 @@ app.on('before-quit', event => {
   closing = true;
   (async () => {
     const failures = [];
-    for (const stop of [() => workspaceWebhooks?.stop(), () => workspaceRuntime?.close(), () => embeddedBrowsers?.close(), () => orchestrator?.close({ terminate: false }), () => terminals?.close(), () => backend?.close()]) {
+    for (const stop of [() => workspaceWebhooks?.stop(), () => workspaceWebhookSignatures?.flush(), () => workspaceRuntime?.close(), () => embeddedBrowsers?.close(), () => orchestrator?.close({ terminate: false }), () => terminals?.close(), () => backend?.close()]) {
       try { await stop(); } catch (error) { failures.push(error.message); }
     }
     if (failures.length) console.error('앱 종료 정리 실패:', failures.join('\n'));

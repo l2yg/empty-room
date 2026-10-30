@@ -56,7 +56,15 @@ class WorkspaceDeliveries:
                 return item
             if params.get("attemptId") is not None and item.get("deliveries", {}).get(agent_id, {}).get("attemptId") != params["attemptId"]:
                 return item
-            self.apply(item, agent_id, status, params.get("error"))
+            conversation = w.get("conversation", item["conversationId"])
+            root = w.get("message", item["rootId"]) if item.get("rootId") else item
+            if root.get("conversationId") != conversation["id"] or root.get("senderId") != "user":
+                raise ValueError("원래 사용자 요청에 연결된 전달 상태만 갱신할 수 있습니다.")
+            error = params.get("error")
+            if conversation["archived"] or agent_id not in conversation["members"] or item.get("cancelledAt") or root.get("cancelledAt") or root.get("status") == "interrupted":
+                status, error = "interrupted", "중단되었거나 현재 대화에서 실행할 수 없는 요청입니다."
+                item["cancelledAt"] = item.get("cancelledAt") or root.get("cancelledAt") or time.time()
+            self.apply(item, agent_id, status, error)
             w.put("message", item)
         w.publish("message", item)
         return item

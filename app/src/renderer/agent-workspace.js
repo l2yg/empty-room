@@ -118,18 +118,31 @@
   }
 
   const libraryPinnedLabel=node('label','check-row'),libraryPinned=node('input');libraryPinned.type='checkbox';libraryPinned.id='library-pinned-only';libraryPinnedLabel.append(libraryPinned,document.createTextNode('고정한 파일만'));$('library-scope').parentElement.after(libraryPinnedLabel);libraryPinned.onchange=()=>renderLibrary();
-  async function renderLibrary(){
-    const version=++libraryVersion;$('library-error').textContent='';$('library-list').replaceChildren(node('p','muted','파일을 불러오는 중…'));
-    try{const result=await api('workspace.library',$('library-scope').value==='current'?{conversationId:state.selected}:{});if(version!==libraryVersion)return;const items=result.filter(item=>!libraryPinned.checked||item.pinned);
-      $('library-list').replaceChildren(...items.map(item=>{
+  let libraryCursor=null,libraryBusy=false,libraryCount=0,libraryRefreshTimer=null;
+  const libraryActions=node('div','detail-actions'),libraryRefresh=button('새로고침',()=>renderLibrary(),'secondary-button'),libraryMore=button('파일 50개 더 보기',()=>renderLibrary(true),'secondary-button'),libraryStatus=node('p','field-help');libraryStatus.setAttribute('role','status');libraryActions.append(libraryRefresh,libraryMore);$('library-list').after(libraryActions,libraryStatus);libraryMore.hidden=true;
+  $('library-dialog').addEventListener('close',()=>{libraryVersion++;clearTimeout(libraryRefreshTimer);libraryBusy=false;libraryCursor=null;$('library-list').removeAttribute('aria-busy');});
+  function scheduleLibraryRefresh(){clearTimeout(libraryRefreshTimer);libraryRefreshTimer=setTimeout(()=>{if($('library-dialog').open)renderLibrary();},120);}
+  window.addEventListener('workspace:conversation-selected',()=>{if($('library-dialog').open&&$('library-scope').value==='current')renderLibrary();});
+  async function renderLibrary(append=false){
+    if(!$('library-dialog').open)return;
+    append=append===true;if(append&&(libraryBusy||!libraryCursor))return;clearTimeout(libraryRefreshTimer);
+    const version=++libraryVersion;libraryBusy=true;libraryMore.disabled=true;libraryRefresh.disabled=true;$('library-list').setAttribute('aria-busy','true');$('library-error').textContent='';
+    if(!append){libraryCursor=null;libraryCount=0;libraryMore.hidden=true;$('library-list').replaceChildren();}libraryStatus.textContent=append?'다음 파일을 불러오는 중…':'파일을 불러오는 중…';
+    try{
+      const conversationId=$('library-scope').value==='current'?state.selected:null;
+      if($('library-scope').value==='current'&&!conversationId)throw new Error('현재 대화 범위는 대화를 선택한 뒤 조회해주세요.');
+      const result=await api('workspace.library.page',{...(conversationId?{conversationId}:{}),pinnedOnly:libraryPinned.checked,...(append?{cursor:libraryCursor}:{})});if(version!==libraryVersion||!$('library-dialog').open)return;const items=result.items;
+      $('library-list').append(...items.map(item=>{
         const row=node('div','library-row'),copy=node('div','row-copy');copy.append(attachmentButton(item.attachment),node('small','',(state.conversations.get(item.conversationId)?.title||'대화')+' · '+name(item.senderId)));
         const pin=button(item.pinned?'고정 해제':'고정',async()=>{pin.disabled=true;try{await api('workspace.library.pin',{id:item.id,pinned:!item.pinned});await renderLibrary();}catch(error){$('library-error').textContent=error.message;}finally{pin.disabled=false;}},'secondary-button');pin.setAttribute('aria-pressed',String(!!item.pinned));pin.setAttribute('aria-label',item.attachment.name+' '+(item.pinned?'고정 해제':'고정'));
         const download=button('사본 저장',async()=>{download.disabled=true;try{const result=await api('workspace.file.download',{id:item.attachment.id});if(result.saved)download.textContent='저장됨';}catch(error){$('library-error').textContent=error.message;}finally{download.disabled=false;}},'secondary-button');download.setAttribute('aria-label',item.attachment.name+' 사본 저장');
         const share=button(item.readOnlyShared?'공유받은 파일':'읽기 공유',()=>window.dispatchEvent(new CustomEvent('workspace:file-share-open',{detail:{id:item.id}})),'secondary-button');share.disabled=item.readOnlyShared===true;share.setAttribute('aria-label',item.attachment.name+' 읽기 공유');
         const actions=node('div','detail-actions');actions.append(pin,download,share);row.append(copy,actions);return row;
       }));
-      if(!items.length)$('library-list').append(node('p','muted',libraryPinned.checked?'이 범위에 고정한 파일이 없습니다.':'이 범위에 저장된 파일이 없습니다.'));
-    }catch(error){$('library-list').replaceChildren();$('library-error').textContent=error.message;}
+      libraryCount+=items.length;libraryCursor=result.nextCursor;libraryMore.hidden=!libraryCursor;libraryStatus.textContent=libraryCount+'개 파일 표시'+(libraryCursor?' · 더 불러올 수 있습니다.':' · 마지막 파일입니다.');
+      if(!libraryCount)$('library-list').append(node('p','muted',libraryPinned.checked?'이 범위에 고정한 파일이 없습니다.':'이 범위에 저장된 파일이 없습니다.'));
+    }catch(error){if(version!==libraryVersion)return;$('library-error').textContent=error.message;libraryStatus.textContent=append?'현재 목록은 유지했습니다. 다시 시도하거나 새로고침하세요.':'목록을 불러오지 못했습니다. 새로고침으로 다시 시도하세요.';}
+    finally{if(version===libraryVersion){libraryBusy=false;libraryMore.disabled=false;libraryRefresh.disabled=false;$('library-list').removeAttribute('aria-busy');}}
   }
   function showDialog(id){$(id).showModal();}
   function setDetail(open){$('detail-pane').hidden=!open;document.querySelector('.workspace-shell').classList.toggle('has-detail',open);$('detail-toggle').setAttribute('aria-expanded',String(open));}
@@ -227,7 +240,7 @@
         entry.lastBody=message.body;
       }
       const error=Object.values(message.deliveries||{}).find(delivery=>delivery.error)?.error;
-      entry.status.textContent=error||({queued:'전달 대기',accepted:'전달됨',running:message.senderId==='user'?'진행 중':'작성 중',completed:message.senderId==='user'?'처리 완료':'완료',failed:'실행 실패',interrupted:'중단됨',waiting:'응답 대기'}[message.status]||'');
+      entry.status.textContent=error||(message.senderId==='user'&&message.cancelledAt&&message.status==='completed'?'후속 작업 중단됨':({queued:'전달 대기',accepted:'전달됨',running:message.senderId==='user'?'진행 중':'작성 중',completed:message.senderId==='user'?'처리 완료':'완료',failed:'실행 실패',interrupted:'중단됨',waiting:'응답 대기'}[message.status]||''));
       entry.status.classList.toggle('message-error',message.status==='failed');
       if(message.reactions?.확인)entry.status.textContent+=' · 확인함';
       if(entry.retry)entry.retry.hidden=current()?.archived||!Object.values(message.deliveries||{}).some(delivery=>['failed','interrupted'].includes(delivery.status));
@@ -295,6 +308,7 @@
     const cards=items.map(item=>{
       if(approvalCards.has(item.id))return approvalCards.get(item.id);
       const card=node('section','approval-card');card.append(node('strong','',name(item.agentId)+'의 확인 요청'));
+      if(item.method==='item/tool/requestUserInput'&&item.params?.isBlocking===false)card.append(node('p','field-help','이 질문에 답하는 동안에도 에이전트 작업은 계속됩니다.'));
       const deadline=node('p','field-help','응답을 기다리는 중입니다. 만료되면 승인이나 기본 답변 없이 요청을 닫습니다.');
       if(Number.isSafeInteger(item.expiresAt)&&item.expiresAt>0&&item.expiresAt<=8640000000000000){deadline.dataset.approvalDeadline=String(item.expiresAt);deadline.dataset.approvalRemainingDeadline=String(performance.now()+Math.min(600000,Math.max(0,item.expiresAt-Date.now())));deadline.setAttribute('role','timer');deadline.setAttribute('aria-live','off');deadline.setAttribute('aria-label','응답 기한 '+new Date(item.expiresAt).toLocaleString('ko-KR'));}card.append(deadline);
       if(item.method==='workspace/browser/handoff'){
@@ -360,7 +374,7 @@
   $('message-input').oninput=renderComposer;
   $('attach-files').onclick=()=>attach(()=>window.room.attachments('choose'));
   $('file-reveal').onclick=()=>window.room.attachments('reveal',{id:previewFileId}).catch(error=>{$('file-error').textContent=error.message;});
-  $('library-open').onclick=()=>{showDialog('library-dialog');renderLibrary();};$('library-scope').onchange=renderLibrary;
+  $('library-open').onclick=()=>{showDialog('library-dialog');renderLibrary();};$('library-scope').onchange=()=>renderLibrary();
   $('message-input').addEventListener('paste',event=>{
     const image=[...event.clipboardData.items].find(item=>item.kind==='file'&&item.type.startsWith('image/'));
     if(image){event.preventDefault();attach(async()=>[await window.room.attachments('image',{bytes:new Uint8Array(await image.getAsFile().arrayBuffer())})]);return;}
@@ -452,7 +466,7 @@
         }
       }
       if(event.kind==='message'&&event.item.conversationId===state.selected){const previous=state.messages.get(event.item.id);if(!historyAnchor||previous){state.messages.set(event.item.id,event.item);renderMessages([event.item],!previous||previous.status!==event.item.status||JSON.stringify(previous.deliveries)!==JSON.stringify(event.item.deliveries));}else historyStatus.textContent='이후 기록이 갱신됐습니다. 최근 메시지에서 확인하세요.';}
-      if(['artifact','library_pin','file_share','conversation'].includes(event.kind)&&$('library-dialog').open)renderLibrary();
+      if(['artifact','library_pin','file_share','conversation'].includes(event.kind)&&$('library-dialog').open)scheduleLibraryRefresh();
     }
     if(event.type==='workspace.approval'){approvalVersion++;state.approvals.set(event.id,event);if(event.conversationId===state.selected){setDetail(true);renderApprovals();}}
     if(event.type==='workspace.approval.resolved'){approvalVersion++;state.approvals.delete(event.id);renderApprovals();}

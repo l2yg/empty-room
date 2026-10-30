@@ -12,7 +12,7 @@ class WorkspaceOwnership:
     def scope(self, params):
         w = self.workspace
         conversation = w.get("conversation", params.get("conversationId"))
-        agent = w.get("agent", params.get("agentId"))
+        agent = w.active_agent(params.get("agentId"))
         if agent["id"] not in conversation["members"] or conversation["archived"]:
             raise ValueError("현재 대화의 참여자만 파일 소유권을 사용할 수 있습니다.")
         root = agent.get("projectRoot")
@@ -58,7 +58,22 @@ class WorkspaceOwnership:
                 if assigned & existing:
                     raise ValueError("다른 CLI 실행이 소유한 파일입니다. 해당 실행을 먼저 완료하거나 중단해주세요.")
 
+    def active_message(self, conversation, agent, identity):
+        w = self.workspace
+        message = w.get("message", identity)
+        root = w.get("message", message["rootId"]) if message.get("rootId") else message
+        delivery = message.get("deliveries", {}).get(agent["id"], {})
+        if message["conversationId"] != conversation["id"] or agent["id"] not in message.get("targets", []) or message.get("cancelledAt") or message.get("status") == "interrupted" or root.get("conversationId") != conversation["id"] or root.get("senderId") != "user" or root.get("cancelledAt") or root.get("status") == "interrupted" or delivery.get("status") not in {"accepted", "running", "waiting"}:
+            raise ValueError("중단되지 않은 원래 사용자 요청의 진행 중 담당 작업에서만 파일 소유권을 사용할 수 있습니다.")
+        return message
+
     def check(self, params):
+        with self.workspace.db:
+            if not self.workspace.db.in_transaction:
+                self.workspace.db.execute("BEGIN IMMEDIATE")
+            return self.check_locked(params)
+
+    def check_locked(self, params):
         conversation, agent, root, _ = self.scope(params)
         values = params.get("files")
         if not isinstance(values, list) or not values or len(values) > 100:
@@ -69,10 +84,7 @@ class WorkspaceOwnership:
             if not isinstance(active_ids, list) or not active_ids or any(not isinstance(identity, str) for identity in active_ids):
                 raise ValueError("진행 중인 담당 작업을 확인해주세요.")
             for identity in active_ids:
-                message = self.workspace.get("message", identity)
-                delivery = message.get("deliveries", {}).get(agent["id"], {})
-                if message["conversationId"] != conversation["id"] or message.get("cancelledAt") or delivery.get("status") not in {"accepted", "running", "waiting"}:
-                    raise ValueError("중단되었거나 종료한 작업에는 파일 변경을 승인할 수 없습니다.")
+                self.active_message(conversation, agent, identity)
         for value in values:
             if not isinstance(value, str):
                 raise ValueError("변경 파일 경로를 확인해주세요.")
@@ -105,10 +117,7 @@ class WorkspaceOwnership:
     def claim_locked(self, params):
         w = self.workspace
         conversation, agent, root, project = self.scope(params)
-        message = w.get("message", params.get("messageId"))
-        delivery = message.get("deliveries", {}).get(agent["id"], {})
-        if message["conversationId"] != conversation["id"] or agent["id"] not in message.get("targets", []) or message.get("cancelledAt") or delivery.get("status") not in {"accepted", "running", "waiting"}:
-            raise ValueError("진행 중인 담당 작업에서만 파일을 배정할 수 있습니다.")
+        message = self.active_message(conversation, agent, params.get("messageId"))
         values = params.get("files")
         if not isinstance(values, list) or not 1 <= len(values) <= 100:
             raise ValueError("개별 파일을 1~100개 지정해주세요.")

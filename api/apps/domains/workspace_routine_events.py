@@ -34,15 +34,60 @@ class WorkspaceRoutineEvents:
 
     def rotate_webhook_key(self, identity):
         w = self.workspace
-        routine = w.get("routine", identity)
-        if (routine.get("trigger") or {}).get("type") != "webhook" or w.get("conversation", routine["conversationId"])["archived"]:
-            raise ValueError("사용 가능한 웹훅 루틴을 선택해주세요.")
         token = "erwh_" + secrets.token_urlsafe(32)
         with w.db:
+            if not w.db.in_transaction:
+                w.db.execute("BEGIN IMMEDIATE")
+            routine = w.get("routine", identity)
+            if (routine.get("trigger") or {}).get("type") != "webhook" or w.get("conversation", routine["conversationId"])["archived"]:
+                raise ValueError("사용 가능한 웹훅 루틴을 선택해주세요.")
             w.put("webhook_key", {"id": identity, "digest": hashlib.sha256(token.encode()).hexdigest(), "updatedAt": time.time()})
         return {"routineId": identity, "token": token}
 
+    def verify_webhook_key(self, params):
+        w = self.workspace
+        identity, digest = params.get("id"), params.get("digest")
+        if not isinstance(identity, str) or not isinstance(digest, str) or len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
+            return {"valid": False}
+        row = w.db.execute("SELECT data FROM workspace_objects WHERE kind='webhook_key' AND id=?", (identity,)).fetchone()
+        if not row or not hmac.compare_digest(json.loads(row[0])["digest"], digest):
+            return {"valid": False}
+        routine = w.get("routine", identity)
+        return {"valid": (routine.get("trigger") or {}).get("type") == "webhook" and not w.get("conversation", routine["conversationId"])["archived"]}
+
     def receive_webhook(self, params, now=None):
+        w = self.workspace
+        now = time.time() if now is None else now
+        with w.db:
+            if not w.db.in_transaction:
+                w.db.execute("BEGIN IMMEDIATE")
+            reserved = self.reserve_webhook(params, now)
+        if "response" in reserved:
+            if reserved.get("recoveredRun"):
+                w.publish("routine_run", reserved["recoveredRun"])
+            if reserved.get("message"):
+                w.dispatch_queued(reserved["message"])
+            return reserved["response"]
+        identity, receipt, event = reserved["routineId"], reserved["receipt"], reserved["event"]
+        try:
+            run = self.routines.run(identity, "webhook:" + reserved["digest"][:40], now, scheduled=True, event=event, skip_reason=reserved["skipReason"])
+            status = run["status"]
+        except Exception:
+            status = "failed"
+        with w.db:
+            if not w.db.in_transaction:
+                w.db.execute("BEGIN IMMEDIATE")
+            current = w.db.execute("SELECT data FROM workspace_objects WHERE kind='webhook_receipt' AND id=?", (receipt["id"],)).fetchone()
+            if current:
+                receipt = json.loads(current[0])
+                receipt["status"] = status
+                w.put("webhook_receipt", receipt)
+                old = w.db.execute("SELECT id FROM workspace_objects WHERE kind='webhook_receipt' AND id LIKE ? ORDER BY rowid DESC LIMIT -1 OFFSET 1000", (identity + ":%",)).fetchall()
+                for (old_id,) in old:
+                    w.db.execute("DELETE FROM workspace_objects WHERE kind='webhook_receipt' AND id=?", (old_id,))
+        return {"accepted": status not in {"skipped", "failed"}, "duplicate": False, "status": status}
+
+    def reserve_webhook(self, params, now):
         w = self.workspace
         identity, token = params.get("routineId"), params.get("token")
         if not isinstance(identity, str) or not identity or len(identity) > 100 or not isinstance(token, str) or not 1 <= len(token) <= 128:
@@ -55,21 +100,43 @@ class WorkspaceRoutineEvents:
         if trigger.get("type") != "webhook":
             raise ValueError("사용할 수 없는 웹훅입니다.")
         if not routine["enabled"] or w.get("conversation", routine["conversationId"])["archived"]:
-            return {"accepted": False, "status": "paused"}
+            return {"response": {"accepted": False, "status": "paused"}}
         event_id, text = params.get("eventId"), params.get("text", "")
         if not isinstance(event_id, str) or not event_id.strip() or len(event_id) > 200 or not isinstance(text, str) or len(text) > 8000:
             raise ValueError("이벤트 ID는 1~200자, 본문은 8,000자 이내로 지정해주세요.")
-        now = time.time() if now is None else now
         digest = hashlib.sha256(event_id.encode()).hexdigest()
+        payload_digest = hashlib.sha256(json.dumps([event_id, text], ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
         receipt_id = identity + ":" + digest
         row = w.db.execute("SELECT data FROM workspace_objects WHERE kind='webhook_receipt' AND id=?", (receipt_id,)).fetchone()
         if row:
             previous = json.loads(row[0])
+            if previous.get("payloadDigest") is not None and not hmac.compare_digest(previous["payloadDigest"], payload_digest):
+                raise ValueError("같은 이벤트 ID로 다른 본문을 전달할 수 없습니다. 기존 수신 기록은 유지합니다.")
             previous["duplicateCount"] = min(1000000000, previous.get("duplicateCount", 0) + 1)
             previous["lastDuplicateAt"] = now
-            with w.db:
-                w.put("webhook_receipt", previous)
-            return {"accepted": previous["status"] not in {"received", "skipped", "failed"}, "duplicate": True, "status": previous["status"]}
+            run_id = identity + ":webhook:" + digest[:40]
+            recovered, message, reconciled = None, None, False
+            if previous["status"] in {"received", "failed"}:
+                run_row = w.db.execute("SELECT data FROM workspace_objects WHERE kind='routine_run' AND id=?", (run_id,)).fetchone()
+                run = json.loads(run_row[0]) if run_row else None
+                operation = w.db.execute("SELECT message_id FROM workspace_operations WHERE id=?", ("routine:" + run_id,)).fetchone()
+                if operation:
+                    candidate = w.get("message", operation[0])
+                    if candidate.get("conversationId") == routine["conversationId"] and candidate.get("senderId") == "user":
+                        message = candidate
+                if not run and message and previous.get("payloadDigest") == payload_digest:
+                    run = {"id": run_id, "routineId": identity, "createdAt": previous["createdAt"], "status": message["status"], "scheduled": True, "messageId": message["id"], "event": {"type": "webhook", "eventId": event_id, "text": text}, "recoveredAt": now}
+                    w.put("routine_run", run)
+                    old = w.db.execute("SELECT id FROM workspace_objects WHERE kind='routine_run' AND json_extract(data,'$.routineId')=? ORDER BY json_extract(data,'$.createdAt') DESC,rowid LIMIT -1 OFFSET 20", (identity,)).fetchall()
+                    for (old_id,) in old:
+                        w.db.execute("DELETE FROM workspace_objects WHERE kind='routine_run' AND id=?", (old_id,))
+                    recovered = run
+                if run and run.get("routineId") == identity:
+                    previous["status"] = message["status"] if message else run["status"]
+                    previous["reconciledAt"] = now
+                    reconciled = True
+            w.put("webhook_receipt", previous)
+            return {"response": {"accepted": previous["status"] not in {"received", "skipped", "failed"}, "duplicate": True, "status": previous["status"]}, "recoveredRun": recovered, "message": message if reconciled else None}
         row = w.db.execute("SELECT data FROM workspace_objects WHERE kind='routine_event_state' AND id=?", (identity,)).fetchone()
         state = json.loads(row[0]) if row else {}
         if state.get("source") != "webhook":
@@ -84,22 +151,11 @@ class WorkspaceRoutineEvents:
             reason = "UTC 기준 하루 웹훅 실행 시도 한도에 도달했습니다."
         if not reason:
             state.update(lastAt=now, count=state["count"] + 1)
-        receipt = {"id": receipt_id, "routineId": identity, "status": "received", "createdAt": now, "runId": identity + ":webhook:" + digest[:40], "duplicateCount": 0}
-        with w.db:
-            w.put("routine_event_state", state)
-            w.put("webhook_receipt", receipt)
+        receipt = {"id": receipt_id, "routineId": identity, "status": "received", "createdAt": now, "runId": identity + ":webhook:" + digest[:40], "duplicateCount": 0, "payloadDigest": payload_digest}
+        w.put("routine_event_state", state)
+        w.put("webhook_receipt", receipt)
         event = {"type": "webhook", "eventId": event_id, "text": text}
-        try:
-            run = self.routines.run(identity, "webhook:" + digest[:40], now, scheduled=True, event=event, skip_reason=reason)
-            receipt["status"] = run["status"]
-        except Exception:
-            receipt["status"] = "failed"
-        with w.db:
-            w.put("webhook_receipt", receipt)
-            old = w.db.execute("SELECT id FROM workspace_objects WHERE kind='webhook_receipt' AND id LIKE ? ORDER BY rowid DESC LIMIT -1 OFFSET 1000", (identity + ":%",)).fetchall()
-            for (old_id,) in old:
-                w.db.execute("DELETE FROM workspace_objects WHERE kind='webhook_receipt' AND id=?", (old_id,))
-        return {"accepted": receipt["status"] not in {"skipped", "failed"}, "duplicate": False, "status": receipt["status"]}
+        return {"routineId": identity, "receipt": receipt, "digest": digest, "event": event, "skipReason": reason}
 
     def receipts(self, identity):
         w = self.workspace

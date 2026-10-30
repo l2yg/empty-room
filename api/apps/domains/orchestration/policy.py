@@ -2,6 +2,7 @@ from pathlib import Path, PureWindowsPath
 
 
 TERMINAL = {"completed", "failed", "stopped", "blocked"}
+WINDOWS_RESERVED = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} | {prefix + suffix for prefix in ("COM", "LPT") for suffix in "123456789¹²³"}
 
 
 def canonical_file(root, value):
@@ -10,6 +11,12 @@ def canonical_file(root, value):
     value = value.replace("\\", "/")
     if Path(value).is_absolute() or PureWindowsPath(value).drive or ".." in value.split("/"):
         raise ValueError("소유 파일은 프로젝트 내부 상대 경로여야 합니다.")
+    if PureWindowsPath(root).drive:
+        for part in value.split("/"):
+            if part in {"", "."}:
+                continue
+            if part.startswith(" ") or part.endswith((" ", ".")) or any(ord(char) < 32 or char in '<>:"|?*' for char in part) or part.split(".", 1)[0].upper() in WINDOWS_RESERVED:
+                raise ValueError("Windows의 스트림·장치·경로 별칭은 파일 소유권에 사용할 수 없습니다. 일반 파일 이름을 지정해주세요.")
     target = (Path(root) / value).resolve()
     if not target.is_relative_to(Path(root).resolve()) or target == Path(root).resolve():
         raise ValueError("프로젝트 밖의 경로를 사용할 수 없습니다.")

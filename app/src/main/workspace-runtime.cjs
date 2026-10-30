@@ -103,7 +103,7 @@ class WorkspaceRuntime {
       server.on('server-request',request=>{if(this.connection===server&&!this.invalidated.has(server))this.serverRequest(request).catch(()=>{});else server.reject(request.id,'만료된 실행 연결입니다.');});
       server.on('input-expired',event=>{
         if(this.connection!==server||this.invalidated.has(server))return;
-        for(const [id,pending]of this.approvals)if(pending.server===server&&pending.request.id===event.requestId&&pending.request.params.threadId===event.threadId){server.discard?.(pending.request.id);this.approvals.delete(id);this.publish({type:'workspace.approval.resolved',id});this.approvalState(pending.context);this.publish({type:'workspace.error',message:'사용자 입력 대기 10분이 지나 요청이 만료되었습니다. 자동 승인이나 답변은 보내지 않았습니다.'});}
+        for(const [id,pending]of this.approvals)if(pending.server===server&&pending.request.id===event.requestId&&pending.request.params.threadId===event.threadId){server.discard?.(pending.request.id);this.approvals.delete(id);this.publish({type:'workspace.approval.resolved',id});this.approvalState(pending.context);this.publish({type:'workspace.error',message:'사용자 입력의 응답 기한이 지나 요청이 만료되었습니다. 자동 승인이나 답변은 보내지 않았습니다.'});}
       });
       server.on('disconnected',()=>this.invalidate(server,'실행 서버 연결이 끊겼습니다.'));
       server.on('failure',()=>{this.invalidate(server,'실행 서버의 응답을 처리하지 못했습니다.');server.close().catch(()=>{});});
@@ -452,7 +452,7 @@ class WorkspaceRuntime {
           if(context.cancelRequested||(this.stopEpochs.get(message.conversationId)||0)!==epoch){context.cancelRequested=true;await this.interrupt(context);}
         }
         ensureCurrent();
-        const pending=[...this.approvals.values()].some(item=>item.context===context);
+        const pending=[...this.approvals.values()].some(item=>item.context===context&&item.blocking!==false);
         if(message.senderId==='user')context.vaultUserMessage={id:message.id,nonce:crypto.randomUUID()};
         await this.delivery(context,message.id,pending?'waiting':'running');
         if(context.turnId)this.execution(context,context.cancelRequested?'stopping':pending?'waiting':'running');
@@ -768,7 +768,7 @@ class WorkspaceRuntime {
     if(preparing&&!context.turnId&&!context.messages.size&&(request.method!=='mcpServer/elicitation/request'||request.params.turnId||!context.loaded&&context.resumingThread!==request.params.threadId)){server.reject(request.id,'실행 준비 중에는 현재 스레드의 외부 도구 입력 요청만 지원합니다.');return;}
     if(request.params.turnId&&(context.endedTurns?.has(request.params.turnId)||context.turnId&&context.turnId!==request.params.turnId)){server.reject(request.id,'이미 종료한 턴의 요청입니다.');return;}
     if(request.method==='mcpServer/elicitation/request'){
-      let form;try{form=normalizeElicitation(request.params);}catch(error){server.reject(request.id,error.message);return;}
+      let form;try{form=normalizeElicitation(request.params);}catch(error){server.reject(request.id,error.message);this.publish({type:'workspace.error',message:'외부 도구의 입력 요청을 표시하지 못했습니다. '+error.message});return;}
       const {url,...publicForm}=form,id=crypto.randomUUID();
       request={...request,params:{threadId:request.params.threadId,turnId:request.params.turnId,mode:form.mode,serverName:form.serverName,form:publicForm}};
       this.publishApproval(id,{server,request,context,url,opened:false,...(preparing&&!context.turnId?{preparation:context.preparingMessage}:{})});return;
@@ -859,6 +859,7 @@ class WorkspaceRuntime {
     }
     if(['item/commandExecution/requestApproval','item/fileChange/requestApproval','item/permissions/requestApproval','item/tool/requestUserInput'].includes(request.method)){
       if(request.method==='item/tool/requestUserInput'&&!validQuestions(request.params.questions)){server.reject(request.id,'지원하지 않는 질문 형식입니다.');return;}
+      if(request.method==='item/tool/requestUserInput'&&(request.params.isBlocking!==undefined&&typeof request.params.isBlocking!=='boolean'||request.params.autoResolutionMs!=null&&(!Number.isSafeInteger(request.params.autoResolutionMs)||request.params.autoResolutionMs<0))){server.reject(request.id,'질문의 차단 여부 또는 응답 기한을 확인해주세요.');return;}
       if(request.method==='item/permissions/requestApproval'&&!validPermissions(request.params.permissions)){server.reject(request.id,'지원하지 않는 추가 권한 형식입니다.');return;}
       if(request.method!=='item/tool/requestUserInput')request={...request,params:{...request.params,preview:structuredClone(context.items.get(request.params.itemId)?.approvalPreview||{})}};
       const id=crypto.randomUUID();this.publishApproval(id,{server,request,context});return;
@@ -868,7 +869,8 @@ class WorkspaceRuntime {
 
   publishApproval(id,pending,method=pending.request.method,params=pending.request.params){
     const {server,request,context}=pending;this.approvals.set(id,pending);
-    pending.expiresAt=server.holdForInput?.(context.threadId,request.id)??null;
+    const question=request.method==='item/tool/requestUserInput';pending.blocking=!question||request.params.isBlocking!==false;
+    pending.expiresAt=server.holdForInput?.(context.threadId,request.id,{blocking:pending.blocking,...(question&&request.params.autoResolutionMs!=null?{timeoutMs:request.params.autoResolutionMs}:{})})??null;
     this.publish({type:'workspace.approval',id,conversationId:context.conversation.id,agentId:context.agent.id,method,params:structuredClone(params),expiresAt:pending.expiresAt});this.approvalState(context);
   }
 
@@ -890,7 +892,7 @@ class WorkspaceRuntime {
 
   approvalState(context) {
     if(context.finishing||context.cancelRequested||!context.turnId&&!context.starting&&!context.preparingMessage)return;
-    const status=[...this.approvals.values()].some(item=>item.context===context)?'waiting':!context.turnId&&context.preparingMessage?'starting':'running';
+    const status=[...this.approvals.values()].some(item=>item.context===context&&item.blocking!==false)?'waiting':!context.turnId&&context.preparingMessage?'starting':'running';
     this.execution(context,status);
     for(const id of context.messages)this.delivery(context,id,status).catch(error=>this.publish({type:'workspace.error',message:error.message}));
   }
@@ -910,7 +912,7 @@ class WorkspaceRuntime {
       if(!['accept','decline','cancel'].includes(action))throw new Error('외부 도구 요청의 응답을 선택해주세요.');
       let value=null;
       if(action==='accept'){
-        if(pending.request.params.mode==='form')value=elicitationContent(pending.request.params.form,content);
+        if(['form','openai/form'].includes(pending.request.params.mode))value=elicitationContent(pending.request.params.form,content);
         else if(!pending.opened)throw new Error('웹 안내를 먼저 열고 절차를 완료해주세요.');
       }
       pending.server.respond(pending.request.id,{action,content:value});

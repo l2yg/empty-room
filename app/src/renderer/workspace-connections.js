@@ -18,7 +18,7 @@
   let version=0,scopeVersion=0,scopeConversation=null,items=[];
   actions.append(button('연결 설정',()=>window.dispatchEvent(new Event('workspace:mcp-config-open'))));
   async function loadScopes(){const current=++scopeVersion,conversation=document.querySelector('#composer').dataset.conversationId,previous=scopeConversation===conversation?scope.value:'';scope.disabled=true;error.textContent='';
-    try{const [snapshot,chat]=await Promise.all([api('workspace.snapshot'),conversation?api('workspace.conversation.get',{id:conversation}):Promise.resolve(null)]);if(current!==scopeVersion)return false;scopeConversation=conversation;const all=node('option','','설정 전체');all.value='';scope.replaceChildren(all);
+    try{const snapshot=await api('workspace.snapshot');if(current!==scopeVersion)return false;const chat=conversation?snapshot.conversations.find(item=>item.id===conversation):null;if(conversation&&!chat)throw new Error('현재 대화 정보를 찾을 수 없습니다. 대화를 다시 선택해주세요.');scopeConversation=conversation;const all=node('option','','설정 전체');all.value='';scope.replaceChildren(all);
       for(const id of chat?.members||[]){const agent=snapshot.agents.find(item=>item.id===id),option=node('option','','현재 대화 · '+(agent?.name||'에이전트'));option.value=id;scope.append(option);}if([...scope.options].some(option=>option.value===previous))scope.value=previous;return true;
     }catch(reason){if(current===scopeVersion)error.textContent=message(reason);return false;}finally{if(current===scopeVersion)scope.disabled=false;}
   }

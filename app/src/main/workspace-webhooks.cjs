@@ -2,8 +2,8 @@ const http=require('node:http');
 const {TextDecoder}=require('node:util');
 
 class WorkspaceWebhooks{
-  constructor({backend,publish=()=>{}}){
-    this.backend=backend;this.publish=publish;this.server=null;this.sockets=new Set();this.pending=0;this.recent=[];this.transition=Promise.resolve();
+  constructor({backend,publish=()=>{},signatures=null}){
+    this.backend=backend;this.publish=publish;this.signatures=signatures;this.server=null;this.sockets=new Set();this.pending=0;this.recent=[];this.transition=Promise.resolve();
   }
   status(){const address=this.server?.listening?this.server.address():null;return {running:!!address,host:'127.0.0.1',port:address?.port||null};}
   start(port=44991){const task=this.transition.then(()=>this.open(port));this.transition=task.catch(()=>{});return task;}
@@ -36,11 +36,12 @@ class WorkspaceWebhooks{
     const address=this.status();
     if(!address.running||req.headers.host!=='127.0.0.1:'+address.port||req.headers.origin!==undefined)return deny(403,'허용되지 않은 요청입니다.');
     if(req.method!=='POST')return deny(405,'POST 요청만 지원합니다.');
-    const match=/^\/events\/([a-f0-9]{32})$/.exec(req.url||'');
+    const match=/^\/events\/(github\/)?([a-f0-9]{32})$/.exec(req.url||''),signed=!!match?.[1];
     if(!match)return deny(404,'수신 경로를 확인해주세요.');
     let authorizationCount=0;for(let index=0;index<req.rawHeaders.length;index+=2)if(req.rawHeaders[index].toLowerCase()==='authorization')authorizationCount++;
     const auth=typeof req.headers.authorization==='string'?/^Bearer (erwh_[A-Za-z0-9_-]{40,100})$/.exec(req.headers.authorization):null;
-    if(!auth||authorizationCount!==1)return deny(401,'웹훅 인증 정보를 확인해주세요.');
+    if(signed){for(const header of ['x-hub-signature-256','x-github-event','x-github-delivery']){let count=0;for(let index=0;index<req.rawHeaders.length;index+=2)if(req.rawHeaders[index].toLowerCase()===header)count++;if(count!==1)return deny(401,'웹훅 서명 헤더를 확인해주세요.');}if(!this.signatures)return deny(503,'서명 수신을 사용할 수 없습니다.');}
+    else if(!auth||authorizationCount!==1)return deny(401,'웹훅 인증 정보를 확인해주세요.');
     if((req.headers['content-type']||'').split(';')[0].trim().toLowerCase()!=='application/json'||req.headers['content-encoding']&&req.headers['content-encoding']!=='identity')return deny(415,'압축하지 않은 JSON 본문을 사용해주세요.');
     if(req.headers['content-length']!==undefined&&Number(req.headers['content-length'])>65536)return deny(413,'JSON 본문은 64KB 이내로 보내주세요.');
     const now=Date.now();this.recent=this.recent.filter(time=>now-time<60000);
@@ -50,11 +51,15 @@ class WorkspaceWebhooks{
       const chunks=[];let bytes=0;
       for await(const chunk of req.iterator({destroyOnReturn:false})){bytes+=chunk.length;if(bytes>65536)return deny(413,'JSON 본문은 64KB 이내로 보내주세요.');chunks.push(chunk);}
       if(req.aborted||res.destroyed)return;
-      let payload;try{payload=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks)));}catch{return deny(400,'UTF-8 JSON 본문을 확인해주세요.');}
+      const body=Buffer.concat(chunks);let authenticated=null;
+      if(signed)try{authenticated=await this.signatures.authenticate(match[2],req.headers,body);}catch{return deny(401,'웹훅 서명 또는 현재 인증 키를 확인해주세요.');}
+      let payload;try{payload=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(body));}catch{return deny(400,'UTF-8 JSON 본문을 확인해주세요.');}
+      if(signed){try{payload=this.signatures.payload(authenticated.item,req.headers,body,payload);}catch{return deny(400,'GitHub 이벤트 본문과 전달 ID를 확인해주세요.');}if(!payload){this.reply(res,200,{accepted:false,status:'filtered'});return;}}
+      if(req.aborted||res.destroyed||!this.status().running)return;
       if(!payload||typeof payload!=='object'||Array.isArray(payload)||Object.keys(payload).some(key=>!['eventId','text'].includes(key))||typeof payload.eventId!=='string'||!payload.eventId.trim()||[...payload.eventId].length>200||payload.text!==undefined&&(typeof payload.text!=='string'||[...payload.text].length>8000))return deny(400,'eventId와 선택 사항인 text의 형식·길이를 확인해주세요.');
       let result;
-      try{result=await this.backend.request('workspace.runtime.webhook.receive',{routineId:match[1],token:auth[1],eventId:payload.eventId,text:payload.text??''});}
-      catch(error){return deny(String(error.message).includes('웹훅 인증')?401:503,'웹훅 인증 또는 전달 상태를 확인해주세요.');}
+      try{result=await this.backend.request('workspace.runtime.webhook.receive',{routineId:match[2],token:signed?authenticated.token:auth[1],eventId:payload.eventId,text:payload.text??''});}
+      catch(error){const changed=String(error.message).includes('같은 이벤트 ID');return deny(changed?409:String(error.message).includes('웹훅 인증')?401:503,changed?'같은 이벤트 ID의 본문이 변경됐습니다. 기존 수신 기록은 유지합니다.':'웹훅 인증 또는 전달 상태를 확인해주세요.');}
       this.reply(res,result.accepted?202:200,{accepted:result.accepted,duplicate:!!result.duplicate,status:result.status});
     }finally{this.pending--;}
   }
