@@ -320,7 +320,7 @@ class Room:
                 try:
                     plan = run.get("plan") or json.loads(result)
                     validate_plan(run["projectRoot"], plan, run["maxWorkers"])
-                    self.workspace.ownership.check_legacy(run["projectRoot"], plan)
+                    self.workspace.ownership.check_legacy(run["projectRoot"], plan, run["id"])
                     break
                 except (ValueError, TypeError) as error:
                     plan = str(error)
@@ -548,13 +548,19 @@ class Room:
         return {"workerId": worker["id"], "power": worker.get("power", "on"), "status": worker["status"]}
 
     def assign_workers(self, run, plan):
+        with self.storage.db:
+            if not self.storage.db.in_transaction:
+                self.storage.db.execute("BEGIN IMMEDIATE")
+            self.assign_workers_locked(run, plan)
+
+    def assign_workers_locked(self, run, plan):
         if run["status"] not in {"planning", "running"}:
             raise ValueError("계획·실행 단계에서만 역할을 배정할 수 있습니다.")
         if run["status"] == "running":
             existing = run["plan"]["workers"]
             combined = {"response": plan.get("response", ""), "workers": copy.deepcopy(existing + plan.get("workers", []))}
             validate_plan(run["projectRoot"], combined, run["maxWorkers"])
-            self.workspace.ownership.check_legacy(run["projectRoot"], combined)
+            self.workspace.ownership.check_legacy(run["projectRoot"], combined, run["id"])
             additions = combined["workers"][len(existing):]
             prepared = self.prepare_workers(run, additions, len(existing))
             next_workers = run["workers"][:len(existing)] + prepared + run["workers"][len(existing) + len(prepared):]
@@ -569,7 +575,7 @@ class Room:
                 self.mail_events[run["id"]].set()
             return
         validate_plan(run["projectRoot"], plan, run["maxWorkers"])
-        self.workspace.ownership.check_legacy(run["projectRoot"], plan)
+        self.workspace.ownership.check_legacy(run["projectRoot"], plan, run["id"])
         if plan["workers"] and not any(spec.get("power") == "on" for spec in plan["workers"]):
             raise ValueError("실행할 작업이 있으면 필요한 워커를 최소 한 명 ON으로 배정하세요.")
         if "plan" in run:

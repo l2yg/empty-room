@@ -33,6 +33,26 @@ class WorkspaceArtifactRecovery:
         if not isinstance(pending, list) or len(pending) > 1000 or any(not isinstance(ref, dict) or set(ref) != {"id", "attachmentId"} or not isinstance(ref["id"], str) or not 1 <= len(ref["id"]) <= 300 or not isinstance(ref["attachmentId"], str) or not 1 <= len(ref["attachmentId"]) <= 512 for ref in pending) or len({ref["id"] for ref in pending}) != len(pending) or len(json.dumps(pending, ensure_ascii=False).encode("utf-8")) > 512 * 1024:
             raise ValueError("보관 재연결 정보를 확인할 수 없습니다. 기존 기록은 유지합니다.")
 
+    def restore_record(self, params):
+        w = self.workspace
+        identity = w.text(params.get("id"), "복구 실행 기록 ID", 240)
+        conversation = w.get("conversation", params.get("conversationId"))
+        if params.get("senderId") not in conversation["members"]:
+            raise ValueError("원래 대화 참여자의 보관 기록만 복구할 수 있습니다.")
+        with w.db:
+            if not w.db.in_transaction:
+                w.db.execute("BEGIN IMMEDIATE")
+            row = w.db.execute("SELECT data FROM workspace_objects WHERE kind='message' AND id=?", (identity,)).fetchone()
+            if row:
+                item = json.loads(row[0])
+                if item.get("kind") != "tool" or item.get("conversationId") != conversation["id"] or item.get("senderId") != params["senderId"]:
+                    raise ValueError("복구 ID와 기존 실행 기록이 다릅니다. 기존 기록은 유지합니다.")
+                return item
+            item = {"id": identity, "conversationId": conversation["id"], "senderId": params["senderId"], "kind": "tool", "status": "failed", "body": "원래 실행 기록을 찾지 못해 산출물 보관 연결용 기록을 복구했습니다. 원래 출력/성공 여부는 복원하지 않았으며 모델 작업을 다시 실행하지 않습니다.", "details": {"type": "artifactRecovery", "title": "산출물 보관 기록 복구"}, "createdAt": time.time(), "reactions": {}}
+            w.put("message", item)
+        w.publish("message", item)
+        return item
+
     def prepare(self, params):
         w = self.workspace
         refs = params.get("references")

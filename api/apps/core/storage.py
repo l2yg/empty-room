@@ -1,11 +1,24 @@
 import json
 import sqlite3
 from pathlib import Path
+from apps.core.storage_lease import StorageLease
 
 
 class Storage:
     def __init__(self, directory):
         Path(directory).mkdir(parents=True, exist_ok=True)
+        self.lease = StorageLease(directory)
+        try:
+            self.initialize(directory)
+        except BaseException:
+            try:
+                if hasattr(self, "db"):
+                    self.db.close()
+            finally:
+                self.lease.close()
+            raise
+
+    def initialize(self, directory):
         self.db = sqlite3.connect(Path(directory) / "room.sqlite3")
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, data TEXT NOT NULL)")
@@ -40,4 +53,7 @@ class Storage:
         return json.loads(row[0]) if row else {}
 
     def close(self):
-        self.db.close()
+        try:
+            self.db.close()
+        finally:
+            self.lease.close()

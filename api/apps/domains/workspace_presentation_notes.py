@@ -6,6 +6,51 @@ P = "http://schemas.openxmlformats.org/presentationml/2006/main"
 A = "http://schemas.openxmlformats.org/drawingml/2006/main"
 
 
+def editable_notes(source, slide_filename):
+    relationship_file = posixpath.join(posixpath.dirname(slide_filename), "_rels", posixpath.basename(slide_filename) + ".rels")
+    if relationship_file not in source.namelist():
+        raise ValueError("편집할 기존 발표자 노트가 없습니다.")
+    package = "http://schemas.openxmlformats.org/package/2006/relationships"
+    relations, _ = parse_xml(source.read(relationship_file))
+    if relations.tag != "{" + package + "}Relationships":
+        raise ValueError("발표자 노트 연결 형식을 확인해주세요.")
+    links = [item for item in relations if item.tag == "{" + package + "}Relationship" and item.get("Type") == REL + "/notesSlide"]
+    if len(links) != 1 or links[0].get("TargetMode", "Internal") != "Internal":
+        raise ValueError("기존 발표자 노트의 내부 연결을 확인해주세요.")
+    target = links[0].get("Target", "")
+    filename = posixpath.normpath(target.lstrip("/") if target.startswith("/") else posixpath.join(posixpath.dirname(slide_filename), target))
+    if not filename.startswith("ppt/notesSlides/") or any(char in target for char in "\\?#"):
+        raise ValueError("발표자 노트 경로를 확인해주세요.")
+    root, namespaces = parse_xml(source.read(filename))
+    if root.tag != "{" + P + "}notes":
+        raise ValueError("발표자 노트 XML 형식을 확인해주세요.")
+    parents, stack = {}, [(root, 1)]
+    while stack:
+        element, depth = stack.pop()
+        if depth > 100:
+            raise ValueError("발표자 노트 XML 깊이 한도를 넘었습니다.")
+        for child in element:
+            parents[child] = element
+            stack.append((child, depth + 1))
+    tree = root.find("{" + P + "}cSld/{" + P + "}spTree")
+    nodes, fields = [], []
+    for shape in tree.iter("{" + P + "}sp") if tree is not None else []:
+        placeholder = shape.find("{" + P + "}nvSpPr/{" + P + "}nvPr/{" + P + "}ph")
+        if placeholder is not None and placeholder.get("type", "obj") != "body":
+            continue
+        body = shape.find("{" + P + "}txBody")
+        if body is None:
+            continue
+        properties = shape.find("{" + P + "}nvSpPr/{" + P + "}cNvPr")
+        label = (properties.get("name", "발표자 노트") if properties is not None else "발표자 노트")[:200]
+        for node in body.iter("{" + A + "}t"):
+            fields.append({"index": len(nodes), "text": node.text or "", "label": label, "readOnly": parents[node].tag != "{" + A + "}r"})
+            nodes.append(node)
+    if len(nodes) > 200 or sum(len(node.text or "") for node in nodes) > 200000 or any(len(node.text or "") > 10000 for node in nodes):
+        raise ValueError("발표자 노트의 텍스트 편집 한도를 넘었습니다.")
+    return filename, root, namespaces, nodes, fields
+
+
 def read_notes(source, slide_filename):
     try:
         relationship_file = posixpath.join(posixpath.dirname(slide_filename), "_rels", posixpath.basename(slide_filename) + ".rels")

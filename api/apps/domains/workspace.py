@@ -1,4 +1,5 @@
 import copy
+import hashlib
 import json
 import time
 import uuid
@@ -7,6 +8,8 @@ from apps.domains.orchestration.attachments import validate_attachments
 from apps.domains.orchestration.memory import ProjectMemory
 from apps.domains.workspace_routines import WorkspaceRoutines
 from apps.domains.workspace_skills import WorkspaceSkills
+from apps.domains.workspace_deliveries import WorkspaceDeliveries
+from apps.domains.workspace_skill_editor import WorkspaceSkillEditor
 from apps.domains.workspace_holidays import holiday_calendars
 from apps.domains.workspace_proposals import WorkspaceProposals
 from apps.domains.workspace_ownership import WorkspaceOwnership
@@ -45,6 +48,7 @@ class AgentWorkspace:
                     self.put("message", item)
         self.routines = WorkspaceRoutines(self)
         self.skills = WorkspaceSkills(self)
+        self.skill_editor = WorkspaceSkillEditor(self)
         self.proposals = WorkspaceProposals(self)
         self.ownership = WorkspaceOwnership(self)
         self.templates = WorkspaceTemplates(self)
@@ -85,6 +89,8 @@ class AgentWorkspace:
             return WorkspaceToolFiles(self).read(params)
         if method == "workspace.runtime.artifact.recovery.prepare":
             return WorkspaceArtifactRecovery(self).prepare(params)
+        if method == "workspace.runtime.artifact.recovery.restore":
+            return WorkspaceArtifactRecovery(self).restore_record(params)
         if method == "workspace.runtime.artifact.recovery.get":
             return WorkspaceArtifactRecovery(self).read(params)
         if method == "workspace.runtime.artifact.recovery.ack":
@@ -189,6 +195,10 @@ class AgentWorkspace:
             return self.proposals.resolve(params)
         if method == "workspace.skill.list":
             return self.all("skill")
+        if method == "workspace.skill.editor.get":
+            return self.skill_editor.read(params)
+        if method == "workspace.skill.editor.save":
+            return self.skill_editor.save(params)
         if method == "workspace.skill.demonstration":
             return self.skills.demonstration(params)
         if method == "workspace.skill.demonstration.get":
@@ -311,26 +321,9 @@ class AgentWorkspace:
             self.publish("artifact", item)
             return item
         if method == "workspace.runtime.delivery":
-            item = self.get("message", params.get("id"))
-            agent_id = params.get("agentId")
-            if agent_id not in item["targets"]:
-                raise ValueError("메시지 수신자가 아닙니다.")
-            status = params.get("status")
-            if status not in {"accepted", "running", "waiting", "completed", "failed", "interrupted"}:
-                raise ValueError("전달 상태를 확인해주세요.")
-            previous = item.setdefault("deliveries", {}).get(agent_id, {})
-            if previous.get("status") in {"completed", "failed", "interrupted"}:
-                return item
-            now = time.time()
-            item["deliveries"][agent_id] = {"status": status, "error": str(params.get("error") or "")[:2000],
-                                           "startedAt": previous.get("startedAt", now),
-                                           "endedAt": now if status in {"completed", "failed", "interrupted"} else None}
-            states = [item["deliveries"].get(target, {}).get("status", "queued") for target in item["targets"]]
-            item["status"] = "failed" if "failed" in states else "completed" if all(state == "completed" for state in states) else "interrupted" if all(state in {"completed", "interrupted"} for state in states) else "running" if "running" in states else "waiting" if "waiting" in states else "accepted"
-            with self.db:
-                self.put("message", item)
-            self.publish("message", item)
-            return item
+            return WorkspaceDeliveries(self).update(params)
+        if method == "workspace.runtime.delivery.claim":
+            return WorkspaceDeliveries(self).claim(params)
         if method == "workspace.snapshot":
             return self.snapshot()
         if method == "workspace.agent.save":
@@ -454,6 +447,25 @@ class AgentWorkspace:
         return item
 
     def runtime_handoff(self, params):
+        with self.db:
+            if not self.db.in_transaction:
+                self.db.execute("BEGIN IMMEDIATE")
+            item, created = self.handoff_locked(params)
+        if created:
+            self.publish("message", item)
+        self.dispatch_queued(item)
+        return item
+
+    def dispatch_queued(self, item):
+        if item.get("cancelledAt") or item.get("status") == "interrupted":
+            return
+        targets = [target for target in item.get("targets", []) if item.get("deliveries", {}).get(target, {}).get("status", "queued") == "queued"]
+        if targets:
+            message = copy.deepcopy(item)
+            message["targets"] = targets
+            self.emit({"type": "workspace.execute", "message": message})
+
+    def handoff_locked(self, params):
         conversation = self.get("conversation", params.get("conversationId"))
         sender, target = params.get("senderId"), params.get("targetId")
         if conversation["archived"] or sender not in conversation["members"] or target not in conversation["members"] or sender == target:
@@ -463,21 +475,29 @@ class AgentWorkspace:
             raise ValueError("중단한 요청에는 새 작업을 인계할 수 없습니다.")
         if root["conversationId"] != conversation["id"] or root["senderId"] != "user":
             raise ValueError("사용자 요청에 연결된 인계가 아닙니다.")
-        operation = "handoff:" + conversation["id"] + ":" + sender + ":" + self.text(params.get("operationId"), "인계 ID", 200)
+        operation_id = self.text(params.get("operationId"), "인계 ID", 200)
+        body = self.text(params.get("body"), "인계 메시지")
+        operation = "handoff:v2:" + hashlib.sha256(json.dumps([conversation["id"], sender, root["id"], operation_id], ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
         previous = self.db.execute("SELECT message_id FROM workspace_operations WHERE id=?", (operation,)).fetchone()
+        if not previous:
+            legacy = "handoff:" + conversation["id"] + ":" + sender + ":" + operation_id
+            row = self.db.execute("SELECT message_id FROM workspace_operations WHERE id=?", (legacy,)).fetchone()
+            if row and self.get("message", row[0]).get("rootId") == root["id"]:
+                previous = row
         if previous:
-            return self.get("message", previous[0])
-        if len([item for item in self.all("message") if item.get("rootId") == root["id"] and item["senderId"] != "user"]) >= 24:
+            item = self.get("message", previous[0])
+            if item.get("conversationId") != conversation["id"] or item.get("senderId") != sender or item.get("rootId") != root["id"] or item.get("targets") != [target] or item.get("body") != body:
+                raise ValueError("같은 인계 ID로 대상이나 내용을 바꿀 수 없습니다. 기존 기록은 유지합니다.")
+            return item, False
+        count = self.db.execute("SELECT COUNT(*) FROM workspace_objects WHERE kind='message' AND json_extract(data,'$.conversationId')=? AND json_extract(data,'$.rootId')=? AND json_extract(data,'$.senderId')!='user'", (conversation["id"], root["id"])).fetchone()[0]
+        if count >= 24:
             raise ValueError("사용자 요청당 24회 인계 한도에 도달했습니다. 결과를 정리하세요.")
         item = {"id": uuid.uuid4().hex, "conversationId": conversation["id"], "senderId": sender,
-                "body": self.text(params.get("body"), "인계 메시지"), "targets": [target], "rootId": root["id"],
+                "body": body, "targets": [target], "rootId": root["id"],
                 "kind": "handoff", "status": "queued", "reactions": {}, "createdAt": time.time()}
-        with self.db:
-            self.put("message", item)
-            self.db.execute("INSERT INTO workspace_operations VALUES(?,?)", (operation, item["id"]))
-        self.publish("message", item)
-        self.emit({"type": "workspace.execute", "message": copy.deepcopy(item)})
-        return item
+        self.put("message", item)
+        self.db.execute("INSERT INTO workspace_operations VALUES(?,?)", (operation, item["id"]))
+        return item, True
 
     def agent_save(self, params):
         existing = self.active_agent(params["id"]) if params.get("id") else None
@@ -574,6 +594,8 @@ class AgentWorkspace:
             item = self.get("message", previous[0])
             if item.get("retryOf") != source["id"]:
                 raise ValueError("다른 요청에 사용한 재시도 ID입니다.")
+            if not self.get("conversation", item["conversationId"])["archived"]:
+                self.dispatch_queued(item)
             return item
         targets = [target for target in source["targets"] if source.get("deliveries", {}).get(target, {}).get("status") in {"failed", "interrupted"}]
         if not targets:
@@ -583,16 +605,44 @@ class AgentWorkspace:
                                   "skillIds": [skill["id"] for skill in source.get("skills", [])], "skillInputs": {skill["id"]: skill.get("inputValues", {}) for skill in source.get("skills", [])}, "replyTo": source.get("replyTo"), **({"demonstrationId": source["demonstrationId"]} if source.get("demonstrationId") else {})}, retry_of=source["id"])
 
     def message_send(self, params, retry_of=None):
+        with self.db:
+            if not self.db.in_transaction:
+                self.db.execute("BEGIN IMMEDIATE")
+            item, conversation, created = self.message_send_locked(params, retry_of)
+        if created:
+            self.publish("message", item)
+            self.publish("conversation", conversation)
+        self.dispatch_queued(item)
+        return item
+
+    def message_send_locked(self, params, retry_of=None):
         conversation = self.get("conversation", params.get("conversationId"))
         if conversation["archived"]:
             raise ValueError("보관된 대화에는 메시지를 보낼 수 없습니다.")
         operation = self.text(params.get("clientOperationId"), "전송 ID", 160)
+        body = self.text(params.get("body", ""), "메시지", required=False)
+        raw_attachments = params.get("attachments") or []
+        if not isinstance(raw_attachments, list) or len(raw_attachments) > 16 or any(not isinstance(item, dict) for item in raw_attachments):
+            raise ValueError("전송할 첨부 목록을 확인해주세요.")
+        attachment_keys = [{key: item[key] for key in ("id", "path", "name", "kind", "size", "characters") if key in item} for item in raw_attachments]
+        request = {"conversationId": conversation["id"], "body": body, "targets": params.get("targets"), "replyTo": params.get("replyTo"), "attachments": attachment_keys, "skillIds": params.get("skillIds") or [], "skillInputs": params.get("skillInputs") or {}, "demonstrationId": params.get("demonstrationId"), "retryOf": retry_of}
+        serialized = json.dumps(request, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        if len(serialized) > 200000:
+            raise ValueError("전송 요청의 크기 한도를 확인해주세요.")
+        fingerprint = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
         previous = self.db.execute("SELECT message_id FROM workspace_operations WHERE id=?", (operation,)).fetchone()
         if previous:
             message = self.get("message", previous[0])
-            if message["conversationId"] != conversation["id"]:
+            if message["conversationId"] != conversation["id"] or message.get("senderId") != "user":
                 raise ValueError("다른 대화에 사용한 전송 ID입니다.")
-            return message
+            if message.get("requestFingerprint") is not None:
+                same = message["requestFingerprint"] == fingerprint
+            else:
+                stored_attachments = [{key: item[key] for key in ("id", "path", "name", "kind", "size", "characters") if key in item} for item in message.get("attachments", [])]
+                same = message.get("body") == body and (params.get("targets") is None or message.get("targets") == list(dict.fromkeys(params["targets"]))) and message.get("replyTo") == params.get("replyTo") and message.get("retryOf") == retry_of and message.get("demonstrationId") == params.get("demonstrationId") and stored_attachments == attachment_keys and [skill["id"] for skill in message.get("skills", [])] == request["skillIds"] and {skill["id"]: skill.get("inputValues", {}) for skill in message.get("skills", []) if skill.get("inputValues")} == {key: value for key, value in request["skillInputs"].items() if value}
+            if not same:
+                raise ValueError("같은 전송 ID로 다른 내용을 보낼 수 없습니다. 기존 요청은 유지합니다.")
+            return message, conversation, False
         targets = params.get("targets", [conversation["resultOwnerId"]])
         if not isinstance(targets, list) or not targets or any(target not in conversation["members"] for target in targets):
             raise ValueError("대화 참여자만 지정할 수 있습니다.")
@@ -604,7 +654,7 @@ class AgentWorkspace:
         attachments = validate_attachments(params.get("attachments"))
         skills = self.skills.resolve(params.get("skillIds"), targets, params.get("skillInputs"), require_inputs=True)
         item = {"id": uuid.uuid4().hex, "conversationId": conversation["id"], "senderId": "user",
-                "body": self.text(params.get("body", ""), "메시지", required=not attachments and not skills), "targets": list(dict.fromkeys(targets)), "attachments": attachments, "skills": skills,
+                "body": self.text(body, "메시지", required=not attachments and not skills), "targets": list(dict.fromkeys(targets)), "attachments": attachments, "skills": skills, "requestFingerprint": fingerprint,
                 "replyTo": reply, "status": "queued", "reactions": {}, "createdAt": time.time()}
         conversation["updatedAt"] = item["createdAt"]
         if "demonstrationId" in params:
@@ -613,14 +663,10 @@ class AgentWorkspace:
             item["demonstrationId"] = demonstration_id
         if retry_of:
             item["retryOf"] = retry_of
-        with self.db:
-            self.put("message", item)
-            self.put("conversation", conversation)
-            self.db.execute("INSERT INTO workspace_operations VALUES(?,?)", (operation, item["id"]))
-        self.publish("message", item)
-        self.publish("conversation", conversation)
-        self.emit({"type": "workspace.execute", "message": copy.deepcopy(item)})
-        return item
+        self.put("message", item)
+        self.put("conversation", conversation)
+        self.db.execute("INSERT INTO workspace_operations VALUES(?,?)", (operation, item["id"]))
+        return item, conversation, True
 
     def message_react(self, params):
         item = self.get("message", params.get("id"))

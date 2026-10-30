@@ -108,9 +108,9 @@ async function importSpreadsheetDraft({attachments,backend,showOpenDialog},param
   return {selected:true,baseRevision:params.revision,edits:item.edits};
 }
 async function exportPresentation({attachments,backend,showSaveDialog,writeFile},params){
-  if(!params||Object.keys(params).some(key=>!['id','revision','edits','slideOrder'].includes(key))||typeof params.id!=='string'||typeof params.revision!=='string'||!/^[a-f0-9]{64}$/.test(params.revision)||!Array.isArray(params.edits)||params.edits.length>1000||JSON.stringify(params).length>2000000)throw new Error('PPTX 원본·버전·텍스트 편집 한도를 확인해주세요.');
+  if(!params||Object.keys(params).some(key=>!['id','revision','edits','slideOrder','deletedSlides'].includes(key))||typeof params.id!=='string'||typeof params.revision!=='string'||!/^[a-f0-9]{64}$/.test(params.revision)||!Array.isArray(params.edits)||params.edits.length>1000||JSON.stringify(params).length>2000000)throw new Error('PPTX 원본·버전·텍스트 편집 한도를 확인해주세요.');
   const source=attachments.metadata(params.id);if(!/\.pptx$/i.test(source.name))throw new Error('PPTX 첨부를 선택해주세요.');
-  const result=await backend.request('workspace.runtime.presentation.export',{path:source.path,revision:params.revision,edits:params.edits,slideOrder:params.slideOrder??[]});
+  const result=await backend.request('workspace.runtime.presentation.export',{path:source.path,revision:params.revision,edits:params.edits,slideOrder:params.slideOrder??[],deletedSlides:params.deletedSlides??[]});
   if(typeof result.data!=='string'||result.data.length>28*1024*1024||result.revision!==params.revision)throw new Error('생성한 PPTX 사본의 원본 버전을 확인하지 못했습니다.');
   const data=Buffer.from(result.data,'base64');if(!data.length||data.length>20*1024*1024||data.toString('base64')!==result.data)throw new Error('PPTX 사본의 형식·크기를 확인하지 못했습니다.');
   const name=path.parse(path.basename(source.name)).name.replace(/[<>:"/\\|?*\x00-\x1f]/g,'_').slice(0,100)||'presentation';
@@ -124,7 +124,7 @@ async function exportPresentationDraft({attachments,backend,showSaveDialog,write
   const source=attachments.metadata(params.id);if(!/\.pptx$/i.test(source.name))throw new Error('PPTX 첨부를 선택해주세요.');
   const result=await backend.request('workspace.runtime.presentation.draft.get',{attachmentId:params.id,revision:params.revision}),draft=result.draft;
   if(!draft||draft.draftRevision!==params.expectedRevision||draft.baseRevision!==params.revision||draft.attachmentId!==params.id)throw new Error('보관 초안이 변경됐습니다. 내용을 다시 열어 확인해주세요.');
-  const payload={format:'empty-room.presentation-draft.v1',originalName:path.basename(source.name),attachmentId:params.id,baseRevision:draft.baseRevision,draftRevision:draft.draftRevision,updatedAt:draft.updatedAt,unsaved:draft.unsaved,slideIndex:draft.slideIndex,slideOrder:draft.slideOrder??[],edits:draft.edits};
+  const payload={format:'empty-room.presentation-draft.v1',originalName:path.basename(source.name),attachmentId:params.id,baseRevision:draft.baseRevision,draftRevision:draft.draftRevision,updatedAt:draft.updatedAt,unsaved:draft.unsaved,slideIndex:draft.slideIndex,slideOrder:draft.slideOrder??[],deletedSlides:draft.deletedSlides??[],edits:draft.edits};
   const text=JSON.stringify(payload,null,2)+'\n';if(Buffer.byteLength(text,'utf8')>4*1024*1024)throw new Error('PPTX 초안 JSON 사본의 크기 한도를 넘었습니다.');
   const name=path.parse(path.basename(source.name)).name.replace(/[<>:"/\\|?*\x00-\x1f]/g,'_').slice(0,100)||'presentation';
   const selected=await showSaveDialog({title:'보관된 PPTX 텍스트 초안 JSON 사본 저장',defaultPath:name+'-텍스트초안-'+params.revision.slice(0,8)+'.json',filters:[{name:'PPTX 텍스트 초안 JSON',extensions:['json']}]});
@@ -150,9 +150,9 @@ async function importPresentationDraft({attachments,backend,showOpenDialog},para
   }finally{await handle.close();}
   const text=raw.toString('utf8');if(!Buffer.from(text,'utf8').equals(raw))throw new Error('초안 파일은 UTF-8 JSON이어야 합니다.');
   let item;try{item=JSON.parse(text.replace(/^\uFEFF/,''));}catch{throw new Error('초안 JSON 문법을 확인해주세요.');}
-  if(!item||Array.isArray(item)||typeof item!=='object'||Object.keys(item).some(key=>!['format','originalName','attachmentId','baseRevision','draftRevision','updatedAt','unsaved','slideIndex','slideOrder','edits'].includes(key))||item.format!=='empty-room.presentation-draft.v1'||item.baseRevision!==params.revision||!Array.isArray(item.edits)||item.edits.length>1000)throw new Error('같은 원본 버전의 PPTX 텍스트 초안 JSON을 선택해주세요. 다른 원본 버전의 자동 병합은 지원하지 않습니다.');
-  const result=await backend.request('workspace.runtime.presentation.review',{path:source.path,revision:params.revision,edits:item.edits,slideOrder:item.slideOrder??[]});
+  if(!item||Array.isArray(item)||typeof item!=='object'||Object.keys(item).some(key=>!['format','originalName','attachmentId','baseRevision','draftRevision','updatedAt','unsaved','slideIndex','slideOrder','deletedSlides','edits'].includes(key))||item.format!=='empty-room.presentation-draft.v1'||item.baseRevision!==params.revision||!Array.isArray(item.edits)||item.edits.length>1000)throw new Error('같은 원본 버전의 PPTX 텍스트 초안 JSON을 선택해주세요. 다른 원본 버전의 자동 병합은 지원하지 않습니다.');
+  const result=await backend.request('workspace.runtime.presentation.review',{path:source.path,revision:params.revision,edits:item.edits,slideOrder:item.slideOrder??[],deletedSlides:item.deletedSlides??[]});
   if(result.revision!==params.revision||!Array.isArray(result.edits)||result.edits.length!==item.edits.length)throw new Error('초안 텍스트의 원본 위치를 확인하지 못했습니다.');
-  return {selected:true,revision:result.revision,edits:result.edits,slideOrder:result.slideOrder};
+  return {selected:true,revision:result.revision,edits:result.edits,slideOrder:result.slideOrder,deletedSlides:result.deletedSlides};
 }
 module.exports={exportDocument,downloadAttachment,exportTable,exportSpreadsheet,exportSpreadsheetDraft,importSpreadsheetDraft,exportPresentation,exportPresentationDraft,importPresentationDraft};

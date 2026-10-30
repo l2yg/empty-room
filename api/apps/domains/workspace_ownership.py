@@ -27,11 +27,19 @@ class WorkspaceOwnership:
         _, _, _, project = self.scope(params)
         return [item for item in self.workspace.all("file_owner") if item["project"] == project]
 
-    def check_legacy(self, root, plan):
+    def check_legacy(self, root, plan, run_id=None):
         project = self.workspace.memory.project(root)
         assigned = {value.casefold() for worker in plan["workers"] for value in worker.get("ownedFiles", [])}
         if any(item["project"] == project and item["path"].casefold() in assigned for item in self.workspace.all("file_owner")):
             raise ValueError("새 에이전트 실행이 소유한 파일입니다. 해당 실행을 먼저 완료하거나 중단해주세요.")
+        if self.workspace.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runs'").fetchone():
+            for row in self.workspace.db.execute("SELECT data FROM runs"):
+                other = json.loads(row[0])
+                if other.get("id") == run_id or other.get("status") in {"completed", "failed", "stopped", "blocked"} or not other.get("projectRoot") or self.workspace.memory.project(other["projectRoot"]) != project:
+                    continue
+                existing = {value.casefold() for worker in other.get("workers", []) for value in worker.get("ownedFiles", [])}
+                if assigned & existing:
+                    raise ValueError("다른 CLI 실행이 소유한 파일입니다. 해당 실행을 먼저 완료하거나 중단해주세요.")
 
     def check(self, params):
         conversation, agent, root, _ = self.scope(params)
@@ -67,6 +75,16 @@ class WorkspaceOwnership:
 
     def claim(self, params):
         w = self.workspace
+        with w.db:
+            if not w.db.in_transaction:
+                w.db.execute("BEGIN IMMEDIATE")
+            items = self.claim_locked(params)
+        for item in items:
+            w.publish("file_owner", item)
+        return items
+
+    def claim_locked(self, params):
+        w = self.workspace
         conversation, agent, root, project = self.scope(params)
         message = w.get("message", params.get("messageId"))
         delivery = message.get("deliveries", {}).get(agent["id"], {})
@@ -92,14 +110,11 @@ class WorkspaceOwnership:
             if previous and (previous["conversationId"], previous["agentId"]) != (conversation["id"], agent["id"]):
                 raise ValueError("다른 실행이 소유한 파일입니다: " + value)
         items = []
-        with w.db:
-            for value in files:
-                identity = project + ":" + value.casefold()
-                item = {"id": identity, "project": project, "path": value, "conversationId": conversation["id"], "agentId": agent["id"], "messageId": message["id"], "updatedAt": time.time()}
-                w.put("file_owner", item)
-                items.append(item)
-        for item in items:
-            w.publish("file_owner", item)
+        for value in files:
+            identity = project + ":" + value.casefold()
+            item = {"id": identity, "project": project, "path": value, "conversationId": conversation["id"], "agentId": agent["id"], "messageId": message["id"], "updatedAt": time.time()}
+            w.put("file_owner", item)
+            items.append(item)
         return items
 
     def release(self, params):
@@ -110,8 +125,10 @@ class WorkspaceOwnership:
         identities = params.get("messageIds")
         if not isinstance(identities, list) or any(not isinstance(identity, str) for identity in identities):
             raise ValueError("종료한 작업 ID를 확인해주세요.")
-        items = [item for item in w.all("file_owner") if item["conversationId"] == conversation_id and item["agentId"] == agent_id and item["messageId"] in identities]
         with w.db:
+            if not w.db.in_transaction:
+                w.db.execute("BEGIN IMMEDIATE")
+            items = [item for item in w.all("file_owner") if item["conversationId"] == conversation_id and item["agentId"] == agent_id and item["messageId"] in identities]
             for item in items:
                 w.db.execute("DELETE FROM workspace_objects WHERE kind='file_owner' AND id=?", (item["id"],))
         for item in items:

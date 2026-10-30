@@ -10,6 +10,7 @@ const { killOwnedProcessTree } = require('./owned-process-tree.cjs');
 const { PendingRequests } = require('./pending-requests.cjs');
 const { ipcMain } = require('electron');
 const { BrowserDemonstration } = require('./browser-demonstration.cjs');
+const { withLocalStoreLock } = require('./local-store-lock.cjs');
 
 class EmbeddedBrowsers extends EventEmitter {
   constructor(app, { executable = process.execPath } = {}) {
@@ -21,6 +22,7 @@ class EmbeddedBrowsers extends EventEmitter {
     this.catalogPath = path.join(app.getPath('userData'), 'browser-workspaces', 'catalog.json');
     this.recordDirectory = path.join(path.dirname(this.catalogPath),'records');
     this.catalogError = null;
+    this.catalogWrites = Promise.resolve();
     this.closing = false;
   }
   async refreshWorkspaces() {
@@ -66,6 +68,15 @@ class EmbeddedBrowsers extends EventEmitter {
   async rememberWorkspace(key, record) {
     if(this.closing)throw new Error('앱 내장 브라우저가 종료 중입니다.');
     if(!record||!['conversationId','agentId','name'].every(field=>typeof record[field]==='string'&&record[field].length>0&&record[field].length<=240)||key!=='workspace:'+record.conversationId+':'+record.agentId)throw new Error('브라우저 작업 공간 정보를 확인해주세요.');
+    const snapshot = { conversationId:record.conversationId, agentId:record.agentId, name:record.name };
+    const write = this.catalogWrites.then(() => {
+      if(this.closing)throw new Error('앱 내장 브라우저가 종료 중입니다.');
+      return withLocalStoreLock(this.catalogPath, () => this.writeWorkspace(key, snapshot));
+    });
+    this.catalogWrites = write.catch(() => {});
+    return write;
+  }
+  async writeWorkspace(key, record) {
     await this.refreshWorkspaces();
     if(this.closing)throw new Error('앱 내장 브라우저가 종료 중입니다.');
     if (!this.workspaces.has(key) && this.workspaces.size >= 1000) throw new Error('브라우저 작업 공간 목록 한도에 도달했습니다.');
@@ -372,7 +383,7 @@ class EmbeddedBrowsers extends EventEmitter {
   }
   async close() {
     this.closing = true;
-    await Promise.all([...this.sessions].map(([key, entry]) => this.closeEntry(key, entry)));
+    await Promise.all([this.catalogWrites, ...[...this.sessions].map(([key, entry]) => this.closeEntry(key, entry))]);
   }
 }
 

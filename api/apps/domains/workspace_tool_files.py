@@ -34,9 +34,16 @@ class WorkspaceToolFiles:
                 existing = json.loads(row[0])
                 if existing.get("conversationId") != source["conversationId"] or existing.get("senderId") != source["senderId"] or existing.get("revision") != revision or existing.get("files") != files:
                     raise ValueError("기존 실행 기록의 전체 파일 목록은 다른 내용으로 덮어쓰지 않습니다.")
-                return {"revision": revision, "count": len(files)}
-            item = {"id": source["id"], "conversationId": source["conversationId"], "senderId": source["senderId"], "revision": revision, "files": files, "createdAt": time.time()}
-            w.put("tool_file_manifest", item)
+            else:
+                item = {"id": source["id"], "conversationId": source["conversationId"], "senderId": source["senderId"], "revision": revision, "files": files, "createdAt": time.time()}
+                w.put("tool_file_manifest", item)
+            details = source["details"]
+            details.update(fileListAvailable=True, fileListRevision=revision, fileListTotal=len(files))
+            details.pop("fileListError", None)
+            if len(json.dumps(details, ensure_ascii=False)) > 32000:
+                raise ValueError("전체 파일 목록 표시가 합쳐진 실행 기록의 크기를 확인해주세요.")
+            w.put("message", source)
+        w.publish("message", source)
         return {"revision": revision, "count": len(files)}
 
     def read(self, params):

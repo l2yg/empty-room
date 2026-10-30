@@ -5,6 +5,7 @@ const { WorkspaceVault } = require('./workspace-vault.cjs');
 const { WorkspaceMcpConfig } = require('./workspace-mcp-config.cjs');
 const { WorkspaceCommandRules } = require('./workspace-command-rules.cjs');
 const { WorkspaceTerminalHistory } = require('./workspace-terminal-history.cjs');
+const { WorkspaceArtifactOutbox } = require('./workspace-artifact-outbox.cjs');
 const fs = require('node:fs');
 const path = require('node:path');
 const { findCodex } = require('./cli-discovery.cjs');
@@ -24,8 +25,10 @@ const { EmbeddedBrowsers, prepareBrowserProcess, openBrowserWindow } = require('
 const browserProcess = process.argv.includes('--room-browser');
 let commandRules,commandRulesSaving=false,commandRulesReloading=false;
 let terminalHistory;
+let artifactOutbox;
 const artifactRelinks=new Set();
 const browserPrepared = browserProcess ? prepareBrowserProcess(app) : false;
+const primaryInstance = browserProcess || app.requestSingleInstanceLock();
 if (!browserProcess) protocol.registerSchemesAsPrivileged([{ scheme: 'room-media', privileges: { standard: true, secure: true, stream: true } }]);
 
 let window;
@@ -41,6 +44,15 @@ let orchestrator;
 let embeddedBrowsers;
 let workspaceRuntime;
 let workspaceWebhooks;
+let mainWindowReady=false,focusRequested=false;
+
+function focusMainWindow(){
+  if(closing||!mainWindowReady||!window||window.isDestroyed())return;
+  focusRequested=false;
+  if(window.isMinimized())window.restore();
+  window.show();window.focus();
+}
+if(!browserProcess&&primaryInstance)app.on('second-instance',()=>{if(closing)return;focusRequested=true;focusMainWindow();});
 
 function trusted(event) {
   if (closing) throw new Error('앱 종료 중에는 새 요청을 처리할 수 없습니다.');
@@ -75,7 +87,9 @@ function vaultScopeParams(params,vault){
 
 app.whenReady().then(async () => {
   if (browserProcess) { if(browserPrepared)openBrowserWindow(app, BrowserWindow);return; }
+  if(!primaryInstance){app.quit();return;}
   chatAttachments = new ChatAttachments(app);
+  artifactOutbox = new WorkspaceArtifactOutbox(app);
   const workspaceVault = new WorkspaceVault(app, safeStorage);
   const workspaceMcpConfig = new WorkspaceMcpConfig();
   ipcMain.handle('room:attachments', async (event, action, params = {}) => {
@@ -135,7 +149,7 @@ app.whenReady().then(async () => {
     throw new Error('허용되지 않은 브라우저 요청입니다.');
   });
   orchestrator = new TerminalOrchestrator({ app, terminals, registry: agentRegistry, backend, browsers: embeddedBrowsers });
-  workspaceRuntime = new WorkspaceRuntime({backend,resolveExecutable:()=>agentRegistry.terminal('codex')?.executable||findCodex(),home:app.getPath('home'),publish:event=>publishRoom('room:event',event),readAttachment:(id,options)=>chatAttachments.readForModel(id,options),browserWorkspace:packet=>embeddedBrowsers.workspace(packet),registerToolResult:result=>captureToolResult(result,chatAttachments),registerArtifact:(agent,files)=>registerProjectFiles(agent,files,{home:app.getPath('home'),attachments:chatAttachments,withStatus:true})});
+  workspaceRuntime = new WorkspaceRuntime({backend,resolveExecutable:()=>agentRegistry.terminal('codex')?.executable||findCodex(),home:app.getPath('home'),publish:event=>publishRoom('room:event',event),artifactOutbox,readAttachment:(id,options)=>chatAttachments.readForModel(id,options),browserWorkspace:packet=>embeddedBrowsers.workspace(packet),registerToolResult:result=>captureToolResult(result,chatAttachments),registerArtifact:(agent,files)=>registerProjectFiles(agent,files,{home:app.getPath('home'),attachments:chatAttachments,withStatus:true})});
   backend.on('event', event => {
     if(event.type==='workspace.execute'){workspaceRuntime.execute(event.message).catch(error=>publishRoom('room:event',{type:'workspace.error',message:error.message}));return;}
     if (event.type === 'run.updated' && ['completed', 'failed', 'stopped', 'blocked'].includes(event.run?.status)) embeddedBrowsers.closeRun(event.run.id).catch(error => console.error('내장 브라우저 종료 실패:', error.message));
@@ -146,6 +160,37 @@ app.whenReady().then(async () => {
   ipcMain.handle('room:request', async (event, method, params) => {
     trusted(event);
     validateMethod(method);
+    if(method==='workspace.artifact.outbox.list')return artifactOutbox.list();
+    if(method==='workspace.artifact.outbox.restore'||method==='workspace.artifact.outbox.discard'){
+      if(typeof params?.id!=='string'||!params.id||params.id.length>240||Object.keys(params).some(key=>!['id','allowUnverified'].includes(key))||params.allowUnverified!==undefined&&typeof params.allowUnverified!=='boolean')throw new Error('복구할 실행 기록과 확인 옵션을 확인해주세요.');
+      if(artifactRelinks.has(params.id)||[...workspaceRuntime.contexts.values()].some(context=>[...context.items.values()].some(item=>item.id===params.id)))throw new Error('현재 처리 중인 실행 기록입니다. 처리 종료 뒤 다시 시도해주세요.');
+      artifactRelinks.add(params.id);
+      try{
+        if(method.endsWith('.discard')){await artifactOutbox.complete(params.id);return {discarded:true};}
+        await starting;if(startupError)throw new Error(startupError);trusted(event);
+        const packet=await artifactOutbox.read(params.id);
+        if(params.allowUnverified){
+          const answer=await nativeDialog(event,parent=>dialog.showMessageBox(parent,{type:'warning',title:'최초 해시 없는 보관 연결',message:'최초 파일 내용을 대조할 수 없는 첨부도 연결할까요?',detail:'해시를 남기지 못한 파일과 이전 버전 기록은 현재 파일을 연결합니다. 최초 생성 내용과 같다고 보장하지 않습니다. 해시가 있는 파일의 불일치/검사 실패는 이 선택으로 우회하지 않습니다. 모델이나 외부 도구는 다시 실행하지 않습니다.',buttons:['취소','현재 파일 연결 허용'],defaultId:0,cancelId:0,noLink:true}));
+          if(answer.response!==1)return {canceled:true};trusted(event);
+        }
+        await backend.request('workspace.runtime.artifact.recovery.restore',{id:packet.id,conversationId:packet.conversationId,senderId:packet.senderId});
+        const references=packet.files.map(file=>({id:file.id,attachmentId:file.attachment.id}));
+        await backend.request('workspace.runtime.artifact.recovery.prepare',{id:packet.id,references});
+        const accepted=[];
+        for(let offset=0;offset<packet.files.length;offset+=16){
+          const batch=packet.files.slice(offset,offset+16),results=await Promise.allSettled(batch.map(async file=>{
+            const attachment=chatAttachments.get(file.attachment.id);
+            if(['id','path','name','kind','size','characters'].some(key=>attachment[key]!==file.attachment[key]))throw new Error('등록 첨부의 정보가 변경됐습니다.');
+            await artifactOutbox.verify(file,packet.fingerprints?.[file.id],params.allowUnverified===true);
+            await backend.request('workspace.runtime.artifact',{id:file.id,conversationId:packet.conversationId,senderId:packet.senderId,attachment});
+          }));
+          accepted.push(...batch.filter((_,index)=>results[index].status==='fulfilled').map(file=>file.id));
+        }
+        const result=await backend.request('workspace.runtime.artifact.recovery.ack',{id:packet.id,accepted});
+        if(!result.remaining)await artifactOutbox.complete(packet.id);
+        trusted(event);return {...result,attempted:packet.files.length};
+      }finally{artifactRelinks.delete(params.id);}
+    }
     if(method==='workspace.artifact.relink'){
       if(!params||Object.keys(params).some(key=>key!=='id')||typeof params.id!=='string'||!params.id||params.id.trim()!==params.id||params.id.length>240)throw new Error('다시 연결할 실행 기록을 선택해주세요.');
       if(artifactRelinks.has(params.id))throw new Error('이 실행 기록의 보관을 다시 연결하는 중입니다.');
@@ -155,17 +200,25 @@ app.whenReady().then(async () => {
       try{
         await starting;if(startupError)throw new Error(startupError);trusted(event);
         const source=await backend.request('workspace.runtime.artifact.recovery.get',{id:params.id});trusted(event);
+        let receipt;try{receipt=await artifactOutbox.read(params.id);}catch(error){if(error.code!=='ENOENT')throw error;}
+        if(receipt&&(receipt.conversationId!==source.conversationId||receipt.senderId!==source.senderId))throw new Error('독립 복구 기록과 원래 대화/작성자가 다릅니다.');
         if(active())throw new Error('해당 실행 기록을 현재 처리 중입니다. 완료 후 다시 연결해주세요.');
         const results=[];
-        for(let offset=0;offset<source.pending.length;offset+=100){
-          results.push(...await Promise.allSettled(source.pending.slice(offset,offset+100).map(async ref=>{
+        for(let offset=0;offset<source.pending.length;offset+=16){
+          results.push(...await Promise.allSettled(source.pending.slice(offset,offset+16).map(async ref=>{
             const attachment=chatAttachments.metadata(ref.attachmentId);
+            if(receipt){
+              const file=receipt.files.find(file=>file.id===ref.id&&file.attachment.id===ref.attachmentId);
+              if(!file||['id','path','name','kind','size','characters'].some(key=>attachment[key]!==file.attachment[key]))throw new Error('독립 복구 기록과 등록 첨부가 다릅니다.');
+              await artifactOutbox.verify(file,receipt.fingerprints?.[file.id]);
+            }
             return backend.request('workspace.runtime.artifact',{id:ref.id,conversationId:source.conversationId,senderId:source.senderId,attachment});
           })));
         }
         const accepted=source.pending.filter((_,index)=>results[index].status==='fulfilled').map(ref=>ref.id);
         const result=await backend.request('workspace.runtime.artifact.recovery.ack',{id:params.id,accepted});trusted(event);
-        if(results.some(result=>result.status==='rejected'))throw new Error('일부 보관 연결에 실패했습니다. 남은 항목은 실행 기록에 유지합니다. 원본 파일과 대화 권한을 확인해주세요.');
+        if(receipt&&!result.remaining)await artifactOutbox.complete(params.id);
+        if(results.some(result=>result.status==='rejected'))throw new Error('일부 보관 연결에 실패했습니다. 남은 항목은 실행 기록에 유지합니다. 파일 변경/해시·대화 권한을 확인하고, 해시 없는 기록은 산출물 보관 복구 화면에서 검토해주세요.');
         return result;
       }finally{artifactRelinks.delete(params.id);}
     }
@@ -184,7 +237,7 @@ app.whenReady().then(async () => {
       const {id,...data}=params;const result=await backend.request(method.replace('workspace.presentation.','workspace.runtime.presentation.'),{...data,attachmentId:id});trusted(event);return result;
     }
     if(method==='workspace.presentation.draft.get'||method==='workspace.presentation.draft.save'||method==='workspace.presentation.draft.list'){
-      if(!params||Object.keys(params).some(key=>!['id','revision','expectedRevision','edits','slideIndex','slideOrder','unsaved','cursor'].includes(key))||typeof params.id!=='string'||typeof params.revision!=='string'||!/^[a-f0-9]{64}$/.test(params.revision)||JSON.stringify(params).length>2000000)throw new Error('PPTX 초안의 원본과 한도를 확인해주세요.');
+      if(!params||Object.keys(params).some(key=>!['id','revision','expectedRevision','edits','slideIndex','slideOrder','deletedSlides','unsaved','cursor'].includes(key))||typeof params.id!=='string'||typeof params.revision!=='string'||!/^[a-f0-9]{64}$/.test(params.revision)||JSON.stringify(params).length>2000000)throw new Error('PPTX 초안의 원본과 한도를 확인해주세요.');
       const source=chatAttachments.metadata(params.id);if(!/\.pptx$/i.test(source.name))throw new Error('PPTX 첨부를 선택해주세요.');
       await starting;if(startupError)throw new Error(startupError);trusted(event);
       const {id,...data}=params;const result=await backend.request(method.replace('workspace.presentation.','workspace.runtime.presentation.'),{...data,attachmentId:id});trusted(event);return result;
@@ -447,7 +500,7 @@ app.whenReady().then(async () => {
     titleBarStyle: 'hidden', titleBarOverlay: { color: '#1B1917', symbolColor: '#EEE8DF', height: 38 },
     webPreferences: { preload: path.join(__dirname, '../preload/index.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true, backgroundThrottling: false } });
   installMediaProtocol(window.webContents.session.protocol, chatAttachments);
-  window.once('ready-to-show', () => window.show());
+  window.once('ready-to-show', () => {mainWindowReady=true;if(focusRequested)focusMainWindow();else window.show();});
   window.on('close', event => { if (!closing) { event.preventDefault(); app.quit(); } });
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   window.webContents.on('did-start-loading', () => { if (terminals.child) terminals.request('list').then(sessions => Promise.all(sessions.map(session => terminals.request('detach', { id: session.id })))).catch(() => {}); });

@@ -3,8 +3,8 @@
   async function api(method,params={}){
     const writes=['workspace.skill.save','workspace.skill.delete','workspace.skill.demonstration','workspace.skill.demonstration.delete','workspace.message.send'].includes(method);
     if(writes&&pendingWrite)throw new Error('현재 저장 작업이 끝난 뒤 다시 시도해주세요.');
-    if(writes){pendingWrite=true;content.inert=true;dialog.setAttribute('aria-busy','true');}
-    try{return await window.room.request(method,params);}finally{if(writes){pendingWrite=false;content.inert=false;dialog.setAttribute('aria-busy','false');}}
+    if(writes){pendingWrite=true;syncEditorBusy();}
+    try{return await window.room.request(method,params);}finally{if(writes){pendingWrite=false;syncEditorBusy();}}
   }
   function node(tag,className,text){const element=document.createElement(tag);element.className=className||'';if(text!==undefined)element.textContent=text;return element;}
   function button(text,action){const element=node('button','secondary-button',text);element.type='button';element.onclick=action;return element;}
@@ -19,13 +19,56 @@
   const actions=node('div','dialog-actions'),save=node('button','primary-button','저장');save.type='submit';actions.append(button('취소',cancelEditor),save);form.append(actions);
   let skills=[],profiles=[],chat=null,editing=null,version=0,demoMaterials=[],sourceVersion=0,sources=[],sourceLimit=50;
   const sourceRequests=new Map();
-  let pendingWrite=false,formBaseline='',demoBaseline='',captureEpoch=0,captureBusy=false,captureListVersion=0;
+  let pendingWrite=false,editorBusy=false,materialChoosing=false,formBaseline='',demoBaseline='',captureEpoch=0,captureBusy=false,captureListVersion=0;
+  function syncEditorBusy(){content.inert=pendingWrite||editorBusy;dialog.setAttribute('aria-busy',String(pendingWrite||editorBusy));}
+  function beginEditorAction(){if(pendingWrite||editorBusy)return false;editorBusy=true;syncEditorBusy();return true;}
+  function endEditorAction(){editorBusy=false;syncEditorBusy();}
+  const editorDrafts=new Map(),editorTimers=new Map(),editorStatus=node('p','field-help'),recovery=node('section','routine-row');editorStatus.setAttribute('role','status');
+  let editorEpoch=0;
+  function editorPayload(slot){
+    if(slot==='skill')return {name:name.value,description:description.value,instructions:instructions.value,variables:variables.value,agentIds:[...agents.querySelectorAll('input:checked')].map(input=>input.value),source:Object.fromEntries(['id','demonstrationId','updatedAt'].filter(key=>editing?.[key]!==undefined).map(key=>[key,editing[key]]))};
+    return {goal:demoGoal.value,steps:demoSteps.value,expected:demoExpected.value,variables:demoVariables.value,materials:demoMaterials.map(({id,name,kind})=>({id,name,kind}))};
+  }
+  async function draftState(slot){
+    if(!editorDrafts.has(slot)){
+      const state={revision:0,draft:null,chain:Promise.resolve(),error:'',ready:null};editorDrafts.set(slot,state);
+      state.ready=api('workspace.skill.editor.get',{slot}).then(result=>{state.revision=result.revision;state.draft=result.draft;return state;}).catch(reason=>{editorDrafts.delete(slot);throw reason;});
+    }
+    const state=editorDrafts.get(slot);await state.ready;return state;
+  }
+  function storeEditor(slot,payload){
+    clearTimeout(editorTimers.get(slot));editorTimers.delete(slot);
+    const task=draftState(slot).then(state=>{
+      const write=state.chain.then(async()=>{
+        if(state.error)throw new Error(state.error);
+        if(JSON.stringify(state.draft)===JSON.stringify(payload))return true;
+        const result=await api('workspace.skill.editor.save',{slot,expectedRevision:state.revision,draft:payload});state.revision=result.revision;state.draft=result.draft;editorStatus.textContent=payload?'편집 내용을 로컬 초안에 보관했습니다. 실제 스킬 저장·활성화는 별도입니다.':'보관한 편집 초안을 지웠습니다.';return true;
+      });
+      state.chain=write.catch(reason=>{state.error=reason.message;editorStatus.textContent='편집 초안 보관 실패: '+reason.message;});return write;
+    });
+    task.catch(reason=>{editorStatus.textContent='편집 초안 보관 실패: '+reason.message;});return task;
+  }
+  function preserveEditor(){const slot=!form.hidden?'skill':!demonstration.hidden?'demonstration':null;if(slot&&(dirty()||editorTimers.has(slot)))return storeEditor(slot,editorPayload(slot));return Promise.resolve(true);}
+  function scheduleEditor(){const slot=!form.hidden?'skill':!demonstration.hidden?'demonstration':null;if(!slot)return;clearTimeout(editorTimers.get(slot));const payload=editorPayload(slot);editorTimers.set(slot,setTimeout(()=>storeEditor(slot,payload),350));editorStatus.textContent='편집 내용을 보관하는 중…';}
+  async function retryEditor(){const slot=!form.hidden?'skill':!demonstration.hidden?'demonstration':null;if(!slot||!beginEditorAction())return;try{const state=await draftState(slot);await state.chain;const current=await api('workspace.skill.editor.get',{slot});if(current.revision!==state.revision&&!confirm('다른 창의 보관 초안이 변경됐습니다. 현재 화면의 편집으로 그 보관 초안을 교체할까요? 실제 스킬은 변경하지 않습니다.'))return;state.revision=current.revision;state.error='';await storeEditor(slot,editorPayload(slot));}catch(reason){error.textContent=reason.message;}finally{endEditorAction();}}
+  form.addEventListener('input',scheduleEditor);form.addEventListener('change',scheduleEditor);
+  async function beginEditor(slot){
+    const state=await draftState(slot);await state.chain;
+    if(state.error)throw new Error(state.error);
+    if(state.draft&&!confirm('이전에 보관한 '+(slot==='skill'?'스킬':'시연')+' 편집 초안이 있습니다. 새 편집으로 바꿀까요? 이전 내용을 유지하려면 취소한 뒤 편집 초안 복구를 선택하세요.'))return false;
+    if(state.draft)await storeEditor(slot,null);return true;
+  }
+  async function renderRecovery(){
+    recovery.replaceChildren(node('h3','','미저장 편집 복구'));
+    try{for(const slot of ['skill','demonstration']){const state=await draftState(slot);await state.chain;if(!state.draft)continue;const payload=state.draft,row=node('div','detail-actions');row.append(button((slot==='skill'?'스킬':'시연')+' 편집 복구',()=>restoreEditor(slot,payload)),button('보관 초안 삭제',async()=>{if(pendingWrite||!confirm('이 편집 초안만 삭제할까요? 저장한 스킬과 원본 시연 자료는 유지됩니다.'))return;try{await storeEditor(slot,null);await renderRecovery();}catch(reason){error.textContent=reason.message;}}));recovery.append(row);}if(recovery.children.length===1)recovery.append(node('p','field-help','보관된 미저장 편집이 없습니다.'));}
+    catch(reason){recovery.append(node('p','form-error','편집 초안을 확인하지 못했습니다. '+reason.message));}
+  }
   function formSnapshot(){return JSON.stringify([name.value,description.value,instructions.value,variables.value,[...agents.querySelectorAll('input:checked')].map(input=>input.value).sort()]);}
   function demoSnapshot(){return JSON.stringify([demoGoal.value,demoSteps.value,demoExpected.value,demoVariables.value,demoMaterials.map(item=>item.id)]);}
   function dirty(){return !form.hidden&&formSnapshot()!==formBaseline||!demonstration.hidden&&demoSnapshot()!==demoBaseline;}
-  function canLeave(){return !pendingWrite&&(!dialog.open||!dirty()||confirm('저장하지 않은 편집 내용을 버리고 이동할까요? 생성 당시 시연 초안은 별도로 보존됩니다.'));}
-  function requestClose(){if(canLeave())dialog.close();}
-  function cancelEditor(){if(!canLeave())return;form.hidden=demonstration.hidden=true;list.hidden=false;sourceVersion++;sourcePanel.replaceChildren();resetCapture();}
+  function canLeave(){if(pendingWrite||editorBusy)return false;if(dialog.open&&dirty()&&!confirm('편집 화면을 떠날까요? 자동 보관된 편집은 다시 복구할 수 있습니다. 보관 실패가 표시되면 현재 화면에서 내용을 먼저 복사해주세요.'))return false;return true;}
+  async function requestClose(){if(!canLeave()||!beginEditorAction())return;try{await preserveEditor();editorEpoch++;dialog.close();}catch(reason){error.textContent=reason.message;}finally{endEditorAction();}}
+  async function cancelEditor(){if(!canLeave()||!beginEditorAction())return;try{await preserveEditor();editorEpoch++;form.hidden=demonstration.hidden=true;list.hidden=false;sourceVersion++;sourcePanel.replaceChildren();resetCapture();await renderRecovery();}catch(reason){error.textContent=reason.message;}finally{endEditorAction();}}
   const sourcePanel=node('section','routine-row');sourcePanel.hidden=true;form.insertBefore(sourcePanel,agents);
   async function loadSource(skill){
     const current=++sourceVersion;sourcePanel.replaceChildren();sourcePanel.hidden=!skill?.demonstrationId;
@@ -53,7 +96,7 @@
   function demoField(label,maxLength,rows){const wrapper=node('label','',label),input=node('textarea');input.required=true;input.maxLength=maxLength;input.rows=rows;wrapper.append(input);demonstration.append(wrapper);return input;}
   const demoGoal=demoField('어떤 일을 수행했나요?',1000,2),demoSteps=demoField('수행한 행동 · 최대 30단계, 단계당 250자',8000,8),demoExpected=demoField('어떤 결과를 확인했나요?',1000,3);
   const demoVariables=demoField('입력 변수 · 선택 사항 · 한 줄에 영문이름=시연에서 사용한 값 · 최대 10개',2600,4);demoVariables.required=false;
-  const materialList=node('div','attachment-list'),materialButton=button('화면 이미지 선택 · 최대 4개',async()=>{materialButton.disabled=true;error.textContent='';try{const chosen=await window.room.attachments('choose');const files=[...new Map(demoMaterials.concat(chosen).map(item=>[item.id,item])).values()];if(files.length>4||files.some(item=>item.kind!=='image'))throw new Error('화면 자료는 이미지 파일 최대 4개를 선택해주세요.');demoMaterials=files;renderMaterials();}catch(reason){error.textContent=reason.message;}finally{materialButton.disabled=false;}});
+  const materialList=node('div','attachment-list'),materialButton=button('화면 이미지 선택 · 최대 4개',async()=>{if(materialChoosing||pendingWrite||editorBusy)return;const current=captureEpoch;materialChoosing=true;syncCapture();error.textContent='';try{const chosen=await window.room.attachments('choose');if(current!==captureEpoch||!dialog.open||demonstration.hidden)return;const files=[...new Map(demoMaterials.concat(chosen).map(item=>[item.id,item])).values()];if(files.length>4||files.some(item=>item.kind!=='image'))throw new Error('화면 자료는 이미지 파일 최대 4개를 선택해주세요.');demoMaterials=files;renderMaterials();}catch(reason){if(current===captureEpoch)error.textContent=reason.message;}finally{if(current===captureEpoch){materialChoosing=false;syncCapture();}}});
   function renderMaterials(){materialList.replaceChildren(...demoMaterials.map(item=>{const row=node('div','attachment-draft');row.append(node('span','',item.name),button('보기',async()=>{const current=captureEpoch;try{const preview=await window.room.attachments('preview',{id:item.id});if(current!==captureEpoch||!dialog.open||demonstration.hidden||!demoMaterials.some(file=>file.id===item.id))return;if(preview.image){captureImage.src=preview.image;captureImage.alt=item.name;captureImage.hidden=false;}}catch(reason){if(current===captureEpoch)error.textContent=reason.message;}}),button('제거',()=>{demoMaterials=demoMaterials.filter(file=>file.id!==item.id);captureImage.removeAttribute('src');captureImage.hidden=true;renderMaterials();}));return row;}));syncCapture();}
   demonstration.append(materialButton,materialList);
   const browserLabel=node('label','','화면을 가져올 내장 브라우저'),browserTarget=node('select'),captureImage=node('img','file-image'),captureStatus=node('p','field-help');browserLabel.append(browserTarget);captureImage.hidden=true;captureImage.alt='가져온 시연 화면';captureStatus.setAttribute('role','status');
@@ -72,13 +115,23 @@
     finally{if(current===captureEpoch){captureBusy=false;syncCapture();}}
   });
   const captureRefresh=button('브라우저 목록 새로고침',loadCaptureBrowsers);
-  function syncCapture(){captureButton.disabled=captureBusy||pendingWrite||demoMaterials.length>=4||!browserTarget.value;browserTarget.disabled=captureRefresh.disabled=captureBusy||pendingWrite;}
-  function resetCapture(){captureEpoch++;captureListVersion++;captureBusy=false;captureImage.removeAttribute('src');captureImage.hidden=true;captureStatus.textContent='';syncCapture();}
+  function syncCapture(){captureButton.disabled=captureBusy||materialChoosing||pendingWrite||demoMaterials.length>=4||!browserTarget.value;materialButton.disabled=materialChoosing||captureBusy||pendingWrite;browserTarget.disabled=captureRefresh.disabled=captureBusy||materialChoosing||pendingWrite;}
+  function resetCapture(){captureEpoch++;captureListVersion++;captureBusy=materialChoosing=false;captureImage.removeAttribute('src');captureImage.hidden=true;captureStatus.textContent='';syncCapture();}
   async function loadCaptureBrowsers(){const current=++captureListVersion,selected=browserTarget.value;try{const items=await window.room.browser('list');if(current!==captureListVersion||!dialog.open||demonstration.hidden)return;browserTarget.replaceChildren();const empty=node('option','','직접 조작 중인 브라우저를 선택하세요');empty.value='';browserTarget.append(empty);for(const item of items.filter(item=>item.userControl&&!item.exited)){const option=node('option','',item.name||item.workerId);option.value=JSON.stringify({runId:item.runId,workerId:item.workerId});browserTarget.append(option);}if([...browserTarget.options].some(option=>option.value===selected))browserTarget.value=selected;syncCapture();}catch(reason){if(current===captureListVersion)error.textContent=reason.message;}}
   browserTarget.onchange=syncCapture;
   demonstration.append(browserLabel,captureRefresh,button('브라우저 작업 공간 열기',()=>window.dispatchEvent(new Event('workspace:browser-open'))),node('p','field-help','선택한 작업 공간에서 마지막으로 사용한 페이지의 현재 보이는 영역을 가져옵니다. 직접 조작 상태에서만 가능하며 이미지는 로컬 첨부에 저장됩니다. 비밀번호·인증 정보가 보이지 않는지 먼저 확인하세요.'),captureButton,captureStatus,captureImage);syncCapture();
   const demoActions=node('div','dialog-actions'),demoCreate=node('button','primary-button','초안 검토');demoCreate.type='submit';demoActions.append(button('취소',cancelEditor),demoCreate);demonstration.append(demoActions);
-  demonstration.onsubmit=async event=>{event.preventDefault();demoCreate.disabled=true;error.textContent='';try{const variables=demoVariables.value.split(/\r?\n/).map(line=>line.trim()).filter(Boolean).map(line=>{const index=line.indexOf('=');if(index<1)throw new Error('변수는 영문이름=시연 값 형식으로 입력해주세요.');return {name:line.slice(0,index).trim(),example:line.slice(index+1).trim()};});const draft=await api('workspace.skill.demonstration',{goal:demoGoal.value,steps:demoSteps.value.split(/\r?\n/).map(value=>value.trim()).filter(Boolean),expected:demoExpected.value,variables,materials:demoMaterials.map(item=>item.id)});demonstration.hidden=true;edit(draft);load();}catch(reason){error.textContent=reason.message;}finally{demoCreate.disabled=false;}};
+  demonstration.onsubmit=async event=>{
+    event.preventDefault();if(captureBusy||materialChoosing){error.textContent='이미지 선택이나 화면 가져오기가 끝난 뒤 초안을 생성해주세요.';return;}if(!beginEditorAction())return;
+    demoCreate.disabled=true;error.textContent='';let draft;
+    try{
+      await preserveEditor();const variables=demoVariables.value.split(/\r?\n/).map(line=>line.trim()).filter(Boolean).map(line=>{const index=line.indexOf('=');if(index<1)throw new Error('변수는 영문이름=시연 값 형식으로 입력해주세요.');return {name:line.slice(0,index).trim(),example:line.slice(index+1).trim()};});
+      draft=await api('workspace.skill.demonstration',{goal:demoGoal.value,steps:demoSteps.value.split(/\r?\n/).map(value=>value.trim()).filter(Boolean),expected:demoExpected.value,variables,materials:demoMaterials.map(item=>item.id)});demonstration.hidden=true;list.hidden=false;resetCapture();
+      try{await storeEditor('demonstration',null);}catch(reason){error.textContent='생성 당시 시연은 저장했지만 편집 초안 정리는 확인하지 못했습니다. '+reason.message;}
+    }catch(reason){error.textContent=reason.message;}
+    finally{demoCreate.disabled=false;endEditorAction();}
+    if(draft){await edit(draft);load();}
+  };
   const select=node('select','skill-selector');select.id='message-skill';select.setAttribute('aria-label','대화에 사용할 스킬');select.title='스킬 선택 · /로 검색';document.querySelector('.composer-tools').append(select);
   const suggestions=node('div','skill-suggestions');suggestions.id='skill-suggestions';suggestions.setAttribute('role','group');suggestions.setAttribute('aria-label','스킬 추천');suggestions.hidden=true;$('message-input').before(suggestions);
   function available(){return chat&&$('composer').dataset.conversationId===chat.id?skills.filter(skill=>skill.enabledAgentIds.includes(chat.resultOwnerId)):[];}
@@ -89,7 +142,7 @@
   $('message-input').addEventListener('input',suggest);
   $('message-input').addEventListener('keydown',event=>{if(suggestions.hidden||event.isComposing)return;if(event.key==='Escape'){suggestions.hidden=true;return;}if(event.key==='ArrowDown'||event.key==='Enter'&&!event.shiftKey){event.preventDefault();event.stopImmediatePropagation();if(event.key==='Enter')suggestions.querySelector('button')?.click();else suggestions.querySelector('button')?.focus();}},true);
   window.addEventListener('workspace:conversation-selected',event=>{chat=event.detail;renderPicker();});
-  async function load(){const current=++version;try{const [items,snapshot,records]=await Promise.all([api('workspace.skill.list'),api('workspace.snapshot'),api('workspace.skill.demonstration.list')]);if(current!==version)return;skills=items;profiles=snapshot.agents;sources=records;chat=snapshot.conversations.find(item=>item.id===$('composer').dataset.conversationId)||null;render();renderSources();renderPicker();}catch(reason){error.textContent=reason.message;}}
+  async function load(){const current=++version;try{const [items,snapshot,records]=await Promise.all([api('workspace.skill.list'),api('workspace.snapshot'),api('workspace.skill.demonstration.list')]);if(current!==version)return;skills=items;profiles=snapshot.agents;sources=records;chat=snapshot.conversations.find(item=>item.id===$('composer').dataset.conversationId)||null;render();renderSources();renderPicker();await renderRecovery();}catch(reason){error.textContent=reason.message;}}
   function renderSources(){
     const pending=sources.filter(source=>!source.linked);if(!pending.length)return;
     list.append(node('h3','','보존한 시연 초안'),node('p','field-help','생성 당시 초안과 원본 자료입니다. 저장하지 않은 편집 내용은 포함하지 않습니다.'));
@@ -102,15 +155,41 @@
     if(pending.length>sourceLimit)list.append(button('시연 초안 더 보기',()=>{sourceLimit+=50;render();renderSources();}));
   }
   async function act(element,operation){element.disabled=true;error.textContent='';try{await operation();await load();}catch(reason){error.textContent=reason.message;}finally{element.disabled=false;}}
-  function render(){list.replaceChildren();for(const skill of skills){const row=node('section','routine-row');row.append(node('h3','',skill.name),node('p','detail-path',skill.description||'설명 없음'),node('p','muted','사용 중 · '+(skill.enabledAgentIds.map(id=>profiles.find(agent=>agent.id===id)?.name||'에이전트').join(', ')||'없음')));const controls=node('div','detail-actions'),remove=button('삭제',()=>act(remove,()=>{if(confirm('스킬을 삭제할까요? 연결된 루틴의 예약도 꺼집니다. 전송한 메시지 기록은 유지됩니다.'))return api('workspace.skill.delete',{id:skill.id});}));controls.append(button('편집',()=>edit(skill)),remove);if(available().some(item=>item.id===skill.id))controls.append(button('대화에서 사용',()=>{dialog.close();choose(skill);}));row.append(controls);list.append(row);}if(!skills.length)list.append(node('p','detail-path','잘 끝낸 작업의 절차를 저장하세요. 사용할 에이전트를 켜고, 대화에서 / 또는 스킬 선택으로 호출할 수 있습니다.'));}
-  function edit(skill){if(!canLeave())return;editing=skill;error.textContent='';name.value=skill?.name||'';description.value=skill?.description||'';instructions.value=skill?.instructions||'사용 조건:\n필요한 입력과 접근:\n작업 순서:\n결과 검증:\n반환 형식:\n승인이 필요한 행동:\n실패하거나 자료가 없을 때:';variables.value=(skill?.inputVariables||[]).join('\n');agents.replaceChildren(node('legend','','사용할 에이전트'));for(const agent of profiles){const label=node('label','check-row'),input=node('input');input.type='checkbox';input.value=agent.id;input.checked=skill?.enabledAgentIds?.includes(agent.id)||false;label.append(input,document.createTextNode(agent.name));agents.append(label);}form.hidden=false;demonstration.hidden=true;list.hidden=true;formBaseline=formSnapshot();name.focus();loadSource(skill);}
-  form.onsubmit=async event=>{event.preventDefault();save.disabled=true;error.textContent='';try{await api('workspace.skill.save',{id:editing?.id,name:name.value,description:description.value,instructions:instructions.value,inputVariables:variables.value.split(/\r?\n/).map(value=>value.trim()).filter(Boolean),enabledAgentIds:[...agents.querySelectorAll('input:checked')].map(input=>input.value),demonstrationId:editing?.demonstrationId});form.hidden=true;list.hidden=false;await load();}catch(reason){error.textContent=reason.message;}finally{save.disabled=false;}};
-  toolbar.append(button('새 스킬',()=>edit(null)),button('시연 기록에서 만들기',()=>{if(!canLeave())return;resetCapture();form.hidden=true;list.hidden=true;demonstration.hidden=false;demoBaseline=demoSnapshot();error.textContent='';loadCaptureBrowsers();demoGoal.focus();}),button('새로고침',load));content.append(heading,toolbar,list,form,demonstration,error);dialog.append(content);document.body.append(dialog);
+  function render(){list.replaceChildren(recovery);for(const skill of skills){const row=node('section','routine-row');row.append(node('h3','',skill.name),node('p','detail-path',skill.description||'설명 없음'),node('p','muted','사용 중 · '+(skill.enabledAgentIds.map(id=>profiles.find(agent=>agent.id===id)?.name||'에이전트').join(', ')||'없음')));const controls=node('div','detail-actions'),remove=button('삭제',()=>act(remove,()=>{if(confirm('스킬을 삭제할까요? 연결된 루틴의 예약도 꺼집니다. 전송한 메시지 기록은 유지됩니다.'))return api('workspace.skill.delete',{id:skill.id});}));controls.append(button('편집',()=>edit(skill)),remove);if(available().some(item=>item.id===skill.id))controls.append(button('대화에서 사용',()=>{dialog.close();choose(skill);}));row.append(controls);list.append(row);}if(!skills.length)list.append(node('p','detail-path','잘 끝낸 작업의 절차를 저장하세요. 사용할 에이전트를 켜고, 대화에서 / 또는 스킬 선택으로 호출할 수 있습니다.'));}
+  async function edit(skill,restored=null){
+    if(!canLeave()||!beginEditorAction())return;const epoch=++editorEpoch;
+    try{await preserveEditor();if(!restored&&!await beginEditor('skill'))return;if(epoch!==editorEpoch)return;
+      editing=skill;error.textContent='';name.value=restored?.name??skill?.name??'';description.value=restored?.description??skill?.description??'';instructions.value=restored?.instructions??skill?.instructions??'';
+      if(!restored&&!skill?.instructions)instructions.value='사용 조건:\n필요한 입력과 접근:\n작업 순서:\n결과 검증:\n반환 형식:\n승인이 필요한 행동:\n실패하거나 자료가 없을 때:';
+      variables.value=restored?.variables??(skill?.inputVariables||[]).join('\n');const selected=restored?.agentIds??skill?.enabledAgentIds??[];
+      agents.replaceChildren(node('legend','','사용할 에이전트'));const choices=new Map(profiles.map(agent=>[agent.id,agent]));for(const id of selected)if(!choices.has(id))choices.set(id,{id,name:'현재 목록에 없는 에이전트 · '+id});
+      for(const agent of choices.values()){const label=node('label','check-row'),input=node('input');input.type='checkbox';input.value=agent.id;input.checked=selected.includes(agent.id);label.append(input,document.createTextNode(agent.name));agents.append(label);}
+      form.hidden=false;demonstration.hidden=true;list.hidden=true;formBaseline=restored?'':formSnapshot();name.focus();loadSource(skill);
+      return true;
+    }catch(reason){error.textContent=reason.message;}finally{endEditorAction();if(!form.hidden)name.focus();}
+  }
+  async function restoreEditor(slot,payload){
+    if(pendingWrite)return;
+    if(slot==='skill'){
+      const original=payload.source.id?skills.find(item=>item.id===payload.source.id):null;
+      const unchanged=original&&original.updatedAt===payload.source.updatedAt;
+      if(original&&!unchanged&&!confirm('원본 스킬이 편집 보관 이후 변경됐습니다. 기존 스킬을 덮어쓰지 않고 새 스킬 초안으로 복구할까요?'))return;
+      const source=unchanged?original:payload.source.demonstrationId?{demonstrationId:payload.source.demonstrationId}:null;
+      if(await edit(source,payload)){editorStatus.textContent=unchanged?'미저장 편집을 복구했습니다. 저장 버튼을 눌러야 실제 스킬에 반영됩니다.':'미저장 내용을 새 스킬 초안으로 복구했습니다. 기존 스킬은 유지됩니다.';}
+    }else{
+      if(!canLeave()||!beginEditorAction())return;try{await preserveEditor();resetCapture();form.hidden=true;list.hidden=true;demonstration.hidden=false;demoGoal.value=payload.goal;demoSteps.value=payload.steps;demoExpected.value=payload.expected;demoVariables.value=payload.variables;demoMaterials=payload.materials.map(item=>({...item}));demoBaseline='';renderMaterials();loadCaptureBrowsers();editorStatus.textContent='미저장 시연 편집을 복구했습니다. 초안 검토는 별도로 진행하세요.';}catch(reason){error.textContent=reason.message;}finally{endEditorAction();if(!demonstration.hidden)demoGoal.focus();}
+    }
+  }
+  form.onsubmit=async event=>{event.preventDefault();if(!beginEditorAction())return;save.disabled=true;error.textContent='';try{await preserveEditor();await api('workspace.skill.save',{id:editing?.id,expectedUpdatedAt:editing?.updatedAt,name:name.value,description:description.value,instructions:instructions.value,inputVariables:variables.value.split(/\r?\n/).map(value=>value.trim()).filter(Boolean),enabledAgentIds:[...agents.querySelectorAll('input:checked')].map(input=>input.value),demonstrationId:editing?.demonstrationId});form.hidden=true;list.hidden=false;try{await storeEditor('skill',null);}catch(reason){error.textContent='스킬은 저장했지만 편집 초안 정리는 확인하지 못했습니다. '+reason.message;}await load();await renderRecovery();}catch(reason){error.textContent=reason.message;}finally{save.disabled=false;endEditorAction();}};
+  async function startDemonstration(){if(!canLeave()||!beginEditorAction())return;const epoch=++editorEpoch;try{await preserveEditor();if(!await beginEditor('demonstration')||epoch!==editorEpoch)return;resetCapture();form.hidden=true;list.hidden=true;demonstration.hidden=false;demoGoal.value=demoSteps.value=demoExpected.value=demoVariables.value='';demoMaterials=[];renderMaterials();demoBaseline=demoSnapshot();error.textContent='';loadCaptureBrowsers();}catch(reason){error.textContent=reason.message;}finally{endEditorAction();if(!demonstration.hidden)demoGoal.focus();}}
+  demonstration.addEventListener('input',scheduleEditor);demonstration.addEventListener('change',scheduleEditor);
+  new MutationObserver(()=>{if(dialog.open&&!demonstration.hidden)scheduleEditor();}).observe(materialList,{childList:true});
+  toolbar.append(button('새 스킬',()=>edit(null)),button('시연 기록에서 만들기',startDemonstration),button('편집 보관 재시도',retryEditor),button('새로고침',load));content.append(heading,toolbar,editorStatus,list,form,demonstration,error);dialog.append(content);document.body.append(dialog);
   $('skills-open').onclick=()=>{dialog.showModal();form.hidden=true;demonstration.hidden=true;list.hidden=false;error.textContent='';load();};
-  dialog.addEventListener('close',()=>{sourceVersion++;sourcePanel.replaceChildren();resetCapture();});
+  dialog.addEventListener('close',()=>{preserveEditor();editorEpoch++;sourceVersion++;sourcePanel.replaceChildren();resetCapture();});
   dialog.addEventListener('cancel',event=>{event.preventDefault();requestClose();});
-  window.addEventListener('workspace:demonstration-recorded',event=>{const steps=event.detail?.steps;if(!Array.isArray(steps)||!steps.length||steps.length>30||steps.some(step=>typeof step!=='string'||step.length>250)||!canLeave())return;if(!dialog.open)dialog.showModal();resetCapture();form.hidden=true;list.hidden=true;demonstration.hidden=false;demoSteps.value=steps.join('\n');demoBaseline='';error.textContent='';event.detail.accepted=true;demoSteps.focus();});
-  window.addEventListener('beforeunload',event=>{if(dialog.open&&(pendingWrite||dirty())){event.preventDefault();event.returnValue='';}});
+  window.addEventListener('workspace:demonstration-recorded',event=>{const steps=event.detail?.steps,state=editorDrafts.get('demonstration');if(!state||state.draft||state.error||editorTimers.has('demonstration')||dialog.open&&dirty()||!Array.isArray(steps)||!steps.length||steps.length>30||steps.some(step=>typeof step!=='string'||step.length>250)||!canLeave())return;if(!dialog.open)dialog.showModal();resetCapture();form.hidden=true;list.hidden=true;demonstration.hidden=false;demoGoal.value=demoExpected.value=demoVariables.value='';demoMaterials=[];renderMaterials();demoSteps.value=steps.join('\n');demoBaseline='';error.textContent='';event.detail.accepted=true;scheduleEditor();demoSteps.focus();});
+  window.addEventListener('beforeunload',event=>{if(dialog.open&&(pendingWrite||editorBusy||dirty())){event.preventDefault();event.returnValue='';}});
   window.room.subscribe(event=>{if(['workspace.skill.deleted','workspace.skill.demonstration.deleted'].includes(event.type)||event.type==='workspace.updated'&&['skill','agent'].includes(event.kind))load();});
   load();
 })();

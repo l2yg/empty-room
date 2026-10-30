@@ -78,8 +78,8 @@ class WorkspacePresentationProposals:
             draft = WorkspacePresentationDrafts(self.workspace).read(params)["draft"]
             if not draft or draft["draftRevision"] != params.get("expectedRevision"):
                 raise ValueError("PPTX 편집 초안이 변경됐습니다. 검토 내용을 다시 확인해주세요.")
-            actual = {(edit["slideIndex"], edit["textIndex"]): edit["text"] for edit in draft["edits"]}
-            if any(actual.get((item["edits"][index]["slideIndex"], item["edits"][index]["textIndex"])) != item["edits"][index]["text"] for index in selected):
+            actual = {(edit.get("target", "slide"), edit["slideIndex"], edit["textIndex"]): edit["text"] for edit in draft["edits"]}
+            if any(actual.get((item["edits"][index].get("target", "slide"), item["edits"][index]["slideIndex"], item["edits"][index]["textIndex"])) != item["edits"][index]["text"] for index in selected):
                 raise ValueError("제안 텍스트가 초안에 보관되지 않았습니다. 원본은 변경하지 않았습니다.")
         item.update(status=status, resolvedAt=time.time(), selectedIndexes=selected)
         with self.workspace.db:

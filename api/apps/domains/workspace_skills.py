@@ -23,6 +23,8 @@ class WorkspaceSkills:
             if previous:
                 return previous
         item = w.get("skill", params["id"]) if params.get("id") else {"id": create_id or uuid.uuid4().hex, "createdAt": time.time()}
+        if params.get("id") and "expectedUpdatedAt" in params and (type(params["expectedUpdatedAt"]) not in {int, float} or params["expectedUpdatedAt"] != item.get("updatedAt")):
+            raise ValueError("다른 편집에서 원본 스킬이 변경됐습니다. 현재 편집 초안은 유지합니다. 목록을 다시 열어 확인해주세요.")
         name = w.text(params.get("name", item.get("name")), "스킬 이름", 80)
         if any(character in name for character in "/\r\n"):
             raise ValueError("스킬 이름에는 / 또는 줄바꿈을 넣을 수 없습니다.")
@@ -49,6 +51,14 @@ class WorkspaceSkills:
         else:
             item.pop("lastProposalId", None)
         with w.db:
+            if not w.db.in_transaction:
+                w.db.execute("BEGIN IMMEDIATE")
+            if params.get("id"):
+                current = w.get("skill", params["id"])
+                if "expectedUpdatedAt" in params and current.get("updatedAt") != params["expectedUpdatedAt"]:
+                    raise ValueError("저장 중 원본 스킬이 변경됐습니다. 현재 편집 초안은 유지합니다.")
+            if any(skill["id"] != item["id"] and skill["name"].casefold() == name.casefold() for skill in w.all("skill")):
+                raise ValueError("저장 중 같은 이름의 스킬이 추가됐습니다. 다른 이름으로 저장해주세요.")
             w.put("skill", item)
         w.publish("skill", item)
         return item
@@ -113,6 +123,8 @@ class WorkspaceSkills:
         w.get("skill_demonstration", identity)
         if any(item.get("demonstrationId") == identity for item in w.all("skill")):
             raise ValueError("스킬에 연결된 시연 자료는 삭제할 수 없습니다. 스킬을 삭제한 뒤 정리하세요.")
+        if w.db.execute("SELECT 1 FROM workspace_objects WHERE kind='skill_editor' AND id='skill' AND json_extract(data,'$.draft.source.demonstrationId')=?", (identity,)).fetchone():
+            raise ValueError("미저장 스킬 편집 초안에 연결된 시연 자료입니다. 편집을 저장하거나 보관 초안을 정리한 뒤 삭제하세요.")
         if any(item.get("demonstrationId") == identity and item.get("status") in {"queued", "accepted", "running", "waiting"} for item in w.all("message")) or any(item.get("status") == "pending" and item.get("payload", {}).get("demonstrationId") == identity for item in w.all("proposal")):
             raise ValueError("진행 중인 정리 요청 또는 검토 대기 초안에 연결된 시연 자료입니다. 요청을 마치거나 초안을 정리한 뒤 삭제하세요.")
         with w.db:

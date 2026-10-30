@@ -13,7 +13,8 @@ from pathlib import Path
 from apps.domains.workspace_xlsx_archive import parse_xml, xml_bytes, REL, XML
 from apps.domains.workspace_presentation_layout import text_layout
 from apps.domains.workspace_presentation_drafts import WorkspacePresentationDrafts
-from apps.domains.workspace_presentation_notes import read_notes
+from apps.domains.workspace_presentation_notes import read_notes, editable_notes
+from apps.domains.workspace_presentation_removal import remove_slides, clean_show_range
 
 
 P = "http://schemas.openxmlformats.org/presentationml/2006/main"
@@ -154,6 +155,12 @@ class WorkspacePresentations:
                     root, _, nodes, fields = WorkspacePresentations.fields(source.read(slides[selected - 1]))
                     layout = text_layout(source, root, nodes, slides[selected - 1])
                     notes = read_notes(source, slides[selected - 1])
+                    if notes.get("available"):
+                        try:
+                            notes["fields"] = editable_notes(source, slides[selected - 1])[4]
+                            notes["message"] = "기존 노트 텍스트 구간을 편집할 수 있습니다. 노트 마스터·서식·이미지는 표시하지 않습니다."
+                        except Exception:
+                            notes["editUnavailable"] = True
                     result = {"revision": revision, "slideIndex": selected, "slideCount": len(slides), "fields": fields, "readOnlyReason": reason, "layout": layout, "notes": notes}
                     if cache is not None:
                         serialized = json.dumps(result, ensure_ascii=False)
@@ -167,26 +174,38 @@ class WorkspacePresentations:
                 WorkspacePresentationDrafts.validate_order(order)
                 if order and len(order) != len(slides):
                     raise ValueError("슬라이드 순서와 원본 슬라이드 수가 다릅니다.")
+                deleted = params.get("deletedSlides", [])
+                WorkspacePresentationDrafts.validate_deleted(deleted)
+                if any(index > len(slides) for index in deleted) or len(deleted) >= len(slides):
+                    raise ValueError("삭제할 슬라이드가 범위를 벗어났거나 남는 슬라이드가 없습니다.")
                 edits = params.get("edits")
                 if not isinstance(edits, list) or len(edits) > 1000:
                     raise ValueError("누적 텍스트 편집은 최대 1,000구간입니다.")
+                WorkspacePresentationDrafts.validate(edits, 1)
                 groups, seen, length = {}, set(), 0
                 for item in edits:
-                    if not isinstance(item, dict) or set(item) != {"slideIndex", "textIndex", "text"} or type(item["slideIndex"]) is not int or not 1 <= item["slideIndex"] <= len(slides) or type(item["textIndex"]) is not int or not 0 <= item["textIndex"] < 200 or not isinstance(item["text"], str) or len(item["text"]) > 10000 or any(ord(char) < 32 and char not in "\t\r\n" for char in item["text"]):
+                    if not 1 <= item["slideIndex"] <= len(slides):
                         raise ValueError("편집할 슬라이드·텍스트 위치·문자 형식을 확인해주세요.")
-                    key = (item["slideIndex"], item["textIndex"])
+                    key = (item.get("target", "slide"), item["slideIndex"], item["textIndex"])
                     if any(0xD800 <= ord(char) <= 0xDFFF or ord(char) in {0xFFFE, 0xFFFF} for char in item["text"]):
                         raise ValueError("XML에 저장할 수 없는 문자가 포함되어 있습니다. 현재 편집과 원본은 유지합니다.")
                     length += len(item["text"])
                     if key in seen or length > 200000:
                         raise ValueError("누적 텍스트의 중복 위치 또는 200,000자 한도를 확인해주세요.")
                     seen.add(key)
-                    groups.setdefault(item["slideIndex"], []).append(item)
+                    groups.setdefault((item.get("target", "slide"), item["slideIndex"]), []).append(item)
                 replacements = {}
                 reviewed = []
-                for slide_index, changes in groups.items():
+                edited_parts = set()
+                for (target_kind, slide_index), changes in groups.items():
                     filename = slides[slide_index - 1]
-                    root, namespaces, nodes, fields = WorkspacePresentations.fields(source.read(filename))
+                    if target_kind == "notes":
+                        filename, root, namespaces, nodes, fields = editable_notes(source, filename)
+                    else:
+                        root, namespaces, nodes, fields = WorkspacePresentations.fields(source.read(filename))
+                    if filename in edited_parts:
+                        raise ValueError("여러 슬라이드가 같은 노트 파일을 공유합니다. 중복 편집하지 않습니다.")
+                    edited_parts.add(filename)
                     for item in changes:
                         index = item["textIndex"]
                         if index >= len(nodes) or fields[index]["readOnly"]:
@@ -198,9 +217,6 @@ class WorkspacePresentations:
                         raise ValueError("편집 후 한 슬라이드의 텍스트가 200,000자를 넘습니다.")
                     if action == "export":
                         replacements[filename] = xml_bytes(root, namespaces)
-                if action == "review":
-                    WorkspacePresentations.snapshot(params["path"], revision)
-                    return {"revision": revision, "edits": reviewed, "slideOrder": order}
                 if order and order != list(range(1, len(slides) + 1)):
                     presentation, namespaces = parse_xml(source.read("ppt/presentation.xml"))
                     slide_list = presentation.find("{" + P + "}sldIdLst")
@@ -212,12 +228,23 @@ class WorkspacePresentations:
                     for index in order:
                         slide_list.append(entries[index - 1])
                     replacements["ppt/presentation.xml"] = xml_bytes(presentation, namespaces)
+                skipped = remove_slides(source, slides, deleted, replacements) if deleted else set()
+                if order and not deleted and order != list(range(1, len(slides) + 1)):
+                    original, _ = parse_xml(source.read("ppt/presentation.xml"))
+                    clean_show_range(source, original, presentation, [], replacements)
+                if action == "review":
+                    WorkspacePresentations.snapshot(params["path"], revision)
+                    return {"revision": revision, "edits": reviewed, "slideOrder": order, "deletedSlides": deleted}
+                for filename in skipped:
+                    replacements.pop(filename, None)
                 if any(len(value) > 16 * 1024 * 1024 for value in replacements.values()) or sum(len(replacements.get(entry.filename, b"")) if entry.filename in replacements else entry.file_size for entry in source.infolist()) > 64 * 1024 * 1024:
                     raise ValueError("PPTX 사본의 XML/압축 해제 크기 한도를 넘었습니다.")
                 output = io.BytesIO()
                 with zipfile.ZipFile(output, "w") as target:
                     target.comment = source.comment
                     for entry in source.infolist():
+                        if entry.filename in skipped:
+                            continue
                         target.writestr(entry, replacements[entry.filename] if entry.filename in replacements else source.read(entry.filename))
                 result = output.getvalue()
                 if len(result) > 20 * 1024 * 1024:
