@@ -31,8 +31,10 @@ class WorkspacePresentationDrafts:
             raise ValueError("슬라이드 번호와 초안 편집 한도를 확인해주세요.")
         seen, size = set(), 0
         for item in edits:
-            if not isinstance(item, dict) or set(item) not in ({"slideIndex", "textIndex", "text"}, {"slideIndex", "textIndex", "text", "target"}) or not isinstance(item.get("target", "slide"), str) or item.get("target", "slide") not in {"slide", "notes"} or type(item["slideIndex"]) is not int or not 1 <= item["slideIndex"] <= 200 or type(item["textIndex"]) is not int or not 0 <= item["textIndex"] < 200 or not isinstance(item["text"], str) or len(item["text"]) > 10000:
+            if not isinstance(item, dict) or not {"slideIndex", "textIndex", "text"} <= set(item) or set(item) - {"slideIndex", "textIndex", "text", "target", "removeParagraph"} or not isinstance(item.get("target", "slide"), str) or item.get("target", "slide") not in {"slide", "notes"} or type(item["slideIndex"]) is not int or not 1 <= item["slideIndex"] <= 200 or type(item["textIndex"]) is not int or not 0 <= item["textIndex"] < 200 or not isinstance(item["text"], str) or len(item["text"]) > 10000:
                 raise ValueError("PPTX 초안의 텍스트 구간을 확인해주세요.")
+            if "removeParagraph" in item and (item["removeParagraph"] is not True or item.get("target") != "notes" or item["text"] != ""):
+                raise ValueError("문단 삭제는 노트의 원본 문단 시작 구간과 빈 텍스트로 지정해주세요.")
             if any(ord(char) < 32 and char not in "\t\r\n" or 0xD800 <= ord(char) <= 0xDFFF or ord(char) in {0xFFFE, 0xFFFF} for char in item["text"]):
                 raise ValueError("XML에 보관할 수 없는 초안 문자입니다.")
             key = (item.get("target", "slide"), item["slideIndex"], item["textIndex"])
@@ -56,20 +58,31 @@ class WorkspacePresentationDrafts:
     def save(self, params):
         identity = self.key(params)
         expected = params.get("expectedRevision")
-        if type(expected) is not int or expected < 0 or type(params.get("unsaved")) is not bool:
+        if type(expected) is not int or not 0 <= expected < 9007199254740991 or type(params.get("unsaved")) is not bool:
             raise ValueError("PPTX 초안 저장 버전을 확인해주세요.")
+        request_id = params.get("requestId")
+        if request_id is not None and (not isinstance(request_id, str) or not re.fullmatch("[a-f0-9]{32}", request_id)):
+            raise ValueError("PPTX 초안 저장 요청 ID를 확인해주세요.")
         self.validate(params.get("edits"), params.get("slideIndex"))
         self.validate_order(params.get("slideOrder", []))
         self.validate_deleted(params.get("deletedSlides", []), params.get("slideIndex"))
+        payload = {"expectedRevision": expected, "edits": params["edits"], "slideIndex": params["slideIndex"], "slideOrder": params.get("slideOrder", []), "deletedSlides": params.get("deletedSlides", []), "unsaved": params["unsaved"]}
+        digest = hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True, allow_nan=False, separators=(",", ":")).encode("utf-8")).hexdigest() if request_id is not None else None
         w = self.workspace
         with w.db:
             if not w.db.in_transaction:
                 w.db.execute("BEGIN IMMEDIATE")
             row = w.db.execute("SELECT data FROM workspace_objects WHERE kind='presentation_draft' AND id=?", (identity,)).fetchone()
             current = json.loads(row[0]) if row else None
+            if request_id is not None and current and current.get("lastSaveId") == request_id:
+                if current.get("lastSaveDigest") != digest:
+                    raise ValueError("같은 PPTX 초안 저장 요청의 내용을 바꿀 수 없습니다.")
+                return {"draftRevision": current["draftRevision"]}
             if (current["draftRevision"] if current else 0) != expected:
                 raise ValueError("다른 미리보기에서 PPTX 초안이 변경됐습니다. 현재 편집과 기존 초안은 유지합니다.")
             item = {"id": identity, "attachmentId": params["attachmentId"], "baseRevision": params["revision"], "draftRevision": expected + 1, "edits": params["edits"], "slideIndex": params["slideIndex"], "slideOrder": params.get("slideOrder", []), "deletedSlides": params.get("deletedSlides", []), "unsaved": params["unsaved"], "updatedAt": time.time()}
+            if request_id is not None:
+                item.update(lastSaveId=request_id, lastSaveDigest=digest)
             w.put("presentation_draft", item)
         return {"draftRevision": item["draftRevision"]}
 

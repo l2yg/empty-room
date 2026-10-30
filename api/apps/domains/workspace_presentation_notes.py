@@ -88,6 +88,7 @@ def editable_notes(source, slide_filename, create_indexes=None):
             properties.tag = "{" + A + "}rPr"
             run.append(properties)
         text = ET.SubElement(run, "{" + A + "}t")
+        parents[text], parents[run] = run, paragraph
         fields.append({"index": index, "text": "", "label": label, "readOnly": False, "emptyParagraph": True})
         nodes.append(text)
         if create_indexes is not None and index in create_indexes:
@@ -128,10 +129,23 @@ def editable_notes(source, slide_filename, create_indexes=None):
                     properties.tag = "{" + A + "}rPr"
                     run.append(properties)
             text = ET.SubElement(run, "{" + A + "}t")
+            parents[text], parents[run], parents[paragraph] = run, paragraph, append_body
             fields.append({"index": index, "text": "", "label": "추가 노트 문단", "readOnly": False, "newParagraph": True})
             nodes.append(text)
             if index in create_indexes:
                 append_body.append(paragraph)
+    paragraphs = {}
+    for field, node in zip(fields, nodes):
+        paragraph = parents.get(parents.get(node))
+        if paragraph is not None and paragraph.tag == "{" + A + "}p":
+            paragraphs.setdefault(paragraph, []).append(field)
+    for paragraph, members in paragraphs.items():
+        owner = parents.get(paragraph)
+        editable = owner is not None and owner.tag == "{" + P + "}txBody" and all(not field["readOnly"] and not field.get("newParagraph") for field in members)
+        editable = editable and all(child.tag in {"{" + A + "}pPr", "{" + A + "}r", "{" + A + "}br", "{" + A + "}endParaRPr"} for child in paragraph)
+        editable = editable and all(all(child.tag in {"{" + A + "}rPr", "{" + A + "}t"} for child in run) for run in paragraph.findall("{" + A + "}r"))
+        for field in members:
+            field.update(paragraphStart=members[0]["index"], paragraphEditable=bool(editable))
     if len(nodes) > 200 or sum(len(node.text or "") for node in nodes) > 200000 or any(len(node.text or "") > 10000 for node in nodes):
         raise ValueError("발표자 노트의 텍스트 편집 한도를 넘었습니다.")
     return filename, root, namespaces, nodes, fields

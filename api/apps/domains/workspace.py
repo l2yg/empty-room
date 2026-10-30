@@ -93,6 +93,18 @@ class AgentWorkspace:
     def snapshot(self):
         return {"agents": self.all("agent"), "conversations": self.all("conversation")}
 
+    def runtime_source(self, params):
+        identity = params.get("sourceMessageId")
+        if identity is None:
+            return None
+        source = self.get("message", self.text(identity, "출발 메시지 ID", 240))
+        conversation = self.get("conversation", params.get("conversationId"))
+        agent = self.active_agent(params.get("agentId"))
+        root = self.get("message", params.get("rootId"))
+        if conversation["archived"] or agent["id"] not in conversation["members"] or not agent["canCommunicate"] or root["conversationId"] != conversation["id"] or root["senderId"] != "user" or root.get("cancelledAt") or root["status"] == "interrupted" or source["conversationId"] != conversation["id"] or (source.get("rootId") or source["id"]) != root["id"] or agent["id"] not in source.get("targets", []) or source.get("cancelledAt") or source["status"] == "interrupted" or source.get("deliveries", {}).get(agent["id"], {}).get("status") not in {"accepted", "running", "waiting"}:
+            raise ValueError("진행 중인 현재 담당 작업과 같은 원래 사용자 요청에서만 제안할 수 있습니다.")
+        return source["id"]
+
     async def call(self, method, params):
         if method == "workspace.runtime.tool.files.save":
             return WorkspaceToolFiles(self).save(params)
@@ -696,6 +708,8 @@ class AgentWorkspace:
         sender, target = params.get("senderId"), params.get("targetId")
         if conversation["archived"] or sender not in conversation["members"] or target not in conversation["members"] or sender == target:
             raise ValueError("현재 대화의 다른 참여자에게만 인계할 수 있습니다.")
+        self.active_agent(sender)
+        self.active_agent(target)
         root = self.get("message", params.get("rootId"))
         if root.get("cancelledAt") or root["status"] == "interrupted":
             raise ValueError("중단한 요청에는 새 작업을 인계할 수 없습니다.")
@@ -703,6 +717,12 @@ class AgentWorkspace:
             raise ValueError("사용자 요청에 연결된 인계가 아닙니다.")
         operation_id = self.text(params.get("operationId"), "인계 ID", 200)
         body = self.text(params.get("body"), "인계 메시지")
+        source_id = params.get("sourceMessageId")
+        completed_source = params.get("completedSource", False)
+        if type(completed_source) is not bool or completed_source and source_id is None:
+            raise ValueError("결과 반환의 출발 작업을 확인해주세요.")
+        if source_id is not None:
+            source_id = self.text(source_id, "인계 출발 메시지 ID", 240)
         operation = "handoff:v2:" + hashlib.sha256(json.dumps([conversation["id"], sender, root["id"], operation_id], ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
         previous = self.db.execute("SELECT message_id FROM workspace_operations WHERE id=?", (operation,)).fetchone()
         if not previous:
@@ -714,15 +734,38 @@ class AgentWorkspace:
             item = self.get("message", previous[0])
             if item.get("conversationId") != conversation["id"] or item.get("senderId") != sender or item.get("rootId") != root["id"] or item.get("targets") != [target] or item.get("body") != body:
                 raise ValueError("같은 인계 ID로 대상이나 내용을 바꿀 수 없습니다. 기존 기록은 유지합니다.")
+            if item.get("sourceMessageId") is not None and (item["sourceMessageId"] != source_id or item.get("completedSource", False) != completed_source):
+                raise ValueError("같은 인계 ID의 출발 작업을 바꿀 수 없습니다.")
             return item, False
+        semantic_operation = None
+        if source_id is not None:
+            source = self.get("message", source_id)
+            state = source.get("deliveries", {}).get(sender, {}).get("status")
+            allowed = {"completed"} if completed_source else {"accepted", "running", "waiting"}
+            if source["conversationId"] != conversation["id"] or (source.get("rootId") or source["id"]) != root["id"] or sender not in source.get("targets", []) or source.get("cancelledAt") or source.get("status") == "interrupted" or state not in allowed:
+                raise ValueError("현재 담당 작업에서만 같은 사용자 요청의 후속 인계를 만들 수 있습니다.")
+            if completed_source and target != conversation["resultOwnerId"]:
+                raise ValueError("완료한 담당 작업의 결과는 현재 결과 책임자에게만 반환할 수 있습니다.")
+            semantic_operation = "handoff:source:v1:" + hashlib.sha256(json.dumps([conversation["id"], sender, root["id"], source_id, completed_source, target, body], ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
+            same = self.db.execute("SELECT message_id FROM workspace_operations WHERE id=?", (semantic_operation,)).fetchone()
+            if same:
+                item = self.get("message", same[0])
+                if item.get("conversationId") != conversation["id"] or item.get("senderId") != sender or item.get("rootId") != root["id"] or item.get("sourceMessageId") != source_id or item.get("completedSource", False) != completed_source or item.get("targets") != [target] or item.get("body") != body:
+                    raise ValueError("기존 인계와 출발 작업 연결을 확인할 수 없습니다. 기존 기록은 유지합니다.")
+                self.db.execute("INSERT INTO workspace_operations VALUES(?,?)", (operation, item["id"]))
+                return item, False
         count = self.db.execute("SELECT COUNT(*) FROM workspace_objects WHERE kind='message' AND json_extract(data,'$.conversationId')=? AND json_extract(data,'$.rootId')=? AND json_extract(data,'$.senderId')!='user'", (conversation["id"], root["id"])).fetchone()[0]
         if count >= 24:
             raise ValueError("사용자 요청당 24회 인계 한도에 도달했습니다. 결과를 정리하세요.")
         item = {"id": uuid.uuid4().hex, "conversationId": conversation["id"], "senderId": sender,
                 "body": body, "targets": [target], "rootId": root["id"],
                 "kind": "handoff", "status": "queued", "reactions": {}, "createdAt": time.time()}
+        if source_id is not None:
+            item.update(sourceMessageId=source_id, completedSource=completed_source)
         self.put("message", item)
         self.db.execute("INSERT INTO workspace_operations VALUES(?,?)", (operation, item["id"]))
+        if semantic_operation is not None:
+            self.db.execute("INSERT INTO workspace_operations VALUES(?,?)", (semantic_operation, item["id"]))
         return item, True
 
     def agent_save(self, params):

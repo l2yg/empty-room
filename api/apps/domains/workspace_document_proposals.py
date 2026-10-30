@@ -24,17 +24,21 @@ class WorkspaceDocumentProposals:
         if not agent["canCommunicate"] or root["conversationId"] != conversation["id"] or root["senderId"] != "user" or root.get("cancelledAt") or root["status"] == "interrupted":
             raise ValueError("사용자와 소통하는 현재 요청의 에이전트만 문서 초안을 제안할 수 있습니다.")
         args = params["arguments"]
+        source_id = w.runtime_source(params)
         if set(args) - {"action", "id", "title", "body", "expectedRevision"}:
             raise ValueError("문서 초안의 제목·본문·대상 버전만 지정해주세요.")
         operation = w.text(params.get("operationId"), "초안 요청 ID", 200)
         identity = hashlib.sha256(json.dumps([conversation["id"], agent["id"], root["id"], operation]).encode()).hexdigest()[:32]
         fingerprint = hashlib.sha256(json.dumps(args, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-        previous = next((item for item in w.all("document_proposal") if item["id"] == identity), None)
+        row = w.db.execute("SELECT data FROM workspace_objects WHERE kind='document_proposal' AND id=?", (identity,)).fetchone()
+        previous = json.loads(row[0]) if row else None
         if previous:
+            if previous.get("sourceMessageId") is not None and previous["sourceMessageId"] != source_id:
+                raise ValueError("같은 문서 초안 요청의 출발 작업을 변경할 수 없습니다.")
             if previous["fingerprint"] != fingerprint:
                 raise ValueError("동일 초안 요청 ID에 다른 내용을 사용할 수 없습니다.")
             return self.summary(previous)
-        if len(self.list()) >= 100:
+        if w.db.execute("SELECT COUNT(*) FROM workspace_objects WHERE kind='document_proposal' AND json_extract(data,'$.status')='pending'").fetchone()[0] >= 100:
             raise ValueError("검토 대기 문서 초안을 먼저 정리해주세요. 최대 100개입니다.")
         title = w.text(args.get("title"), "문서 이름", 200)
         body = args.get("body")
@@ -53,6 +57,19 @@ class WorkspaceDocumentProposals:
         if target:
             item.update(targetId=target["id"], expectedRevision=target["revision"], before=target)
         with w.db:
+            if not w.db.in_transaction:
+                w.db.execute("BEGIN IMMEDIATE")
+            row = w.db.execute("SELECT data FROM workspace_objects WHERE kind='document_proposal' AND id=?", (identity,)).fetchone()
+            if row:
+                existing = json.loads(row[0])
+                if existing["fingerprint"] != fingerprint or existing.get("sourceMessageId") is not None and existing["sourceMessageId"] != source_id:
+                    raise ValueError("같은 문서 초안 요청의 내용이나 출발 작업을 변경할 수 없습니다.")
+                return self.summary(existing)
+            if w.db.execute("SELECT COUNT(*) FROM workspace_objects WHERE kind='document_proposal' AND json_extract(data,'$.status')='pending'").fetchone()[0] >= 100:
+                raise ValueError("검토 대기 문서 초안을 먼저 정리해주세요. 최대 100개입니다.")
+            if source_id is not None:
+                w.runtime_source(params)
+                item["sourceMessageId"] = source_id
             w.put("document_proposal", item)
         w.publish("document_proposal", self.summary(item))
         return {**self.summary(item), "notice": "검토 대기 초안입니다. 사용자 승인 전에는 문서를 저장하지 않습니다."}

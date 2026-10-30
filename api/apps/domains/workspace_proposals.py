@@ -1,4 +1,5 @@
 import hashlib
+import json
 import math
 import time
 from .workspace_routines import next_monthly, monthly_schedule, next_weekly, weekly_schedule
@@ -11,10 +12,16 @@ class WorkspaceProposals:
 
     def reconcile(self, item):
         if item["status"] == "pending":
-            target = next((target for target in self.workspace.all(item["kind"]) if target["id"] == item.get("targetId", item["id"]) and (not item.get("targetId") or target.get("lastProposalId") == item["id"])), None)
-            if target:
-                item.update(status="accepted", resultId=target["id"], resolvedAt=time.time(), appliedPayload={key: target[key] for key in item["payload"] if key in target}, enabled=target.get("enabled", item["agentId"] in target.get("enabledAgentIds", [])))
-                with self.workspace.db:
+            with self.workspace.db:
+                if not self.workspace.db.in_transaction:
+                    self.workspace.db.execute("BEGIN IMMEDIATE")
+                item = self.workspace.get("proposal", item["id"])
+                if item["status"] != "pending":
+                    return item
+                row = self.workspace.db.execute("SELECT data FROM workspace_objects WHERE kind=? AND id=?", (item["kind"], item.get("targetId", item["id"]))).fetchone()
+                target = json.loads(row[0]) if row else None
+                if target and (not item.get("targetId") or target.get("lastProposalId") == item["id"]):
+                    item.update(status="accepted", resultId=target["id"], resolvedAt=time.time(), appliedPayload={key: target[key] for key in item["payload"] if key in target}, enabled=target.get("enabled", item["agentId"] in target.get("enabledAgentIds", [])))
                     self.workspace.put("proposal", item)
         return item
 
@@ -29,9 +36,16 @@ class WorkspaceProposals:
         if conversation["archived"] or agent["id"] not in conversation["members"] or not agent["canCommunicate"] or root["conversationId"] != conversation["id"] or root["senderId"] != "user" or root.get("cancelledAt") or root["status"] == "interrupted":
             raise ValueError("사용자와 소통하는 현재 대화의 에이전트만 초안을 제안할 수 있습니다.")
         operation = w.text(params.get("operationId"), "초안 요청 ID", 200)
+        source_id = w.runtime_source(params)
+        fingerprint = hashlib.sha256(json.dumps({"kind": params.get("kind"), "payload": params.get("payload")}, sort_keys=True, ensure_ascii=False, allow_nan=False).encode("utf-8")).hexdigest()
         identity = hashlib.sha256((conversation["id"] + ":" + agent["id"] + ":" + root["id"] + ":" + operation).encode()).hexdigest()[:32]
-        previous = next((item for item in w.all("proposal") if item["id"] == identity), None)
+        row = w.db.execute("SELECT data FROM workspace_objects WHERE kind='proposal' AND id=?", (identity,)).fetchone()
+        previous = json.loads(row[0]) if row else None
         if previous:
+            if previous.get("fingerprint") is not None and previous["fingerprint"] != fingerprint:
+                raise ValueError("같은 초안 요청 ID의 종류나 내용을 변경할 수 없습니다.")
+            if previous.get("sourceMessageId") is not None and previous["sourceMessageId"] != source_id:
+                raise ValueError("같은 초안 요청의 출발 작업을 변경할 수 없습니다.")
             return self.reconcile(previous)
         if sum(item["status"] == "pending" for item in self.list()) >= 100:
             raise ValueError("검토 대기 초안이 많습니다. 기존 초안을 정리해주세요.")
@@ -82,9 +96,23 @@ class WorkspaceProposals:
         item = {"id": identity, "kind": kind, "conversationId": conversation["id"], "agentId": agent["id"],
                 "rootId": root["id"], "payload": payload, "status": "pending", "createdAt": time.time()}
         item["action"] = action
+        item["fingerprint"] = fingerprint
         if target:
             item.update(targetId=target["id"], before=target)
         with w.db:
+            if not w.db.in_transaction:
+                w.db.execute("BEGIN IMMEDIATE")
+            row = w.db.execute("SELECT data FROM workspace_objects WHERE kind='proposal' AND id=?", (identity,)).fetchone()
+            if row:
+                existing = json.loads(row[0])
+                if existing.get("fingerprint") is not None and existing["fingerprint"] != fingerprint or existing.get("sourceMessageId") is not None and existing["sourceMessageId"] != source_id:
+                    raise ValueError("같은 초안 요청의 내용이나 출발 작업을 변경할 수 없습니다.")
+                return existing
+            if w.db.execute("SELECT COUNT(*) FROM workspace_objects WHERE kind='proposal' AND json_extract(data,'$.status')='pending'").fetchone()[0] >= 100:
+                raise ValueError("검토 대기 초안이 많습니다. 기존 초안을 정리해주세요.")
+            if source_id is not None:
+                w.runtime_source(params)
+                item["sourceMessageId"] = source_id
             w.put("proposal", item)
         w.publish("proposal", item)
         return item

@@ -179,7 +179,7 @@ class WorkspacePresentations:
                                 notes["message"] = "여러 슬라이드가 같은 노트를 공유합니다. 사본 저장 시 이 슬라이드의 노트를 분리하며 다른 슬라이드의 노트는 유지합니다."
                             else:
                                 notes["fields"] = note_fields
-                                notes["message"] = "기존 노트 텍스트와 빈 문단에 입력할 수 있습니다. 노트 파일 생성·마스터·서식·이미지는 지원하지 않습니다."
+                                notes["message"] = "기존 노트 텍스트와 빈 문단을 편집하고 문단을 추가·삭제할 수 있습니다. 마스터·서식·이미지 편집은 지원하지 않습니다."
                         except Exception:
                             notes["editUnavailable"] = True
                             notes["message"] = "노트 편집 위치나 전체 슬라이드의 노트 소유 관계를 확인하지 못했습니다. 기존 노트는 읽기 전용으로 표시합니다."
@@ -228,7 +228,9 @@ class WorkspacePresentations:
                     if target_kind == "notes":
                         original_slide = filename
                         creating = notes_part(source, original_slide, required=False) is None
-                        filename, root, namespaces, nodes, fields = editable_notes(source, filename, {item["textIndex"] for item in changes if item["text"]})
+                        if creating and any(item.get("removeParagraph") for item in changes):
+                            raise ValueError("원본 노트가 없는 슬라이드에서는 문단 삭제를 지정할 수 없습니다.")
+                        filename, root, namespaces, nodes, fields = editable_notes(source, filename, {item["textIndex"] for item in changes if item["text"] or item.get("removeParagraph")})
                         if not creating and note_owners.get(filename) != [slide_index]:
                             if slide_index not in note_owners.get(filename, []):
                                 raise ValueError("노트와 원본 슬라이드의 연결을 확인할 수 없습니다.")
@@ -247,6 +249,31 @@ class WorkspacePresentations:
                     output_count = sum(node in parents for node in nodes)
                     text_length = sum(len(node.text or "") for node in nodes)
                     for item in changes:
+                        if not item.get("removeParagraph"):
+                            continue
+                        index = item["textIndex"]
+                        if index >= len(fields) or not fields[index].get("paragraphEditable") or fields[index].get("paragraphStart") != index:
+                            raise ValueError("삭제할 원본 노트 문단의 시작 위치와 편집 가능 여부를 확인해주세요.")
+                        members = [field for field in fields if field.get("paragraphStart") == index]
+                        if any(other is not item and other["textIndex"] in {field["index"] for field in members} for other in changes):
+                            raise ValueError("같은 노트 문단을 삭제하면서 텍스트를 변경할 수 없습니다.")
+                        paragraph = parents.get(parents.get(nodes[index]))
+                        owner = parents.get(paragraph)
+                        if owner is None or paragraph not in list(owner):
+                            raise ValueError("삭제할 노트 문단의 원본 구조를 확인할 수 없습니다.")
+                        before = "".join((element.text or "") if element.tag == "{" + A + "}t" else "\n" if element.tag == "{" + A + "}br" else "" for element in paragraph.iter())
+                        reviewed.append({**item, "before": before, "label": fields[index]["label"]})
+                        text_length -= sum(len(nodes[field["index"]].text or "") for field in members)
+                        output_count -= sum(nodes[field["index"]] in parents for field in members)
+                        if len(owner.findall("{" + A + "}p")) == 1:
+                            for child in list(paragraph):
+                                if child.tag not in {"{" + A + "}pPr", "{" + A + "}endParaRPr"}:
+                                    paragraph.remove(child)
+                        else:
+                            owner.remove(paragraph)
+                    for item in changes:
+                        if item.get("removeParagraph"):
+                            continue
                         index = item["textIndex"]
                         if index >= len(nodes) or fields[index]["readOnly"]:
                             raise ValueError("자동 필드/미확인 텍스트 구간은 편집하지 않습니다.")

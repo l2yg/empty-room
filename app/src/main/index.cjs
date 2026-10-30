@@ -324,7 +324,7 @@ app.whenReady().then(async () => {
       const {id,...data}=params;const result=await backend.request(method.replace('workspace.presentation.','workspace.runtime.presentation.'),{...data,attachmentId:id});trusted(event);return result;
     }
     if(method==='workspace.presentation.draft.get'||method==='workspace.presentation.draft.save'||method==='workspace.presentation.draft.list'){
-      if(!params||Object.keys(params).some(key=>!['id','revision','expectedRevision','edits','slideIndex','slideOrder','deletedSlides','unsaved','cursor'].includes(key))||typeof params.id!=='string'||typeof params.revision!=='string'||!/^[a-f0-9]{64}$/.test(params.revision)||JSON.stringify(params).length>2000000)throw new Error('PPTX 초안의 원본과 한도를 확인해주세요.');
+      if(!params||Object.keys(params).some(key=>!['id','revision','expectedRevision','edits','slideIndex','slideOrder','deletedSlides','unsaved','cursor','requestId'].includes(key))||typeof params.id!=='string'||typeof params.revision!=='string'||!/^[a-f0-9]{64}$/.test(params.revision)||JSON.stringify(params).length>2000000)throw new Error('PPTX 초안의 원본과 한도를 확인해주세요.');
       const source=chatAttachments.metadata(params.id);if(!/\.pptx$/i.test(source.name))throw new Error('PPTX 첨부를 선택해주세요.');
       await starting;if(startupError)throw new Error(startupError);trusted(event);
       const {id,...data}=params;const result=await backend.request(method.replace('workspace.presentation.','workspace.runtime.presentation.'),{...data,attachmentId:id});trusted(event);return result;

@@ -4,7 +4,7 @@
     const root=node('section','table-editor'),toolbar=node('div','detail-actions'),label=node('label','','슬라이드'),select=node('select'),status=node('p','field-help'),error=node('p','form-error'),body=node('div','document-editor');
     status.setAttribute('role','status');error.setAttribute('role','alert');label.append(select);toolbar.append(label);root.append(node('p','field-help','텍스트 보기 · 실제 배치는 저장한 사본에서 확인하세요. 같은 문장도 문자 서식을 보존하기 위해 여러 구간으로 나뉩니다. 텍스트 양을 바꾸면 줄바꿈이나 배치를 확인해주세요.'),toolbar,status,error,body);
     let busy=false,revision=null,loaded=null,patches=new Map(),slideOrder=[],deletedSlides=[],savedSignature='{"edits":[],"slideOrder":[],"deletedSlides":[]}',fields=[];
-    let draftRevision=0,draftReady=false,draftError='',draftTimer=null,draftChain=Promise.resolve(),persisted='';
+    let draftRevision=0,draftReady=false,draftError='',draftTimer=null,draftChain=Promise.resolve(),persisted='',pendingSave=null;
     const notesView=node('details'),notesBody=node('div','document-editor');notesView.hidden=true;notesView.append(node('summary','','발표자 노트'),notesBody);root.append(notesView);let noteFields=[],addParagraph=null;const paragraphCounts=new Map();
     function renderNotes(){
       notesView.hidden=false;notesBody.replaceChildren();noteFields=[];addParagraph=null;const notes=loaded.notes;
@@ -14,7 +14,15 @@
         notesBody.append(node('p','field-help',notes.createdInCopy?'원본에는 노트가 없습니다. 입력한 노트는 초안에 보관하고 PPTX 사본 저장 시 새 파일로 만듭니다. 입력을 비우면 생성하지 않습니다. 기본 노트 배치이며 원본 슬라이드는 유지합니다.':'기존 노트의 텍스트 구간과 빈 문단을 편집합니다. 전체 입력 위치는 최대 200개이며 이를 넘는 빈 문단은 표시하지 않습니다. 사본 저장과 초안 보관에 함께 포함됩니다. 서식 변경은 지원하지 않습니다.'));
         const shown=[...notes.fields],start=notes.appendIndex;
         if(Number.isInteger(start)){const edits=[...patches.values()].filter(item=>item.target==='notes'&&item.slideIndex===loaded.slideIndex&&item.textIndex>=start),end=Math.min(200,Math.max(start,paragraphCounts.get(loaded.slideIndex)||start,...edits.map(item=>item.textIndex+1)));for(let index=start;index<end;index++)shown.push({index,text:'',label:'추가 노트 문단',readOnly:false,newParagraph:true});addParagraph=node('button','secondary-button','노트 문단 추가');addParagraph.type='button';addParagraph.disabled=end>=200;addParagraph.onclick=()=>{if(busy||!draftReady||loaded.readOnlyReason||end>=200)return;paragraphCounts.set(loaded.slideIndex,end+1);renderNotes();sync();noteFields.at(-1)?.input.focus();};notesBody.append(node('p','field-help','내용을 입력한 추가 문단만 초안과 사본에 포함합니다. 기존 구간 번호를 유지하며 마지막 노트 본문에 추가합니다.'),addParagraph);}
-        for(const field of shown){const label=node('label','document-editor',field.label+' · 노트 텍스트 '+(field.index+1)+(field.emptyParagraph?' · 빈 문단':'')+(field.readOnly?' · 자동 필드/읽기 전용':'')),input=node('textarea');input.rows=3;input.maxLength=10000;input.value=patches.get(key(loaded.slideIndex,field.index,'notes'))?.text??field.text;input.oninput=()=>editText(input,field,'notes');label.append(input);notesBody.append(label);noteFields.push({input,field});}
+        for(const field of shown){
+          const removal=patches.get(key(loaded.slideIndex,field.paragraphStart,'notes'))?.removeParagraph;
+          if(removal&&field.index!==field.paragraphStart)continue;
+          const group=node('div','document-editor');
+          if(removal)group.append(node('p','field-help','이 노트 문단을 사본에서 삭제합니다. 복원하면 원본 문단으로 돌아갑니다.'));
+          else{const label=node('label','document-editor',field.label+' · 노트 텍스트 '+(field.index+1)+(field.emptyParagraph?' · 빈 문단':'')+(field.readOnly?' · 자동 필드/읽기 전용':'')),input=node('textarea');input.rows=3;input.maxLength=10000;input.value=patches.get(key(loaded.slideIndex,field.index,'notes'))?.text??field.text;input.oninput=()=>editText(input,field,'notes');label.append(input);group.append(label);noteFields.push({input,field});}
+          if(field.paragraphEditable&&field.index===field.paragraphStart&&!notes.createdInCopy){const remove=node('button','secondary-button',removal?'원본 문단 복원':'문단 삭제');remove.type='button';remove.disabled=busy||!draftReady||!!loaded.readOnlyReason;remove.onclick=()=>{if(busy||!draftReady||loaded.readOnlyReason)return;const updated=new Map(patches);for(const member of notes.fields.filter(item=>item.paragraphStart===field.index))updated.delete(key(loaded.slideIndex,member.index,'notes'));if(!removal)updated.set(key(loaded.slideIndex,field.index,'notes'),{slideIndex:loaded.slideIndex,textIndex:field.index,target:'notes',text:'',removeParagraph:true});if(updated.size>1000){error.textContent='누적 편집은 최대 1,000구간입니다.';return;}patches=updated;renderNotes();sync();scheduleDraft();};group.append(remove);}
+          notesBody.append(group);
+        }
         if(!notes.fields.length)notesBody.append(node('p','field-help','편집할 기존 노트 텍스트 구간이 없습니다.'));
         return;
       }
@@ -38,7 +46,12 @@
     }
     const key=(slide,index,target='slide')=>(target==='notes'?'notes:':'')+slide+':'+index;
     const signature=()=>JSON.stringify({edits:[...patches.values()].sort((a,b)=>a.slideIndex-b.slideIndex||(a.target||'slide').localeCompare(b.target||'slide')||a.textIndex-b.textIndex),slideOrder,deletedSlides:[...deletedSlides].sort((a,b)=>a-b)});
-    const editLabel=edit=>(edit.target==='notes'?'노트 텍스트 ':'텍스트 ')+(edit.textIndex+1);
+    const editLabel=edit=>(edit.removeParagraph?'노트 문단 삭제 · 시작 구간 ':edit.target==='notes'?'노트 텍스트 ':'텍스트 ')+(edit.textIndex+1);
+    const copyEdit=edit=>({slideIndex:edit.slideIndex,textIndex:edit.textIndex,text:edit.text,...(edit.target?{target:edit.target}:{}),...(edit.removeParagraph?{removeParagraph:true}:{})});
+    async function checkNoteConflicts(updated){
+      const edits=[...updated.values()].filter(edit=>edit.target==='notes'),slides=new Set(edits.filter(edit=>edit.removeParagraph).map(edit=>edit.slideIndex));
+      for(const slideIndex of slides){const value=slideIndex===loaded.slideIndex?loaded:await window.room.request('workspace.presentation.read',{id,revision,slideIndex});const noteFields=value.notes?.fields||[];for(const removal of edits.filter(edit=>edit.slideIndex===slideIndex&&edit.removeParagraph)){const first=noteFields.find(field=>field.index===removal.textIndex);if(!first?.paragraphEditable||first.paragraphStart!==removal.textIndex)throw new Error('노트 문단 삭제 위치를 확인할 수 없습니다. 현재 초안은 유지합니다.');const members=new Set(noteFields.filter(field=>field.paragraphStart===first.index).map(field=>field.index));if(edits.some(edit=>edit!==removal&&edit.slideIndex===slideIndex&&members.has(edit.textIndex)))throw new Error('삭제할 노트 문단에 다른 텍스트 편집이 있습니다. 문단을 복원하거나 해당 편집을 되돌린 뒤 적용하세요.');}}
+    }
     function editText(input,field,target='slide'){
       const identity=key(loaded.slideIndex,field.index,target),previous=patches.get(identity)?.text??field.text,updated=new Map(patches);
       if(input.value===field.text)updated.delete(identity);else updated.set(identity,{slideIndex:loaded.slideIndex,textIndex:field.index,text:input.value,...(target==='notes'?{target}:{})});
@@ -89,7 +102,8 @@
       try{
         if(source.revision!==revision)throw new Error('가져온 초안의 원본 버전이 다릅니다. 다시 선택해주세요.');
         const updated=new Map(patches);let replaced=0;
-        for(const edit of source.edits){const identity=key(edit.slideIndex,edit.textIndex,edit.target),current=updated.get(identity);if(current&&current.text!==edit.text)replaced++;updated.set(identity,{slideIndex:edit.slideIndex,textIndex:edit.textIndex,text:edit.text,...(edit.target?{target:edit.target}:{})});}
+        for(const edit of source.edits){const identity=key(edit.slideIndex,edit.textIndex,edit.target),current=updated.get(identity);if(current&&(current.text!==edit.text||!!current.removeParagraph!==!!edit.removeParagraph))replaced++;updated.set(identity,copyEdit(edit));}
+        await checkNoteConflicts(updated);
         if(updated.size>1000||[...updated.values()].reduce((sum,item)=>sum+item.text.length,0)>200000)throw new Error('가져온 내용을 합치면 편집 한도를 넘습니다. 현재 편집은 유지합니다.');
         const orderChanged=source.slideOrder?.length&&JSON.stringify(source.slideOrder)!==JSON.stringify(fullOrder()),removed=source.deletedSlides??[],deletionChanged=JSON.stringify(removed)!==JSON.stringify(deletedSlides);
         if((replaced||orderChanged||deletionChanged)&&!confirm('현재 초안의 '+replaced+'구간을 대체합니다.'+(orderChanged?' 슬라이드 순서도 가져온 순서로 바꿉니다.':'')+(deletionChanged?' 삭제 목록도 교체합니다.':'')+' 적용할까요? 원본은 유지합니다.'))return;
@@ -127,7 +141,8 @@
           if(!draftReady||loaded.readOnlyReason)throw new Error('현재 초안 보관 상태와 원본의 읽기 전용 여부를 확인해주세요.');
           if(selectedIndexes.some(index=>deletedSlides.includes(item.edits[index].slideIndex)))throw new Error('삭제한 슬라이드의 제안입니다. 해당 슬라이드를 복원한 뒤 적용해주세요.');
           const updated=new Map(patches);
-          for(const index of selectedIndexes){const edit=item.edits[index],identity=key(edit.slideIndex,edit.textIndex,edit.target),current=updated.get(identity);if(current&&current.text!==edit.before&&current.text!==edit.text)throw new Error('슬라이드 '+edit.slideIndex+'의 '+editLabel(edit)+'에 다른 사용자 편집이 있습니다. 현재 편집을 유지합니다.');updated.set(identity,{slideIndex:edit.slideIndex,textIndex:edit.textIndex,text:edit.text,...(edit.target?{target:edit.target}:{})});}
+          for(const index of selectedIndexes){const edit=item.edits[index],identity=key(edit.slideIndex,edit.textIndex,edit.target),current=updated.get(identity);if(current&&(!!current.removeParagraph!==!!edit.removeParagraph||current.text!==edit.before&&current.text!==edit.text))throw new Error('슬라이드 '+edit.slideIndex+'의 '+editLabel(edit)+'에 다른 사용자 편집이 있습니다. 현재 편집을 유지합니다.');updated.set(identity,copyEdit(edit));}
+          await checkNoteConflicts(updated);
           if(updated.size>1000||[...updated.values()].reduce((sum,edit)=>sum+edit.text.length,0)>200000)throw new Error('제안을 합치면 누적 편집 한도를 넘습니다. 현재 편집을 유지합니다.');
           patches=updated;render();if(!await flushDraft())throw new Error('제안을 현재 편집에 반영했지만 보관하지 못했습니다. 제안은 대기로 유지합니다. '+draftError);
         }
@@ -172,9 +187,16 @@
       if(!loaded||!draftReady)return false;
       const snapshot=draftSnapshot(),stamp=JSON.stringify(snapshot);
       const task=draftChain.then(async()=>{
-        if(stamp===persisted)return true;
-        try{const result=await window.room.request('workspace.presentation.draft.save',{id,revision,expectedRevision:draftRevision,...snapshot});draftRevision=result.draftRevision;persisted=stamp;draftError='';return true;}
-        catch(reason){draftError=reason.message||'초안을 보관하지 못했습니다.';return false;}
+        if(stamp===persisted&&!pendingSave)return true;
+        try{
+          if(pendingSave&&pendingSave.stamp!==stamp){const receipt=await window.room.request('workspace.presentation.draft.save',pendingSave.packet);draftRevision=receipt.draftRevision;pendingSave=null;}
+          if(!pendingSave)pendingSave={stamp,packet:{id,revision,expectedRevision:draftRevision,...snapshot,requestId:crypto.randomUUID().replaceAll('-','')}};
+          let result;
+          try{result=await window.room.request('workspace.presentation.draft.save',pendingSave.packet);}
+          catch(reason){if(!/시간.*초과|timeout|timed out/i.test(reason.message||''))throw reason;pendingSave.uncertain=true;try{result=await window.room.request('workspace.presentation.draft.save',pendingSave.packet);}catch(retryError){if(!/시간.*초과|timeout|timed out/i.test(retryError.message||''))throw retryError;const receipt=await window.room.request('workspace.presentation.draft.get',{id,revision});if(receipt.draft?.lastSaveId!==pendingSave.packet.requestId)throw new Error('초안 저장 응답을 확인하지 못했습니다. 현재 입력과 기존 초안을 유지합니다.');result={draftRevision:receipt.draft.draftRevision};}}
+          draftRevision=result.draftRevision;persisted=stamp;pendingSave=null;draftError='';return true;
+        }
+        catch(reason){if(!pendingSave?.uncertain)pendingSave=null;draftError=reason.message||'초안을 보관하지 못했습니다.';return false;}
         finally{sync();}
       });
       draftChain=task.then(()=>{});return task;
@@ -186,6 +208,7 @@
       for(const {input,field}of [...fields,...noteFields]){input.disabled=busy;input.readOnly=!!loaded.readOnlyReason||field.readOnly;}
       if(addParagraph)addParagraph.disabled=busy||!draftReady||!!loaded.readOnlyReason||noteFields.length>=200;
       notesBody.inert=busy;
+      for(const action of notesBody.querySelectorAll('button'))if(action!==addParagraph)action.disabled=busy||!draftReady||!!loaded.readOnlyReason;
       retry.hidden=!draftError;retry.disabled=busy||!draftReady;
       historyRefresh.disabled=busy||!revision;historyMore.disabled=busy;history.inert=busy;
       proposalRefresh.disabled=busy||!revision;proposals.inert=busy;
