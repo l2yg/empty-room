@@ -71,7 +71,7 @@ class CodexAppServer extends EventEmitter {
     const pending=this.requests.create(id,timeout,'실행 서버 응답 시간이 초과되었습니다: '+method,done=>this.send({id,method,params},done));
     if(['thread/resume','turn/start','turn/steer'].includes(method))for(const hold of this.inputHolds.values())if(hold.blocking!==false&&hold.threadId===params?.threadId&&this.requests.pause(id,hold.token))hold.requests.push(id);
     return pending.catch(error=>{
-      if(error.code==='REQUEST_TIMEOUT'&&['turn/start','turn/steer','turn/interrupt'].includes(method)){
+      if(error.code==='REQUEST_TIMEOUT'&&['turn/start','turn/steer','turn/interrupt','mcpServer/tool/call'].includes(method)){
         this.ready=false;
         this.fail(error);
         this.close().catch(()=>{});

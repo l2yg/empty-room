@@ -35,12 +35,22 @@ class WorkspaceDeliveries:
                 return {"claimed": False}
             w.active_agent(agent_id)
             previous = item.get("deliveries", {}).get(agent_id, {})
-            if previous.get("status", "queued") != "queued":
+            denied = None
+            try:
+                w.teams.require_request(root)
+            except PermissionError as error:
+                denied = str(error)
+            if denied:
+                if previous.get("status", "queued") != "queued":
+                    return {"claimed": False}
+                self.apply(item, agent_id, "interrupted", denied)
+            elif previous.get("status", "queued") != "queued":
                 return {"claimed": previous.get("status") == "accepted" and previous.get("attemptId") == attempt_id}
-            self.apply(item, agent_id, "accepted", attempt_id=attempt_id)
+            else:
+                self.apply(item, agent_id, "accepted", attempt_id=attempt_id)
             w.put("message", item)
         w.publish("message", item)
-        return {"claimed": True}
+        return {"claimed": not bool(denied)}
 
     def update(self, params):
         w = self.workspace

@@ -1,7 +1,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const {withLocalStoreLock}=require('./local-store-lock.cjs');
+const {withLocalStoreLock,inspectLocalStoreLock,recoverLocalStoreLock}=require('./local-store-lock.cjs');
 
 function allowedOrigins(values) {
   if (!Array.isArray(values) || values.length > 20) throw new Error('허용 사이트는 HTTPS 출처를 최대 20개 지정해주세요.');
@@ -40,6 +40,15 @@ class WorkspaceVault {
   }
   async mutate(file, action) {
     return withLocalStoreLock(file,action);
+  }
+  lockRecovery(target) {
+    if(!['items','audit','items-recovery','audit-recovery'].includes(target))throw new Error('복구할 저장소를 확인해주세요.');
+    const file=target.startsWith('items')?this.file:this.auditFile;
+    return {target,lock:inspectLocalStoreLock(file,target.endsWith('-recovery')?'.lock.recovery':'.lock')};
+  }
+  recoverLock(target,fingerprint) {
+    if(!['items','audit','items-recovery','audit-recovery'].includes(target)||typeof fingerprint!=='string'||!/^[a-f0-9]{64}$/.test(fingerprint))throw new Error('복구할 잠금을 다시 확인해주세요.');
+    return recoverLocalStoreLock(target.startsWith('items')?this.file:this.auditFile,fingerprint,target.endsWith('-recovery')?'.lock.recovery':'.lock');
   }
   history() {
     if (!fs.existsSync(this.auditFile)) return [];

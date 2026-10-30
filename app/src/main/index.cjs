@@ -23,6 +23,7 @@ const { registerProjectFiles } = require('./workspace-files.cjs');
 const { exportTemplate } = require('./workspace-template-export.cjs');
 const { exportDocument,downloadAttachment,exportTable,exportSpreadsheet,exportSpreadsheetDraft,importSpreadsheetDraft,exportPresentation,exportPresentationDraft,importPresentationDraft } = require('./workspace-exports.cjs');
 const { WorkspaceWebhooks } = require('./workspace-webhooks.cjs');
+const { WorkspaceRemote } = require('./workspace-remote.cjs');
 const { WorkspaceWebhookSignatures } = require('./workspace-webhook-signatures.cjs');
 const { WorkspaceSpeech } = require('./workspace-speech.cjs');
 const { EmbeddedBrowsers, prepareBrowserProcess, openBrowserWindow } = require('./embedded-browser.cjs');
@@ -38,6 +39,7 @@ if (!browserProcess) protocol.registerSchemesAsPrivileged([{ scheme: 'room-media
 
 let window;
 let backend;
+let workspaceRemote;
 let startupError = null;
 let closing = false;
 let preparingWindowClose=false,windowCloseApproved=false,ignoreUnload=false,closePreparation=null,pageReloading=false;
@@ -163,6 +165,7 @@ app.whenReady().then(async () => {
   });
   ipcMain.on('room:terminal-focus', (event, focused) => { if (closing) return; trusted(event); terminalFocused = focused === true; });
   backend = new Backend(app);
+  workspaceRemote=new WorkspaceRemote(backend);
   workspaceWebhookSignatures=new WorkspaceWebhookSignatures(app,safeStorage,backend);
   workspaceSpeech=new WorkspaceSpeech();
   workspaceWebhooks=new WorkspaceWebhooks({backend,signatures:workspaceWebhookSignatures,publish:event=>publishRoom('room:event',event)});
@@ -197,6 +200,26 @@ app.whenReady().then(async () => {
   ipcMain.handle('room:request', async (event, method, params) => {
     trusted(event);
     validateMethod(method);
+    if(method==='workspace.remote.status')return workspaceRemote.status();
+    if(method==='workspace.remote.stop')return workspaceRemote.stop();
+    if(method==='workspace.remote.start'){
+      if(!['127.0.0.1','0.0.0.0'].includes(params?.host)||!Number.isSafeInteger(params.port)||params.port<1024||params.port>65535)throw new Error('원격 수신 주소와 포트를 확인해주세요.');
+      const confirmation=await nativeDialog(event,parent=>dialog.showMessageBox(parent,{type:'warning',title:'팀 원격 HTTPS 수신 시작',message:params.host==='0.0.0.0'?'이 PC의 네트워크 주소로 팀 접속을 허용할까요?':'이 PC의 로컬 HTTPS 접속을 허용할까요?',detail:'신뢰할 수 있는 TLS 인증서와 개인 키를 선택해야 합니다. 개인 키 원문/경로를 설정에 저장하지 않습니다. 방화벽·공유기·공개 DNS·인증서 신뢰 설정은 자동 변경하지 않습니다. 멤버 접속 키와 명시적 자료 공유가 별도로 필요하며 작업 요청 허용 시 이 PC의 에이전트가 실행될 수 있습니다. 앱 종료 시 수신은 중지됩니다.',buttons:['취소','인증서 선택 후 수신 시작'],defaultId:0,cancelId:0,noLink:true}));
+      if(confirmation.response!==1)return {canceled:true};
+      const certificate=await nativeDialog(event,parent=>dialog.showOpenDialog(parent,{title:'TLS PEM 인증서 선택',properties:['openFile'],filters:[{name:'PEM 인증서',extensions:['pem','crt','cer']}]}));
+      if(certificate.canceled)return {canceled:true};
+      const key=await nativeDialog(event,parent=>dialog.showOpenDialog(parent,{title:'TLS PEM 개인 키 선택',properties:['openFile'],filters:[{name:'PEM 개인 키',extensions:['pem','key']}]}));
+      if(key.canceled)return {canceled:true};
+      trusted(event);return workspaceRemote.start({host:params.host,port:params.port,certificatePath:certificate.filePaths[0],keyPath:key.filePaths[0]});
+    }
+    if(method==='workspace.team.member.issue'){
+      const answer=await nativeDialog(event,parent=>dialog.showMessageBox(parent,{type:'warning',title:'멤버 접속 키 발급',message:'기존 키를 무효화하고 새 접속 키를 발급할까요?',detail:'접속 키를 가진 사람은 해당 멤버 역할로 공유 자료를 읽거나 허용된 대화에 작업을 요청할 수 있습니다. 키는 한 번만 표시하며 원문은 저장하지 않습니다. 안전한 별도 경로로 전달하세요. 분실하면 다시 발급해 기존 키를 회수할 수 있습니다.',buttons:['취소','새 키 발급'],defaultId:0,cancelId:0,noLink:true}));
+      if(answer.response!==1)return {canceled:true};trusted(event);return backend.request(method,params);
+    }
+    if(method==='workspace.team.share'&&params?.access!=='none'){
+      const answer=await nativeDialog(event,parent=>dialog.showMessageBox(parent,{type:'warning',title:'팀 자료 공유',message:params.access==='use'?'팀 멤버의 대화 조회와 에이전트 작업 요청을 허용할까요?':'이 자료를 팀 멤버에게 공유할까요?',detail:'자료: '+String(params.kind)+' / '+String(params.resourceId)+'\n팀: '+String(params.teamId)+'\n현재와 이후의 자료가 공유됩니다. 대화 공유는 본문 이력을 노출하고, 작업 요청은 이 PC의 에이전트/프로젝트에 영향을 줄 수 있습니다. 조회자는 작업을 요청할 수 없습니다. 이미 읽은 내용과 실행된 외부 효과는 회수로 되돌릴 수 없습니다.',buttons:['취소','이 범위로 공유'],defaultId:0,cancelId:0,noLink:true}));
+      if(answer.response!==1)return {canceled:true};trusted(event);return backend.request(method,params);
+    }
     if(method.startsWith('workspace.speech.')){
       const action=method.slice('workspace.speech.'.length),keys=action==='transcribe'?['jobId','culture','bytes']:['jobId'];
       if(!params||typeof params!=='object'||Array.isArray(params)||Object.keys(params).some(key=>!keys.includes(key))||typeof params.jobId!=='string'||!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(params.jobId))throw new Error('음성 처리 요청 항목을 확인해주세요.');
@@ -415,6 +438,36 @@ app.whenReady().then(async () => {
       }finally{commandRulesSaving=false;}
     }
     if(method==='workspace.vault.list')return workspaceVault.list();
+    if(method==='workspace.external_action.execute'){
+      const item=await backend.request('workspace.external_action.get',{id:params?.id});
+      if(item.status!=='approved')return item;
+      if(item.revision!==params.expectedRevision||item.executionMode!=='mcp'||!item.payload.execution)throw new Error('검토한 최신 MCP 실행 초안을 다시 열어주세요.');
+      const draft=item.payload,plan=draft.execution;
+      const prepared=await workspaceRuntime.prepareExternalAction(item);
+      const result=await nativeDialog(event,parent=>dialog.showMessageBox(parent,{type:'warning',title:'외부 작업 한 번 실행',message:draft.title+' · 실제 외부 도구를 실행할까요?',detail:['서비스: '+draft.service,'계정 표시: '+draft.account,'대상 설명: '+draft.destination,...(draft.kind==='purchase'?['확인할 총액: '+draft.amount+' '+draft.currency]:[]),'실제 실행: '+plan.server+' / '+plan.tool,'실제 인수:\n'+JSON.stringify(plan.arguments,null,2),'표시 설명과 실제 인수의 수신자·본문·금액이 일치하는지 확인하세요. 해당 MCP 연결의 실제 인증 계정을 사용합니다. 전송·게시·구매 등 외부 효과가 발생할 수 있고 중단/앱 종료로 되돌릴 수 없습니다. 응답 유실 시 자동 재전송하지 않습니다.'].join('\n\n'),buttons:['취소','검토한 인수로 한 번 실행'],defaultId:0,cancelId:0,noLink:true}));
+      if(result.response!==1)return {canceled:true};
+      trusted(event);return workspaceRuntime.executeExternalAction(item,prepared);
+    }
+    if(method==='workspace.external_action.resolve'){
+      if(!['approved','canceled','completed','unknown'].includes(params?.decision))throw new Error('외부 작업의 검토 결과를 확인해주세요.');
+      if(params.decision==='approved'||params.decision==='completed'){
+        const item=await backend.request('workspace.external_action.get',{id:params.id});
+        if(item?.status===params.decision)return backend.request(method,params);
+        if(!item||item.revision!==params.expectedRevision)throw new Error('최신 외부 작업 초안을 다시 열어주세요.');
+        const draft=item.payload,approved=params.decision==='approved';
+        const result=await nativeDialog(event,parent=>dialog.showMessageBox(parent,{type:'question',title:approved?'외부 작업 초안 검토':'사용자 직접 처리 결과',message:approved?'이 내용의 검토를 완료할까요?':'대상 서비스에서 직접 처리한 결과를 기록할까요?',detail:[draft.title,'서비스: '+draft.service,'계정: '+draft.account,'대상: '+draft.destination,...(draft.kind==='purchase'?['총액: '+draft.amount+' '+draft.currency]:[]),draft.body,approved?'승인은 검토 기록만 남깁니다. 전송·게시·구매를 실행하지 않습니다.':'이 기록은 사용자 보고이며 서비스 실행 결과를 독립 확인한 증거가 아닙니다.'].join('\n\n'),buttons:['취소',approved?'검토 완료':'직접 처리 완료 기록'],defaultId:0,cancelId:0,noLink:true}));
+        if(result.response!==1)return {canceled:true};
+        trusted(event);
+      }
+      return backend.request(method,params);
+    }
+    if(method==='workspace.vault.lock.recover'){
+      const prepared=workspaceVault.lockRecovery(params?.target);
+      if(!prepared.lock)return {recovered:false,missing:true};
+      const result=await nativeDialog(event,parent=>dialog.showMessageBox(parent,{type:'warning',title:'저장소 잠금 복구',message:'다른 앱과 이전 버전을 모두 종료했나요?',detail:'현재 앱을 제외하고 이 저장소를 사용하는 모든 앱을 종료한 경우에만 계속하세요. 소유자를 확인할 수 없는 구형 잠금은 다른 앱의 사용 여부를 판별할 수 없습니다. 잠금 파일은 복구용 이름으로 보존하며 비밀 값과 사용 기록은 변경하지 않습니다.',buttons:['취소','다른 앱 종료 확인 · 잠금 복구'],defaultId:0,cancelId:0,noLink:true}));
+      if(result.response!==1)return {recovered:false,canceled:true};
+      trusted(event);return workspaceVault.recoverLock(prepared.target,prepared.lock.fingerprint);
+    }
     if(method==='workspace.vault.save')return workspaceVault.save(vaultScopeParams(params,workspaceVault));
     if(method==='workspace.vault.delete')return workspaceVault.delete(params?.id,params?.expectedRevision);
     if(method==='workspace.vault.history')return workspaceVault.history().slice(-100).reverse();
@@ -494,10 +547,14 @@ app.whenReady().then(async () => {
     if(method==='workspace.mcp.list')return workspaceRuntime.mcpServers(params);
     if(method==='workspace.mcp.config.list')return workspaceMcpConfig.list(await workspaceRuntime.server());
     if(method==='workspace.mcp.config.save'){
+      if(workspaceRuntime.externalExecutions.size||workspaceRuntime.mcpConfigurationChanging)throw new Error('외부 도구 실행이나 다른 연결 설정 저장이 끝난 뒤 변경해주세요.');
+      workspaceRuntime.mcpConfigurationChanging=true;
+      try{
       const confirmation=await nativeDialog(event,parent=>dialog.showMessageBox(parent,{type:'question',title:'외부 도구 연결 설정 저장',message:String(params?.name||'연결')+' 설정을 저장할까요?',detail:'Codex 공통 사용자 설정에 반영되므로 다른 Codex 클라이언트에도 영향을 줄 수 있습니다. 기존 인증·환경 설정은 유지합니다. 사용을 켜면 해당 프로그램 실행/서버 연결이 발생할 수 있습니다.\n'+(params?.transport==='http'?String(params.url||'기존 주소 유지'):String(params?.command||'')),buttons:['취소','저장하고 다시 불러오기'],defaultId:0,cancelId:0,noLink:true}));
       if(confirmation.response!==1)return {saved:false};trusted(event);
       const result=await workspaceMcpConfig.save(await workspaceRuntime.server(),params);
       try{await workspaceRuntime.mcpReload();return {...result,reloadQueued:true};}catch{return {...result,reloadQueued:false};}
+      }finally{workspaceRuntime.mcpConfigurationChanging=false;}
     }
     if(method==='workspace.mcp.reload')return workspaceRuntime.mcpReload();
     if(method==='workspace.mcp.login'){
@@ -656,7 +713,7 @@ app.on('before-quit', event => {
   closing = true;
   (async () => {
     const failures = [];
-    for (const stop of [() => workspaceWebhooks?.stop(), () => workspaceWebhookSignatures?.flush(), () => workspaceSpeech?.close(), () => workspaceRuntime?.close(), () => embeddedBrowsers?.close(), () => orchestrator?.close({ terminate: false }), () => terminals?.close(), () => backend?.close()]) {
+    for (const stop of [() => workspaceRemote?.stop(), () => workspaceWebhooks?.stop(), () => workspaceWebhookSignatures?.flush(), () => workspaceSpeech?.close(), () => workspaceRuntime?.close(), () => embeddedBrowsers?.close(), () => orchestrator?.close({ terminate: false }), () => terminals?.close(), () => backend?.close()]) {
       try { await stop(); } catch (error) { failures.push(error.message); }
     }
     if (failures.length) console.error('앱 종료 정리 실패:', failures.join('\n'));

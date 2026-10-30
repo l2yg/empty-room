@@ -29,6 +29,8 @@ from apps.domains.workspace_artifact_recovery import WorkspaceArtifactRecovery
 from apps.domains.workspace_tool_files import WorkspaceToolFiles
 from apps.domains.workspace_office_text import WorkspaceOfficeText
 from apps.domains.workspace_pdf_text import WorkspacePdfText
+from apps.domains.workspace_external_actions import WorkspaceExternalActions
+from apps.domains.workspace_teams import WorkspaceTeams
 
 
 class AgentWorkspace:
@@ -68,6 +70,8 @@ class AgentWorkspace:
         self.presentations = WorkspacePresentations()
         self.office_text = WorkspaceOfficeText()
         self.pdf_text = WorkspacePdfText()
+        self.external_actions = WorkspaceExternalActions(self)
+        self.teams = WorkspaceTeams(self)
 
     def all(self, kind):
         return [json.loads(row[0]) for row in self.db.execute("SELECT data FROM workspace_objects WHERE kind=? ORDER BY rowid", (kind,))]
@@ -101,11 +105,34 @@ class AgentWorkspace:
         conversation = self.get("conversation", params.get("conversationId"))
         agent = self.active_agent(params.get("agentId"))
         root = self.get("message", params.get("rootId"))
+        self.teams.require_request(root)
         if conversation["archived"] or agent["id"] not in conversation["members"] or not agent["canCommunicate"] or root["conversationId"] != conversation["id"] or root["senderId"] != "user" or root.get("cancelledAt") or root["status"] == "interrupted" or source["conversationId"] != conversation["id"] or (source.get("rootId") or source["id"]) != root["id"] or agent["id"] not in source.get("targets", []) or source.get("cancelledAt") or source["status"] == "interrupted" or source.get("deliveries", {}).get(agent["id"], {}).get("status") not in {"accepted", "running", "waiting"}:
             raise ValueError("진행 중인 현재 담당 작업과 같은 원래 사용자 요청에서만 제안할 수 있습니다.")
         return source["id"]
 
     async def call(self, method, params):
+        if method == "workspace.team.list":
+            return self.teams.list()
+        if method == "workspace.team.save":
+            return self.teams.save(params)
+        if method == "workspace.team.member.save":
+            return self.teams.member_save(params)
+        if method == "workspace.team.member.issue":
+            return self.teams.issue(params)
+        if method == "workspace.team.share":
+            return self.teams.share(params)
+        if method == "workspace.team.audit":
+            return self.teams.history(params.get("teamId"))
+        if method == "workspace.runtime.team.remote":
+            try:
+                return {"ok": True, "result": self.teams.remote(params)}
+            except PermissionError:
+                return {"ok": False, "status": 403, "error": "접속 키·현재 역할·공유 범위를 확인해주세요."}
+            except ValueError:
+                return {"ok": False, "status": 409, "error": "자료/본문 버전이나 요청 상태가 변경됐습니다. 최신 내용을 확인해주세요. 전송 결과 미확인 시 같은 전송 ID를 유지하세요."}
+        if method == "workspace.runtime.team.check":
+            self.teams.require_request(self.get("message", params.get("rootId")))
+            return {"allowed": True}
         if method == "workspace.runtime.tool.files.save":
             return WorkspaceToolFiles(self).save(params)
         if method == "workspace.tool.files.read":
@@ -228,9 +255,21 @@ class AgentWorkspace:
             root = self.get("message", message["rootId"]) if message.get("rootId") else message
             if root["conversationId"] != conversation["id"] or root["senderId"] != "user":
                 raise ValueError("원래 사용자 요청의 연결을 확인해주세요.")
-            return {"conversation": conversation, "message": message, "root": {key: root.get(key) for key in ("id", "body", "cancelledAt", "status")}}
+            return {"conversation": conversation, "message": message, "root": {key: root.get(key) for key in ("id", "body", "cancelledAt", "status", "teamActor")}}
         if method == "workspace.runtime.proposal":
             return self.proposals.create(params)
+        if method == "workspace.runtime.external_action":
+            return self.external_actions.create(params)
+        if method == "workspace.runtime.external_action.begin":
+            return self.external_actions.begin(params)
+        if method == "workspace.runtime.external_action.finish":
+            return self.external_actions.finish(params)
+        if method == "workspace.external_action.list":
+            return self.external_actions.list(params)
+        if method == "workspace.external_action.get":
+            return self.external_actions.public(self.get("external_action", params.get("id")))
+        if method == "workspace.external_action.resolve":
+            return self.external_actions.resolve(params)
         if method == "workspace.runtime.library":
             return self.file_shares.runtime(params)
         if method == "workspace.proposal.list":

@@ -211,7 +211,7 @@
       let entry=rendered.get(message.id);
       if(!entry){
         const root=node('article','message'),heading=node('header','message-heading'),body=node('div','message-body'),attachments=node('div','attachment-list'),meta=node('footer','message-meta');
-        root.dataset.messageId=message.id;heading.append(node('strong','',name(message.senderId)),node('time','',clock(message.createdAt)));
+        root.dataset.messageId=message.id;heading.append(node('strong','',message.teamActor?'팀 · '+message.teamActor.name:name(message.senderId)),node('time','',clock(message.createdAt)));
         if(message.skills?.length)heading.append(node('span','muted','스킬 · '+message.skills.map(skill=>skill.name).join(', ')));
         if(message.retryOf)heading.append(node('span','muted','재시도 요청'));
         const status=node('span','message-status'),duration=node('span','message-duration');meta.append(status,duration,button('답글',()=>{state.reply=message;renderComposer();$('message-input').focus();}),button('복사',()=>navigator.clipboard.writeText(state.messages.get(message.id)?.body||'').catch(report)));
