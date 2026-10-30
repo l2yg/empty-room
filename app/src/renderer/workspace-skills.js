@@ -36,13 +36,13 @@
     }
     const state=editorDrafts.get(slot);await state.ready;return state;
   }
-  function storeEditor(slot,payload){
+  function storeEditor(slot,payload,archivePrevious=false){
     clearTimeout(editorTimers.get(slot));editorTimers.delete(slot);
     const task=draftState(slot).then(state=>{
       const write=state.chain.then(async()=>{
         if(state.error)throw new Error(state.error);
         if(JSON.stringify(state.draft)===JSON.stringify(payload))return true;
-        const result=await api('workspace.skill.editor.save',{slot,expectedRevision:state.revision,draft:payload});state.revision=result.revision;state.draft=result.draft;editorStatus.textContent=payload?'편집 내용을 로컬 초안에 보관했습니다. 실제 스킬 저장·활성화는 별도입니다.':'보관한 편집 초안을 지웠습니다.';return true;
+        const result=await api('workspace.skill.editor.save',{slot,expectedRevision:state.revision,draft:payload,archivePrevious});state.revision=result.revision;state.draft=result.draft;editorStatus.textContent=payload?'편집 내용을 로컬 초안에 보관했습니다. 실제 스킬 저장·활성화는 별도입니다.':archivePrevious?'이전 편집을 이력에 보관했습니다.':'보관한 편집 초안을 지웠습니다.';return true;
       });
       state.chain=write.catch(reason=>{state.error=reason.message;editorStatus.textContent='편집 초안 보관 실패: '+reason.message;});return write;
     });
@@ -55,13 +55,20 @@
   async function beginEditor(slot){
     const state=await draftState(slot);await state.chain;
     if(state.error)throw new Error(state.error);
-    if(state.draft&&!confirm('이전에 보관한 '+(slot==='skill'?'스킬':'시연')+' 편집 초안이 있습니다. 새 편집으로 바꿀까요? 이전 내용을 유지하려면 취소한 뒤 편집 초안 복구를 선택하세요.'))return false;
-    if(state.draft)await storeEditor(slot,null);return true;
+    if(state.draft&&!confirm('이전에 보관한 '+(slot==='skill'?'스킬':'시연')+' 편집 초안이 있습니다. 이전 내용은 편집 이력에 남기고 새 편집을 시작할까요?'))return false;
+    if(state.draft)await storeEditor(slot,null,true);return true;
   }
   async function renderRecovery(){
     recovery.replaceChildren(node('h3','','미저장 편집 복구'));
-    try{for(const slot of ['skill','demonstration']){const state=await draftState(slot);await state.chain;if(!state.draft)continue;const payload=state.draft,row=node('div','detail-actions');row.append(button((slot==='skill'?'스킬':'시연')+' 편집 복구',()=>restoreEditor(slot,payload)),button('보관 초안 삭제',async()=>{if(pendingWrite||!confirm('이 편집 초안만 삭제할까요? 저장한 스킬과 원본 시연 자료는 유지됩니다.'))return;try{await storeEditor(slot,null);await renderRecovery();}catch(reason){error.textContent=reason.message;}}));recovery.append(row);}if(recovery.children.length===1)recovery.append(node('p','field-help','보관된 미저장 편집이 없습니다.'));}
+    try{for(const slot of ['skill','demonstration']){const state=await draftState(slot);await state.chain;if(state.draft){const payload=state.draft,row=node('div','detail-actions');row.append(button((slot==='skill'?'스킬':'시연')+' 편집 복구',()=>restoreEditor(slot,payload)),button('보관 초안 삭제',async()=>{if(pendingWrite||!confirm('이 편집 초안만 삭제할까요? 저장한 스킬과 원본 시연 자료는 유지됩니다.'))return;try{await storeEditor(slot,null);await renderRecovery();}catch(reason){error.textContent=reason.message;}}));recovery.append(row);}recovery.append(editorHistory(slot));}}
     catch(reason){recovery.append(node('p','form-error','편집 초안을 확인하지 못했습니다. '+reason.message));}
+  }
+  function editorHistory(slot){
+    const panel=node('details'),summary=node('summary','',(slot==='skill'?'스킬':'시연')+' 이전 편집 이력'),items=node('div'),more=button('이력 더 보기',()=>loadHistory(true)),status=node('p','field-help');panel.append(summary,items,more,status);let cursor=null,busy=false,loaded=false;more.hidden=true;
+    async function loadHistory(append){if(busy)return;busy=true;more.disabled=true;status.textContent='이력 확인 중…';try{const result=await api('workspace.skill.editor.history.list',{slot,...(append&&cursor?{cursor}:{})});if(!panel.isConnected)return;if(!append)items.replaceChildren();for(const item of result.items){const row=node('div','detail-actions');row.append(node('span','detail-path',new Date(item.updatedAt*1000).toLocaleString('ko-KR')+' · '+(item.label||'이름 없는 편집')),button('복구',()=>restoreVersion(item.revision)),button('이력 삭제',()=>deleteVersion(item.revision)));items.append(row);}cursor=result.nextCursor;more.hidden=!cursor;loaded=true;status.textContent=items.children.length?'실제 스킬 저장·활성화와 별도인 편집 이력입니다.':'보관된 이전 편집 이력이 없습니다.';}catch(reason){status.textContent='이력을 읽지 못했습니다. 닫았다 다시 열어주세요. '+reason.message;}finally{busy=false;more.disabled=false;}}
+    async function restoreVersion(revision){if(!canLeave()||!beginEditorAction())return;let payload;try{const item=await api('workspace.skill.editor.history.get',{slot,revision});await preserveEditor();const state=await draftState(slot);await state.chain;if(state.draft&&!confirm('현재 보관 초안을 이력으로 옮기고 선택한 이전 편집을 복구할까요?'))return;if(state.draft)await storeEditor(slot,null,true);payload=item.draft;}catch(reason){error.textContent=reason.message;}finally{endEditorAction();}if(payload)await restoreEditor(slot,payload);}
+    async function deleteVersion(revision){if(!beginEditorAction())return;try{if(!confirm('선택한 편집 이력만 삭제할까요? 실제 스킬·원본 시연·현재 편집은 유지됩니다.'))return;await api('workspace.skill.editor.history.delete',{slot,revision});await loadHistory(false);}catch(reason){error.textContent=reason.message;}finally{endEditorAction();}}
+    panel.ontoggle=()=>{if(panel.open&&!loaded)loadHistory(false);};return panel;
   }
   function formSnapshot(){return JSON.stringify([name.value,description.value,instructions.value,variables.value,[...agents.querySelectorAll('input:checked')].map(input=>input.value).sort()]);}
   function demoSnapshot(){return JSON.stringify([demoGoal.value,demoSteps.value,demoExpected.value,demoVariables.value,demoMaterials.map(item=>item.id)]);}
@@ -189,7 +196,8 @@
   dialog.addEventListener('close',()=>{preserveEditor();editorEpoch++;sourceVersion++;sourcePanel.replaceChildren();resetCapture();});
   dialog.addEventListener('cancel',event=>{event.preventDefault();requestClose();});
   window.addEventListener('workspace:demonstration-recorded',event=>{const steps=event.detail?.steps,state=editorDrafts.get('demonstration');if(!state||state.draft||state.error||editorTimers.has('demonstration')||dialog.open&&dirty()||!Array.isArray(steps)||!steps.length||steps.length>30||steps.some(step=>typeof step!=='string'||step.length>250)||!canLeave())return;if(!dialog.open)dialog.showModal();resetCapture();form.hidden=true;list.hidden=true;demonstration.hidden=false;demoGoal.value=demoExpected.value=demoVariables.value='';demoMaterials=[];renderMaterials();demoSteps.value=steps.join('\n');demoBaseline='';error.textContent='';event.detail.accepted=true;scheduleEditor();demoSteps.focus();});
-  window.addEventListener('beforeunload',event=>{if(dialog.open&&(pendingWrite||editorBusy||dirty())){event.preventDefault();event.returnValue='';}});
+  window.addEventListener('workspace:prepare-close',event=>event.detail.waitUntil((async()=>{if(pendingWrite||editorBusy||captureBusy||materialChoosing)throw new Error('스킬·시연 편집 작업이 진행 중입니다. 완료 후 다시 종료해주세요.');await preserveEditor();for(const state of editorDrafts.values()){await state.chain;if(state.error)throw new Error('스킬·시연 초안을 보관하지 못했습니다. '+state.error);}})()));
+  window.addEventListener('beforeunload',event=>{if(!window.WorkspaceClosePreparation?.approved&&dialog.open&&(pendingWrite||editorBusy||dirty())){event.preventDefault();event.returnValue='';}});
   window.room.subscribe(event=>{if(['workspace.skill.deleted','workspace.skill.demonstration.deleted'].includes(event.type)||event.type==='workspace.updated'&&['skill','agent'].includes(event.kind))load();});
   load();
 })();

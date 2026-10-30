@@ -47,6 +47,4 @@ def validate_plan(root, plan, limit):
             raise ValueError("지원하지 않는 워커 역할입니다.")
         if worker["kind"] == "review" and files:
             raise ValueError("리뷰 워커는 소스 파일을 소유하지 않습니다.")
-    if sum(w["kind"] == "review" for w in workers) > 1:
-        raise ValueError("리뷰 워커는 최대 하나입니다.")
     return workers

@@ -6,8 +6,11 @@ const { WorkspaceMcpConfig } = require('./workspace-mcp-config.cjs');
 const { WorkspaceCommandRules } = require('./workspace-command-rules.cjs');
 const { WorkspaceTerminalHistory } = require('./workspace-terminal-history.cjs');
 const { WorkspaceArtifactOutbox } = require('./workspace-artifact-outbox.cjs');
+const { verificationFile, verificationFiles } = require('./workspace-verification-files.cjs');
 const fs = require('node:fs');
 const path = require('node:path');
+const crypto = require('node:crypto');
+const { performance } = require('node:perf_hooks');
 const { findCodex } = require('./cli-discovery.cjs');
 const { validateMethod, validateTerminalRequest, externalUrl } = require('./ipc-policy.cjs');
 const { Backend } = require('./backend.cjs');
@@ -35,6 +38,31 @@ let window;
 let backend;
 let startupError = null;
 let closing = false;
+let preparingWindowClose=false,windowCloseApproved=false,ignoreUnload=false,closePreparation=null,pageReloading=false;
+
+function cancelWindowClose(){windowCloseApproved=false;ignoreUnload=false;pageReloading=false;if(window&&!window.isDestroyed())window.webContents.send('room:close-cancelled');}
+function prepareWindowDrafts(){
+  return new Promise(resolve=>{
+    const token=crypto.randomUUID(),timer=setTimeout(()=>{if(closePreparation?.token===token){closePreparation=null;resolve({ok:false,errors:['편집 내용의 저장 응답을 확인하지 못했습니다.']});}},15000);
+    closePreparation={token,resolve:result=>{clearTimeout(timer);closePreparation=null;resolve(result);}};
+    window.webContents.send('room:prepare-close',token);
+  });
+}
+async function requestWindowClose(action='close'){
+  if(preparingWindowClose||closing||action==='reload'&&pageReloading)return;
+  if(!window||window.isDestroyed()){app.quit();return;}
+  preparingWindowClose=true;
+  try{
+    const result=await prepareWindowDrafts();if(!window||window.isDestroyed())return;
+    if(!result.ok){
+      const answer=await dialog.showMessageBox(window,{type:'warning',title:'편집 내용을 보관하지 못했습니다',message:'화면을 유지하고 저장 상태를 확인할까요?',detail:(result.errors||[]).join('\n').slice(0,3000),buttons:['화면 유지',action==='reload'?'저장하지 않고 새로고침':'저장하지 않고 종료'],defaultId:0,cancelId:0,noLink:true});
+      if(answer.response!==1){cancelWindowClose();return;}
+      ignoreUnload=true;
+    }
+    if(action==='reload'){pageReloading=true;window.webContents.reload();}else{windowCloseApproved=true;window.close();}
+  }catch(error){cancelWindowClose();if(window&&!window.isDestroyed())publishRoom('room:event',{type:'workspace.error',message:'종료 전 편집 보관을 확인하지 못했습니다. 창을 유지합니다. '+error.message});}
+  finally{preparingWindowClose=false;}
+}
 let shutdownComplete = false;
 let agentRegistry;
 let terminals;
@@ -157,9 +185,53 @@ app.whenReady().then(async () => {
     publishRoom('room:event', event);
   });
   const starting = backend.start().catch(error => { startupError = error.message; });
+  ipcMain.on('room:close-prepared',(event,packet)=>{
+    try{trusted(event);if(!closePreparation||packet?.token!==closePreparation.token||typeof packet.ok!=='boolean'||!Array.isArray(packet.errors)||packet.errors.length>20||packet.errors.some(value=>typeof value!=='string'||value.length>500))return;closePreparation.resolve({ok:packet.ok,errors:packet.errors});}catch{}
+  });
   ipcMain.handle('room:request', async (event, method, params) => {
     trusted(event);
     validateMethod(method);
+    if(method==='workspace.composer.save'&&params?.draft!==null){
+      await starting;if(startupError)throw new Error(startupError);trusted(event);
+      if(!params?.draft||!Array.isArray(params.draft.attachments)||params.draft.attachments.length>16)throw new Error('작성 초안의 첨부 목록을 확인해주세요.');
+      const current=await backend.request('workspace.composer.get',{conversationId:params.conversationId});
+      if(current.revision!==params.expectedRevision)throw new Error('다른 창에서 작성 초안이 변경됐습니다. 현재 입력과 기존 보관본은 유지합니다.');
+      const budget={remaining:128*1024*1024,deadline:performance.now()+10000},attachments=[];
+      for(const reference of params.draft.attachments){
+        const previous=current.draft?.attachments.find(file=>file.id===reference?.id&&file.name===reference.name&&file.size===reference.size);let fingerprint=previous?.fingerprint;
+        if(!fingerprint){try{const file=chatAttachments.metadata(reference.id);if(file.name!==reference.name||file.size!==reference.size)throw new Error('첨부 정보 변경');fingerprint=await artifactOutbox.fingerprint(file,budget);}catch{fingerprint={unverified:true};}}
+        attachments.push({id:reference?.id,name:reference?.name,size:reference?.size,fingerprint});
+      }
+      trusted(event);return backend.request(method,{...params,draft:{...params.draft,attachments}});
+    }
+    if(method==='workspace.verification.reassign'){
+      if(!params||Object.keys(params).some(key=>!['id','conversationId','attempt','agentId','reason','clientOperationId'].includes(key))||typeof params.clientOperationId!=='string'||!/^[a-f0-9-]{36}$/.test(params.clientOperationId)||typeof params.reason!=='string'||!params.reason.trim()||params.reason.length>1000)throw new Error('재배정 대상·이유·전송 ID를 확인해주세요.');
+      await starting;if(startupError)throw new Error(startupError);trusted(event);
+      const receipt=await backend.request('workspace.message.receipt',{conversationId:params.conversationId,clientOperationId:'verification-reassign:'+params.clientOperationId});
+      if(receipt)return backend.request('workspace.runtime.verification.reassign',params);
+      const item=await backend.request('workspace.verification.get',{id:params.id,conversationId:params.conversationId});
+      let source,expectedProjectRoot;
+      const groupedPaths=item.source?.type==='verification_set'?item.source.items.filter(item=>item.type==='project_file').map(item=>item.path):null;
+      if(['project_file','project_files'].includes(item.source?.type)||groupedPaths?.length){
+        const agent=await backend.request('workspace.runtime.agent',{id:params.agentId});expectedProjectRoot=agent.projectRoot;
+        const paths=groupedPaths|| (item.source.type==='project_files'?item.source.files.map(file=>file.path):null);
+        source=await (paths?verificationFiles:verificationFile)(expectedProjectRoot,paths||item.source.path,()=>!closing&&!event.sender.isDestroyed());trusted(event);
+      }
+      return backend.request('workspace.runtime.verification.reassign',{...params,...(source?{source,expectedProjectRoot}:{})});
+    }
+    if(method==='workspace.composer.inspect'){
+      await starting;if(startupError)throw new Error(startupError);trusted(event);
+      const result=await backend.request('workspace.runtime.composer.inspect',{conversationId:params?.conversationId,...(params?.targets!==undefined?{targets:params.targets}:{})});
+      const checks=await Promise.all(result.attachments.map(async reference=>{
+        try{
+          const file=chatAttachments.metadata(reference.id),stat=await fs.promises.stat(file.path);
+          if(!stat.isFile())return reference.name+' · 원본이 일반 파일이 아닙니다.';
+          if(stat.size!==reference.size||file.size!==reference.size||file.name!==reference.name)return reference.name+' · 보관 이후 파일 정보가 변경됐습니다. 다시 첨부해주세요.';
+          return null;
+        }catch{return reference.name+' · 등록 정보 또는 원본 파일을 찾을 수 없습니다. 다시 첨부해주세요.';}
+      }));
+      trusted(event);const {attachments,...summary}=result;return {...summary,issues:[...result.issues,...checks.filter(Boolean)]};
+    }
     if(method==='workspace.artifact.outbox.list')return artifactOutbox.list();
     if(method==='workspace.artifact.outbox.restore'||method==='workspace.artifact.outbox.discard'){
       if(typeof params?.id!=='string'||!params.id||params.id.length>240||Object.keys(params).some(key=>!['id','allowUnverified'].includes(key))||params.allowUnverified!==undefined&&typeof params.allowUnverified!=='boolean')throw new Error('복구할 실행 기록과 확인 옵션을 확인해주세요.');
@@ -501,16 +573,19 @@ app.whenReady().then(async () => {
     webPreferences: { preload: path.join(__dirname, '../preload/index.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true, backgroundThrottling: false } });
   installMediaProtocol(window.webContents.session.protocol, chatAttachments);
   window.once('ready-to-show', () => {mainWindowReady=true;if(focusRequested)focusMainWindow();else window.show();});
-  window.on('close', event => { if (!closing) { event.preventDefault(); app.quit(); } });
+  window.on('close', event => { if (!closing&&!windowCloseApproved) { event.preventDefault();requestWindowClose(); } });
+  window.webContents.on('will-prevent-unload',event=>{if(ignoreUnload){event.preventDefault();return;}cancelWindowClose();publishRoom('room:event',{type:'workspace.error',message:'다른 편집 화면에 미저장 변경이 있어 종료하지 않았습니다. 해당 편집을 저장하거나 닫은 뒤 다시 종료해주세요.'});});
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-  window.webContents.on('did-start-loading', () => { if (terminals.child) terminals.request('list').then(sessions => Promise.all(sessions.map(session => terminals.request('detach', { id: session.id })))).catch(() => {}); });
+  window.webContents.on('did-start-loading', () => {if (terminals.child) terminals.request('list').then(sessions => Promise.all(sessions.map(session => terminals.request('detach', { id: session.id })))).catch(() => {}); });
+  window.webContents.on('did-finish-load',()=>{pageReloading=false;windowCloseApproved=false;ignoreUnload=false;});
+  window.webContents.on('did-fail-load',()=>{pageReloading=false;windowCloseApproved=false;ignoreUnload=false;});
   window.removeMenu();
   if (!app.isPackaged) {
     window.webContents.on('before-input-event', (event, input) => {
       if (input.type === 'keyDown' && (input.control || input.meta) && !input.alt && input.key.toLowerCase() === 'r') {
         if (terminalFocused && !input.shift) return;
         event.preventDefault();
-        window.webContents.reload();
+        requestWindowClose('reload');
       }
     });
   }
@@ -522,6 +597,7 @@ app.on('before-quit', event => {
   if (shutdownComplete) return;
   event.preventDefault();
   if (closing) return;
+  if(window&&!window.isDestroyed()){requestWindowClose();return;}
   closing = true;
   (async () => {
     const failures = [];

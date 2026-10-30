@@ -25,6 +25,10 @@ workspaceMethods.add('workspace.webhook.receipts');
 for(const action of ['status','start','stop'])workspaceMethods.add('workspace.webhook.'+action);
 for(const method of ['workspace.document.pin','workspace.document.download','workspace.file.download'])workspaceMethods.add(method);
 workspaceMethods.add('workspace.message.retry');
+workspaceMethods.add('workspace.message.receipt');
+workspaceMethods.add('workspace.conversation.page');
+for(const action of ['get','save','inspect'])workspaceMethods.add('workspace.composer.'+action);
+for(const action of ['list','get','reassign'])workspaceMethods.add('workspace.verification.'+action);
 for(const method of ['workspace.template.list','workspace.template.save','workspace.template.delete','workspace.template.export','workspace.template.import','workspace.template.download','workspace.template.builtins'])workspaceMethods.add(method);
 for(const action of ['list','get','history','save','delete','search','proposals','proposal','resolve'])workspaceMethods.add('workspace.document.'+action);
 workspaceMethods.add('workspace.approval.list');
@@ -43,6 +47,7 @@ for(const action of ['list','save'])workspaceMethods.add('workspace.mcp.config.'
 workspaceMethods.add('workspace.routine.calendars');
 workspaceMethods.add('workspace.skill.demonstration.get');
 for(const action of ['get','save'])workspaceMethods.add('workspace.skill.editor.'+action);
+for(const action of ['list','get','delete'])workspaceMethods.add('workspace.skill.editor.history.'+action);
 for(const action of ['list','delete'])workspaceMethods.add('workspace.skill.demonstration.'+action);
 for(const method of ['workspace.skill.list','workspace.skill.save','workspace.skill.delete','workspace.skill.demonstration'])workspaceMethods.add(method);
 for(const method of ['workspace.proposal.list','workspace.proposal.resolve'])workspaceMethods.add(method);

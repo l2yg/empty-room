@@ -125,6 +125,8 @@ class WorkspaceSkills:
             raise ValueError("스킬에 연결된 시연 자료는 삭제할 수 없습니다. 스킬을 삭제한 뒤 정리하세요.")
         if w.db.execute("SELECT 1 FROM workspace_objects WHERE kind='skill_editor' AND id='skill' AND json_extract(data,'$.draft.source.demonstrationId')=?", (identity,)).fetchone():
             raise ValueError("미저장 스킬 편집 초안에 연결된 시연 자료입니다. 편집을 저장하거나 보관 초안을 정리한 뒤 삭제하세요.")
+        if w.db.execute("SELECT 1 FROM workspace_objects WHERE kind='skill_editor_history' AND json_extract(data,'$.draft.source.demonstrationId')=?", (identity,)).fetchone():
+            raise ValueError("스킬 편집 이력에 연결된 시연 자료입니다. 연결된 편집 이력을 정리한 뒤 삭제하세요.")
         if any(item.get("demonstrationId") == identity and item.get("status") in {"queued", "accepted", "running", "waiting"} for item in w.all("message")) or any(item.get("status") == "pending" and item.get("payload", {}).get("demonstrationId") == identity for item in w.all("proposal")):
             raise ValueError("진행 중인 정리 요청 또는 검토 대기 초안에 연결된 시연 자료입니다. 요청을 마치거나 초안을 정리한 뒤 삭제하세요.")
         with w.db:

@@ -3,12 +3,75 @@
   const state={agents:new Map(),conversations:new Map(),messages:new Map(),selected:null,approvals:new Map(),reply:null,loading:false};
   const drafts=new Map(),rendered=new Map(),messageLoad=new window.WorkspaceMessageLoad();let searchVersion=0,provider=null;
   const markingRead=new Set();
+  let historyCursor=null,historyBusy=false,historyAnchor=null;
+  const historyControls=node('div','detail-actions'),olderMessages=button('이전 메시지 100개 보기',loadOlderMessages),recentMessages=button('최근 메시지로',()=>select(state.selected).catch(report)),historyStatus=node('span','field-help');historyControls.append(olderMessages,recentMessages,historyStatus);$('messages').before(historyControls);historyControls.hidden=true;
+  historyControls.id='message-history-controls';historyStatus.setAttribute('role','status');
+  function syncHistory(){historyControls.hidden=!state.selected;olderMessages.hidden=!historyCursor;olderMessages.disabled=historyBusy||state.loading;recentMessages.hidden=!historyAnchor;historyStatus.textContent=historyAnchor?'과거 요청 위치까지의 기록입니다. 이후 기록은 최근 메시지에서 확인하세요.':historyCursor?'최근 기록부터 표시합니다.':'대화의 이전 기록을 모두 불러왔습니다.';}
+  async function loadOlderMessages(){
+    const id=state.selected,token=messageLoad.current,cursor=historyCursor;if(!id||!cursor||historyBusy||state.loading)return;historyBusy=true;syncHistory();const scroll=$('conversation-scroll'),anchor=$('messages').firstElementChild,top=anchor?.getBoundingClientRect().top;
+    try{const page=await api('workspace.conversation.page',{id,beforeId:cursor});if(!messageLoad.isCurrent(token)||state.selected!==id)return;const changed=[];
+      for(const message of page.messages){const previous=state.messages.get(message.id);if(!previous||(message.updatedAt??message.createdAt)>(previous.updatedAt??previous.createdAt)){state.messages.set(message.id,message);changed.push(message);}}
+      renderMessages(changed);const fragment=document.createDocumentFragment();for(const message of page.messages){const entry=rendered.get(message.id);if(entry)fragment.append(entry.root);}$('messages').prepend(fragment);historyCursor=page.previousCursor;if(anchor?.isConnected&&top!==undefined)scroll.scrollTop+=anchor.getBoundingClientRect().top-top;
+    }catch(error){if(messageLoad.isCurrent(token))report(new Error('이전 기록을 읽지 못했습니다. 현재 기록은 유지합니다. '+error.message));}finally{historyBusy=false;syncHistory();}
+  }
   let approvalVersion=0;
   const approvalCards=new Map();
   const executions=new Map();let executionVersion=0;
   let projectFilter='*',projectOptions='';try{projectFilter=localStorage.getItem('empty-room-project-filter')||'*';}catch{}
-  const attachmentDrafts=new Map(),uploads=new Set(),sending=new Set();let previewFileId=null,libraryVersion=0;
+  const attachmentDrafts=new Map(),uploads=new Set(),sending=new Set(),sendOperations=new Map();let previewFileId=null,libraryVersion=0;
   const skillDrafts=new Map(),skillChips=node('div','attachment-list');skillChips.id='skill-drafts';skillChips.setAttribute('aria-label','선택한 스킬');$('composer').prepend(skillChips);
+  const composerRecords=new Map(),composerReplies=new Map(),composerNotice=node('div','field-help');composerNotice.setAttribute('role','status');$('composer').before(composerNotice);
+  async function loadComposer(id){
+    if(composerRecords.has(id))return;
+    try{const item=await api('workspace.composer.get',{conversationId:id});composerRecords.set(id,{revision:item.revision,pending:item.draft,ready:!item.draft,persisted:JSON.stringify(item.draft),chain:Promise.resolve()});}
+    catch(error){composerRecords.set(id,{ready:false,error:error.message,chain:Promise.resolve()});}
+  }
+  function composerSnapshot(id){
+    const body=state.selected===id?$('message-input').value:drafts.get(id)||'',reply=state.selected===id?state.reply:composerReplies.get(id),attachments=(attachmentDrafts.get(id)||[]).map(file=>({id:file.id,name:file.name,size:file.size||0})),skills=(skillDrafts.get(id)||[]).map(skill=>({id:skill.id,inputValues:{...skill.inputValues}}));
+    return body||reply||attachments.length||skills.length?{body,replyTo:reply?.id||null,attachments,skills}:null;
+  }
+  function messageTargets(chat,body,reply){const targets=chat.members.filter(id=>body.includes('@'+name(id)));if(!targets.length)targets.push(reply?.senderId!=='user'&&chat.members.includes(reply?.senderId)?reply.senderId:chat.resultOwnerId);return targets;}
+  function scheduleComposer(){
+    const id=state.selected,record=composerRecords.get(id);if(!record?.ready||record.busy)return;
+    record.latest=composerSnapshot(id);clearTimeout(record.timer);if(JSON.stringify(record.latest)===record.persisted)return;
+    record.timer=setTimeout(()=>flushComposer(id),350);
+  }
+  async function flushComposer(id){
+    const record=composerRecords.get(id);if(!record?.ready)return false;clearTimeout(record.timer);
+    const draft=record.latest===undefined?composerSnapshot(id):record.latest,signature=JSON.stringify(draft);
+    const task=record.chain.then(async()=>{
+      if(!record.ready)return false;if(signature===record.persisted)return true;
+      try{const saved=await api('workspace.composer.save',{conversationId:id,expectedRevision:record.revision,draft});record.revision=saved.revision;record.persisted=signature;return true;}
+      catch(error){record.ready=false;record.error=error.message;if(state.selected===id)renderComposer();return false;}
+    });record.chain=task.then(()=>{});return task;
+  }
+  async function resolveComposer(restore){
+    const id=state.selected,record=composerRecords.get(id);if(!record||record.busy)return;
+    if(restore&&composerSnapshot(id)&&!confirm('현재 작성 중인 내용을 보관 초안으로 바꿀까요?'))return;
+    if(!restore&&!confirm('보관된 작성 초안만 지울까요? 현재 입력과 전송 기록은 유지합니다.'))return;
+    const before=JSON.stringify(composerSnapshot(id));record.busy=true;renderComposer();
+    try{
+      if(restore){
+        const source=record.pending,inspection=await api('workspace.composer.inspect',{conversationId:id}),skills=inspection.skills;
+        if(state.selected!==id||composerRecords.get(id)!==record)return;
+        if(JSON.stringify(composerSnapshot(id))!==before)throw new Error('복구 준비 중 작성 내용이 바뀌어 적용하지 않았습니다. 현재 입력을 유지합니다.');
+        if(inspection.revision!==record.revision)throw new Error('다른 편집에서 보관 초안이 바뀌었습니다. 보관 상태를 다시 확인해주세요.');
+        $('message-input').value=source.body;drafts.set(id,source.body);attachmentDrafts.set(id,source.attachments.map(file=>({...file})));
+        skillDrafts.set(id,source.skills.map(item=>{const skill=skills.find(skill=>skill.id===item.id);return {id:item.id,name:skill?.name||'삭제되었거나 사용할 수 없는 스킬',inputVariables:skill?.inputVariables||Object.keys(item.inputValues),inputValues:{...item.inputValues}};}));
+        state.reply=source.replyTo?(state.messages.get(source.replyTo)||inspection.reply||{id:source.replyTo,senderId:'user',body:'원래 답장을 찾지 못했습니다. 연결을 확인하거나 취소해주세요.'}):null;composerReplies.set(id,state.reply);
+        record.warning=inspection.issues.length?'초안은 복구했지만 연결 확인이 필요합니다. '+inspection.issues.join(' '):'작성 초안을 복구했습니다. 전송 시 첨부·스킬·답장 연결을 다시 확인합니다.';
+      }else{const saved=await api('workspace.composer.save',{conversationId:id,expectedRevision:record.revision,draft:null});record.revision=saved.revision;record.persisted='null';}
+      record.pending=null;record.error=null;record.ready=true;
+    }catch(error){record.error=error.message;}finally{record.busy=false;if(state.selected===id)renderComposer();}
+  }
+  function renderComposerNotice(){
+    const id=state.selected,record=composerRecords.get(id);composerNotice.replaceChildren();composerNotice.hidden=!id;
+    if(!record){composerNotice.textContent='작성 초안 확인 중…';return;}
+    if(record.pending){composerNotice.append(node('span','','보관된 작성 초안이 있습니다. '),button('초안 복구',()=>resolveComposer(true)),button('보관 초안 폐기',()=>resolveComposer(false)));}
+    if(record.error){composerNotice.append(node('span','form-error','자동 보관 중지: '+record.error),button('보관 상태 다시 확인',async()=>{if(record.busy)return;record.busy=true;await record.chain;composerRecords.delete(id);await loadComposer(id);if(state.selected===id)renderComposer();}));}
+    if(record.warning)composerNotice.append(node('span','',record.warning));composerNotice.inert=!!record.busy;
+    if(record.ready&&!record.warning)composerNotice.textContent='작성 내용은 이 대화의 초안으로 자동 보관됩니다.';
+  }
   const agentCopyNote=node('p','field-help','역할·제공자·모델·프로젝트·소통 및 권한 도구 설정을 복사합니다. 대화·실행 세션·스킬 연결·예약은 가져오지 않습니다. 저장 전 내용을 확인하세요.');agentCopyNote.hidden=true;$('agent-dialog-title').parentElement.after(agentCopyNote);
   const markdown=window.markdownit({html:false,linkify:true,breaks:true});
   const paths={add:'M12 5v14M5 12h14',close:'m6 6 12 12M6 18 18 6',send:'M12 19V5m-6 6 6-6 6 6',detail:'M4 4h16v16H4zM14 4v16',menu:'M4 6h16M4 12h16M4 18h16',attach:'m8 13 7-7a3 3 0 0 1 4 4L9 20a5 5 0 0 1-7-7L13 2'};
@@ -99,21 +162,24 @@
     const chat=await api('workspace.conversation.create',{members:[agent.id]});state.conversations.set(chat.id,chat);await select(chat.id);
   }
 
-  async function select(id){
-    if(state.selected)drafts.set(state.selected,$('message-input').value);
+  async function select(id,options={}){
+    if(state.selected){drafts.set(state.selected,$('message-input').value);composerReplies.set(state.selected,state.reply);scheduleComposer();flushComposer(state.selected);}
     const token=messageLoad.begin(id);state.loading=true;clearError();
-    let chat;try{chat=await api('workspace.conversation.get',{id});}catch(error){if(messageLoad.isCurrent(token)){state.loading=false;messageLoad.fail(token);throw error;}return;}
+    let chat;try{chat=await api('workspace.conversation.page',{id,...(options.anchorId?{anchorId:options.anchorId}:{})});await loadComposer(id);}catch(error){if(messageLoad.isCurrent(token)){state.loading=false;messageLoad.fail(token);syncHistory();throw error;}return;}
     const messages=messageLoad.resolve(token,chat.messages);if(!messages)return;
-    state.selected=id;state.loading=false;state.reply=null;state.conversations.set(id,chat);
+    if(options.anchorId){const loaded=new Set(chat.messages.map(message=>message.id));for(const id of messages.keys())if(!loaded.has(id))messages.delete(id);}
+    state.selected=id;state.loading=false;state.reply=composerReplies.get(id)||null;state.conversations.set(id,chat);
     state.messages=messages;rendered.clear();$('messages').replaceChildren();
+    historyCursor=chat.previousCursor;historyAnchor=chat.anchorId;syncHistory();
     $('message-input').value=drafts.get(id)||'';renderHeader();renderSidebar();renderMessages();renderDetails();renderComposer();
     document.body.classList.remove('sidebar-open');syncSidebar();$('conversation-scroll').scrollTop=$('conversation-scroll').scrollHeight;
     try{localStorage.setItem('empty-room-conversation',id);}catch{}
-    try{await api('workspace.conversation.update',{id,markRead:true});}catch(error){if(messageLoad.isCurrent(token))report(new Error('대화는 열었지만 읽음 상태를 저장하지 못했습니다. '+error.message));}
+    try{if(!historyAnchor)await api('workspace.conversation.update',{id,markRead:true});}catch(error){if(messageLoad.isCurrent(token))report(new Error('대화는 열었지만 읽음 상태를 저장하지 못했습니다. '+error.message));}
     if(messageLoad.isCurrent(token))$('message-input').focus();
   }
 
   function renderHeader(){
+    syncHistory();
     const chat=current();$('welcome').hidden=!!chat;$('composer-area').hidden=!chat||chat.archived;$('composer').dataset.conversationId=chat?.id||'';
     $('welcome-create').textContent=activeAgents().length?'새 대화 시작':'첫 에이전트 만들기';
     $('conversation-title').textContent=chat?.title||'함께 일할 에이전트';document.title=(chat?.title||'작업실')+' · empty-room';
@@ -137,7 +203,7 @@
         if(message.senderId!=='user')meta.append(button('확인',()=>api('workspace.message.react',{id:message.id,reaction:'확인'}).catch(report)));
         root.append(heading,body,attachments,meta);$('messages').append(root);entry={root,body,attachments,status,duration,lastBody:null,lastAttachments:null};rendered.set(message.id,entry);
         if(message.senderId==='user'){
-          entry.retry=button('실패한 대상 다시 시도',async()=>{entry.retry.disabled=true;entry.retryOperation||=crypto.randomUUID();try{await api('workspace.message.retry',{id:message.id,clientOperationId:entry.retryOperation});entry.retry.hidden=true;}catch(error){report(error);}finally{entry.retry.disabled=false;}});
+          entry.retry=button(message.verificationRequest?'검증 재배정 확인':'실패한 대상 다시 시도',async()=>{if(message.verificationRequest){const chat=current();window.WorkspaceVerifications.open(chat.id,{title:chat.title,rootId:message.rootId,memberIds:chat.members,names:Object.fromEntries([...state.agents].map(([id,agent])=>[id,agent.name]))});return;}entry.retry.disabled=true;entry.retryOperation||=crypto.randomUUID();try{await api('workspace.message.retry',{id:message.id,clientOperationId:entry.retryOperation});entry.retry.hidden=true;}catch(error){report(error);}finally{entry.retry.disabled=false;}});
           entry.retry.title='실패하거나 중단된 대상에게 새 요청으로 보냅니다. 현재 스킬 설정을 사용하며 이전 작업이 반복될 수 있습니다.';meta.append(entry.retry);
         }
       }
@@ -179,10 +245,14 @@
   setInterval(()=>{if(document.visibilityState==='visible')updateDurations();},1000);
 
   function renderComposer(){
+    renderComposerNotice();scheduleComposer();
+    $('composer').inert=!!composerRecords.get(state.selected)?.busy;
     const chat=current(),files=pendingAttachments(),skills=pendingSkills(),phases=[...executions.values()].filter(item=>item.conversationId===chat?.id).map(item=>item.status),stopping=phases.includes('stopping')||phases.includes('stop_failed');$('send-message').disabled=!chat||(!$('message-input').value.trim()&&!files.length&&!skills.length)||sending.has(chat?.id)||uploads.has(chat?.id)||stopping;
+    if(!composerRecords.get(chat?.id)?.ready||composerRecords.get(chat?.id)?.busy||state.loading)$('send-message').disabled=true;
     const focused=skillChips.contains(document.activeElement)?{id:document.activeElement.id,start:document.activeElement.selectionStart,end:document.activeElement.selectionEnd}:null;
     skillChips.replaceChildren(...skills.map(skill=>{const row=node('div','attachment-draft');row.append(node('span','muted','스킬 · '+skill.name),button('제거',()=>{skillDrafts.set(state.selected,pendingSkills().filter(item=>item.id!==skill.id));renderComposer();}));
-      for(const variable of skill.inputVariables||[]){const label=node('label','',variable),input=node('input');input.id='skill-input-'+skill.id+'-'+variable;input.type='text';input.required=true;input.disabled=sending.has(chat?.id);input.maxLength=1000;input.autocomplete='off';input.value=skill.inputValues?.[variable]||'';input.oninput=()=>{skill.inputValues[variable]=input.value;};label.append(input);row.append(label);}
+      for(const variable of skill.inputVariables||[]){const label=node('label','',variable),input=node('input');input.id='skill-input-'+skill.id+'-'+variable;input.type='text';input.required=true;input.disabled=sending.has(chat?.id);input.maxLength=1000;input.autocomplete='off';input.value=skill.inputValues?.[variable]||'';input.oninput=()=>{skill.inputValues[variable]=input.value;scheduleComposer();};label.append(input);row.append(label);}
+      for(const variable of Object.keys(skill.inputValues||{}).filter(variable=>!(skill.inputVariables||[]).includes(variable))){const label=node('label','','현재 선언에서 제거된 변수 · '+variable),input=node('input');input.type='text';input.readOnly=true;input.value=skill.inputValues[variable];label.append(input,button('이 변수 입력 제거',()=>{delete skill.inputValues[variable];renderComposer();}));row.append(label);}
       if(skill.inputVariables?.length)row.append(node('small','field-help','이번 메시지에만 적용합니다. 값은 실행 기록에 저장되므로 비밀번호·인증 값은 입력하지 마세요.'));return row;}));skillChips.hidden=!skills.length;
     if(focused){const input=document.getElementById(focused.id);if(input){input.focus({preventScroll:true});if(typeof focused.start==='number')input.setSelectionRange(focused.start,focused.end);}}
     $('attach-files').disabled=!chat||uploads.has(chat?.id);$('attach-files').title=uploads.has(chat?.id)?'첨부 처리 중…':'파일 첨부';
@@ -205,6 +275,7 @@
     const actions=node('section','detail-actions');actions.append(button(chat.pinned?'고정 해제':'대화 고정',()=>api('workspace.conversation.update',{id:chat.id,pinned:!chat.pinned}).catch(report),'secondary-button'),button(chat.archived?'기록 닫기':'대화 보관',async()=>{
       try{if(!chat.archived)await api('workspace.conversation.update',{id:chat.id,archived:true});try{localStorage.removeItem('empty-room-conversation');}catch{}state.selected=null;state.messages.clear();rendered.clear();$('messages').replaceChildren();renderHeader();renderSidebar();setDetail(false);}catch(error){report(error);}
     },'secondary-button'));
+    actions.append(button('검증 배정·보고',()=>window.WorkspaceVerifications.open(chat.id,{title:chat.title,memberIds:chat.members,names:Object.fromEntries([...state.agents].map(([id,agent])=>[id,agent.name]))}),'secondary-button'));
     $('detail-content').append(members,project,actions);renderApprovals();
   }
 
@@ -302,12 +373,29 @@
   $('message-input').onkeydown=event=>{if(event.key==='Enter'&&!event.shiftKey&&!event.isComposing){event.preventDefault();if(!$('send-message').disabled)$('composer').requestSubmit();}};
   $('composer').onsubmit=async event=>{
     event.preventDefault();const chat=current(),body=$('message-input').value.trim(),files=[...pendingAttachments()],skills=[...pendingSkills()],reply=state.reply;if(!chat||(!body&&!files.length&&!skills.length)||sending.has(chat.id)||uploads.has(chat.id))return;
-    const targets=chat.members.filter(id=>body.includes('@'+name(id)));if(!targets.length)targets.push(state.reply?.senderId!=='user'&&chat.members.includes(state.reply?.senderId)?state.reply.senderId:chat.resultOwnerId);
+    const targets=messageTargets(chat,body,reply);
     sending.add(chat.id);renderComposer();
-    try{const message=await api('workspace.message.send',{conversationId:chat.id,body,targets,replyTo:reply?.id,attachments:files.map(file=>file.id),skillIds:skills.map(skill=>skill.id),skillInputs:Object.fromEntries(skills.map(skill=>[skill.id,{...skill.inputValues}])),clientOperationId:crypto.randomUUID()});
+    try{
+      if(!composerRecords.get(chat.id)?.ready||composerRecords.get(chat.id)?.busy||state.loading)return;
+      if(!await flushComposer(chat.id))throw new Error('작성 초안을 보관하지 못했습니다. 입력을 유지합니다. 보관 상태를 다시 확인해주세요.');
+      const payload={conversationId:chat.id,body,targets,replyTo:reply?.id,attachments:files.map(file=>file.id),skillIds:skills.map(skill=>skill.id),skillInputs:Object.fromEntries(skills.map(skill=>[skill.id,Object.fromEntries(Object.entries(skill.inputValues||{}).sort(([a],[b])=>a.localeCompare(b)))]))};
+      const digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(payload))),signature=Array.from(new Uint8Array(digest),value=>value.toString(16).padStart(2,'0')).join(''),storageKey='empty-room-send-operation:'+chat.id;
+      let operation=sendOperations.get(chat.id);
+      if(!operation){try{const saved=JSON.parse(sessionStorage.getItem(storageKey));if(/^[a-f0-9]{64}$/.test(saved?.signature)&&typeof saved.operationId==='string'&&/^[a-f0-9-]{36}$/.test(saved.operationId))operation=saved;}catch{}}
+      if(operation&&operation.signature!==signature&&!confirm('이전 전송의 응답을 확인하지 못했습니다. 이미 전달됐을 수 있으니 대화 기록을 확인해주세요. 변경한 내용을 별도 메시지로 보낼까요?'))return;
+      const retrying=operation?.signature===signature;
+      if(!retrying)operation={signature,operationId:crypto.randomUUID()};
+      sendOperations.set(chat.id,operation);try{sessionStorage.setItem(storageKey,JSON.stringify(operation));}catch{}
+      const receipt=retrying?await api('workspace.message.receipt',{conversationId:chat.id,clientOperationId:operation.operationId,resume:true}):null;
+      const message=receipt||await api('workspace.message.send',{...payload,clientOperationId:operation.operationId});
       const sent=new Set(files.map(file=>file.id));attachmentDrafts.set(chat.id,(attachmentDrafts.get(chat.id)||[]).filter(file=>!sent.has(file.id)));
       const sentSkills=new Set(skills.map(skill=>skill.id));skillDrafts.set(chat.id,(skillDrafts.get(chat.id)||[]).filter(skill=>!sentSkills.has(skill.id)));
-      if(state.selected===chat.id){state.messages.set(message.id,message);if($('message-input').value.trim()===body)$('message-input').value='';if(state.reply===reply)state.reply=null;drafts.delete(chat.id);renderMessages([message]);$('message-input').focus();}
+      if(state.selected===chat.id){state.messages.set(message.id,message);if($('message-input').value.trim()===body)$('message-input').value='';if(state.reply===reply)state.reply=null;drafts.set(chat.id,$('message-input').value);composerReplies.set(chat.id,state.reply);renderMessages([message]);$('message-input').focus();}
+      else{if((drafts.get(chat.id)||'').trim()===body)drafts.delete(chat.id);if(composerReplies.get(chat.id)===reply)composerReplies.delete(chat.id);}
+      const record=composerRecords.get(chat.id);record.latest=composerSnapshot(chat.id);
+      if(await flushComposer(chat.id)){sendOperations.delete(chat.id);try{const saved=JSON.parse(sessionStorage.getItem(storageKey));if(saved?.operationId===operation.operationId)sessionStorage.removeItem(storageKey);}catch{}}
+      else report(new Error('메시지는 전달됐지만 보관 초안을 정리하지 못했습니다. 전송 ID를 유지합니다. 초안 복구 후 다시 보내면 기존 전달 결과를 먼저 확인합니다.'));
+      if(historyAnchor&&state.selected===chat.id)await select(chat.id);
     }catch(error){report(error);}finally{sending.delete(chat.id);renderComposer();}
   };
   $('stop-execution').onclick=()=>api('workspace.execution.stop',{conversationId:state.selected}).catch(report);
@@ -321,12 +409,31 @@
       for(const agent of result.agents)$('search-results').append(button(agent.name,()=>{$('search-dialog').close();openAgentChat(agent).catch(report);},'search-result'));
       for(const item of result.files||[]){const row=button('',()=>{$('search-dialog').close();previewAttachment(item.attachment);},'search-result');row.append(node('small','',(state.conversations.get(item.conversationId)?.title||'대화')+' · 산출물'),node('span','',item.attachment.name));$('search-results').append(row);}
       for(const item of result.documents||[]){const row=button('',()=>{$('search-dialog').close();window.dispatchEvent(new CustomEvent('workspace:open-document',{detail:{id:item.id}}));},'search-result');row.append(node('small','',(state.conversations.get(item.conversationId)?.title||'대화')+' · 문서'),node('span','',item.title),node('small','',item.excerpt));$('search-results').append(row);}
-      for(const message of result.messages){const row=button('',()=>{$('search-dialog').close();select(message.conversationId).then(()=>rendered.get(message.id)?.root.scrollIntoView({block:'center'})).catch(report);},'search-result');row.append(node('small','',(state.conversations.get(message.conversationId)?.title||'대화')+' · '+name(message.senderId)),node('span','',message.kind==='tool'?(message.details?.title||'도구 실행')+(message.details?.description?' · '+message.details.description:''):message.body||'첨부 자료'),...((message.attachments||[]).length?[node('small','',message.attachments.map(file=>file.name).join(' · '))]:[]));$('search-results').append(row);}
+      for(const message of result.messages){const row=button('',()=>{$('search-dialog').close();select(message.conversationId,{anchorId:message.id}).then(()=>rendered.get(message.id)?.root.scrollIntoView({block:'center'})).catch(report);},'search-result');row.append(node('small','',(state.conversations.get(message.conversationId)?.title||'대화')+' · '+name(message.senderId)),node('span','',message.kind==='tool'?(message.details?.title||'도구 실행')+(message.details?.description?' · '+message.details.description:''):message.body||'첨부 자료'),...((message.attachments||[]).length?[node('small','',message.attachments.map(file=>file.name).join(' · '))]:[]));$('search-results').append(row);}
       if(!result.agents.length&&!result.messages.length&&!result.files?.length&&!result.documents?.length)$('search-results').append(node('p','muted','검색 결과가 없습니다.'));
     }catch(error){report(error);}
   };
   $('messages').addEventListener('click',event=>{const link=event.target.closest('a');if(link){event.preventDefault();api('workspace.link.open',{url:link.href}).catch(report);}});
+  window.addEventListener('workspace:prepare-close',event=>event.detail.waitUntil((async()=>{
+    if(sending.size||uploads.size)throw new Error('메시지 전송 또는 첨부 등록이 진행 중입니다. 완료 후 다시 종료해주세요.');
+    scheduleComposer();
+    for(const [id,record]of composerRecords){
+      if(record.busy)throw new Error('작성 초안 복구를 처리 중입니다. 완료 후 다시 종료해주세요.');
+      if(!record.ready){if(record.error||composerSnapshot(id))throw new Error('작성 초안의 보관/복구 상태를 확인해주세요. 현재 입력을 유지합니다.');continue;}
+      if(!await flushComposer(id))throw new Error('대화 작성 초안을 보관하지 못했습니다.');
+    }
+  })()));
+  window.addEventListener('beforeunload',event=>{
+    if(window.WorkspaceClosePreparation?.approved)return;
+    const dirty=sending.size||uploads.size||[...composerRecords].some(([id,record])=>{const draft=composerSnapshot(id);return record.busy||record.ready&&JSON.stringify(draft)!==record.persisted||!record.ready&&!!draft;});
+    if(dirty){event.preventDefault();event.returnValue='';}
+  });
   window.addEventListener('workspace:open-conversation',event=>{if(typeof event.detail==='string'&&state.conversations.has(event.detail))select(event.detail).catch(report);});
+  window.addEventListener('workspace:open-message',async event=>{
+    const target=event.detail;if(typeof target?.conversationId!=='string'||typeof target.messageId!=='string')return;
+    try{await select(target.conversationId,{anchorId:target.messageId});if(state.selected!==target.conversationId)return;const entry=rendered.get(target.messageId);if(!entry)throw new Error('원래 요청 메시지를 찾을 수 없습니다. 대화와 검증 기록은 유지됩니다.');entry.root.tabIndex=-1;entry.root.focus({preventScroll:true});entry.root.scrollIntoView({block:'center',behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'instant':'smooth'});}
+    catch(error){report(new Error('원래 요청으로 이동하지 못했습니다. '+(error.message||String(error))));}
+  });
   window.addEventListener('workspace:copy-agent',event=>{const source=state.agents.get(event.detail);if(!source)return;const profile=Object.fromEntries(['instructions','projectRoot','provider','model','effort','canCommunicate','requestPermissions','shellTools'].map(key=>[key,source[key]]));profile.name=source.name.slice(0,76)+' 복사';openAgentDialog(profile,{copy:true});$('agent-dialog-title').textContent='설정을 복사해 새 에이전트 만들기';});
   window.addEventListener('workspace:template-agent',event=>{const item=event.detail;if(!item?.settings)return;const profile=Object.fromEntries(['instructions','projectRoot','provider','model','effort','canCommunicate','requestPermissions','shellTools'].map(key=>[key,item.settings[key]]));profile.name=item.settings.name;openAgentDialog(profile,{copy:true});$('agent-dialog-title').textContent='템플릿으로 새 에이전트 만들기';});
   window.addEventListener('workspace:edit-agent',event=>{if(typeof event.detail==='string'&&state.agents.has(event.detail))openAgentDialog(state.agents.get(event.detail));});
@@ -334,17 +441,17 @@
   window.addEventListener('workspace:skill-selected',event=>{const skill=event.detail;if(!current()||typeof skill?.id!=='string'||typeof skill?.name!=='string')return;const selected=pendingSkills();if(selected.some(item=>item.id===skill.id))return;if(selected.length>=3){report(new Error('스킬은 최대 3개 선택해주세요.'));return;}const inputVariables=Array.isArray(skill.inputVariables)?skill.inputVariables.filter(value=>typeof value==='string'&&/^[A-Za-z][A-Za-z0-9_]{0,39}$/.test(value)).slice(0,10):[];skillDrafts.set(state.selected,[...selected,{id:skill.id,name:skill.name,inputVariables,inputValues:{}}]);renderComposer();if(inputVariables.length)document.getElementById('skill-input-'+skill.id+'-'+inputVariables[0])?.focus();else $('message-input').focus();});
   document.addEventListener('keydown',event=>{if(!(event.ctrlKey||event.metaKey))return;if(event.key.toLowerCase()==='k'){event.preventDefault();$('search-open').click();}if(event.key.toLowerCase()==='n'){event.preventDefault();openChatDialog();}});
   window.room.subscribe(event=>{
-    if(event.type==='workspace.skill.deleted'){for(const [id,items]of skillDrafts)skillDrafts.set(id,items.filter(item=>item.id!==event.id));renderComposer();}
+    if(event.type==='workspace.skill.deleted'){for(const [id,items]of skillDrafts)skillDrafts.set(id,items.map(item=>item.id===event.id&&!item.unavailable?{...item,name:'삭제된 스킬 · '+item.name,unavailable:true}:item));renderComposer();}
     if(event.type==='workspace.updated'){
       if(event.kind==='message')messageLoad.record(event.item);
       if(event.kind==='agent'){state.agents.set(event.item.id,event.item);renderSidebar();renderHeader();renderDetails();}
       if(event.kind==='conversation'){
         state.conversations.set(event.item.id,event.item);renderSidebar();
-        if(event.item.id===state.selected&&event.item.unread&&document.visibilityState==='visible'&&!markingRead.has(event.item.id)){
+        if(event.item.id===state.selected&&!historyAnchor&&event.item.unread&&document.visibilityState==='visible'&&!markingRead.has(event.item.id)){
           const id=event.item.id;markingRead.add(id);api('workspace.conversation.update',{id,markRead:true}).catch(report).finally(()=>markingRead.delete(id));
         }
       }
-      if(event.kind==='message'&&event.item.conversationId===state.selected){const previous=state.messages.get(event.item.id);state.messages.set(event.item.id,event.item);renderMessages([event.item],!previous||previous.status!==event.item.status||JSON.stringify(previous.deliveries)!==JSON.stringify(event.item.deliveries));}
+      if(event.kind==='message'&&event.item.conversationId===state.selected){const previous=state.messages.get(event.item.id);if(!historyAnchor||previous){state.messages.set(event.item.id,event.item);renderMessages([event.item],!previous||previous.status!==event.item.status||JSON.stringify(previous.deliveries)!==JSON.stringify(event.item.deliveries));}else historyStatus.textContent='이후 기록이 갱신됐습니다. 최근 메시지에서 확인하세요.';}
       if(['artifact','library_pin','file_share','conversation'].includes(event.kind)&&$('library-dialog').open)renderLibrary();
     }
     if(event.type==='workspace.approval'){approvalVersion++;state.approvals.set(event.id,event);if(event.conversationId===state.selected){setDetail(true);renderApprovals();}}

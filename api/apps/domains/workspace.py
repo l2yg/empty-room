@@ -10,6 +10,8 @@ from apps.domains.workspace_routines import WorkspaceRoutines
 from apps.domains.workspace_skills import WorkspaceSkills
 from apps.domains.workspace_deliveries import WorkspaceDeliveries
 from apps.domains.workspace_skill_editor import WorkspaceSkillEditor
+from apps.domains.workspace_composer_drafts import WorkspaceComposerDrafts
+from apps.domains.workspace_verifications import WorkspaceVerifications
 from apps.domains.workspace_holidays import holiday_calendars
 from apps.domains.workspace_proposals import WorkspaceProposals
 from apps.domains.workspace_ownership import WorkspaceOwnership
@@ -34,6 +36,7 @@ class AgentWorkspace:
         self.memory = ProjectMemory(db)
         self.db.execute("CREATE TABLE IF NOT EXISTS workspace_objects (kind TEXT NOT NULL, id TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(kind,id))")
         self.db.execute("CREATE TABLE IF NOT EXISTS workspace_operations (id TEXT PRIMARY KEY, message_id TEXT NOT NULL)")
+        self.db.execute("CREATE INDEX IF NOT EXISTS workspace_message_conversation ON workspace_objects(json_extract(data,'$.conversationId'),json_extract(data,'$.createdAt')) WHERE kind='message'")
         self.db.commit()
         with self.db:
             self.db.execute("DELETE FROM workspace_objects WHERE kind='file_owner'")
@@ -46,6 +49,10 @@ class AgentWorkspace:
                         if delivery.get("status") not in {"completed", "failed", "interrupted"}:
                             item["deliveries"][target] = {**delivery, "status": "interrupted", "endedAt": time.time(), "error": item["error"]}
                     self.put("message", item)
+            for item in self.all("verification"):
+                if item.get("state") == "claimed":
+                    item.update(state="abandoned", outcome="unverified", limitations="앱 종료 후 미보고 검증입니다. 자동으로 재실행하거나 통과로 간주하지 않습니다.", abandonedAt=time.time())
+                    self.put("verification", item)
         self.routines = WorkspaceRoutines(self)
         self.skills = WorkspaceSkills(self)
         self.skill_editor = WorkspaceSkillEditor(self)
@@ -176,15 +183,30 @@ class AgentWorkspace:
                     raise ValueError("현재 대화의 메시지와 읽을 위치를 확인해주세요.")
                 end = offset + 4000
                 return {"id": message["id"], "senderId": message["senderId"], "body": message["body"][offset:end], "nextOffset": end if end < len(message["body"]) else None, "attachments": message.get("attachments", []), "skills": message.get("skills", [])}
-            messages = sorted([item for item in self.all("message") if item["conversationId"] == conversation["id"] and item.get("kind") != "tool"], key=lambda item: item["createdAt"])
             before = params.get("beforeId")
+            condition, values = "", [conversation["id"]]
             if before:
-                positions = [index for index, item in enumerate(messages) if item["id"] == before]
-                if not positions:
+                boundary = self.db.execute("SELECT rowid,json_extract(data,'$.createdAt'),json_extract(data,'$.conversationId'),json_extract(data,'$.kind') FROM workspace_objects WHERE kind='message' AND id=?", (before,)).fetchone()
+                if not boundary or boundary[2] != conversation["id"] or boundary[3] == "tool":
                     raise ValueError("현재 대화의 메시지를 기준으로 조회해주세요.")
-                messages = messages[:positions[0]]
-            page = messages[-20:]
-            return {"messages": [{**{key: item.get(key) for key in ("id", "senderId", "createdAt", "status")}, "body": item["body"][:4000], "truncated": len(item["body"]) > 4000, "attachments": [{key: file.get(key) for key in ("id", "name", "kind")} for file in item.get("attachments", [])], "skills": [{"id": skill["id"], "name": skill["name"]} for skill in item.get("skills", [])]} for item in page], "beforeId": page[0]["id"] if len(messages) > 20 else None}
+                condition = " AND (json_extract(data,'$.createdAt')<? OR (json_extract(data,'$.createdAt')=? AND rowid<?))"
+                values.extend([boundary[1], boundary[1], boundary[0]])
+            rows = self.db.execute("SELECT data FROM workspace_objects WHERE kind='message' AND json_extract(data,'$.conversationId')=? AND COALESCE(json_extract(data,'$.kind'),'')!='tool'" + condition + " ORDER BY json_extract(data,'$.createdAt') DESC,rowid DESC LIMIT 21", values).fetchall()
+            page = list(reversed([json.loads(row[0]) for row in rows[:20]]))
+            return {"messages": [{**{key: item.get(key) for key in ("id", "senderId", "createdAt", "status")}, "body": item["body"][:4000], "truncated": len(item["body"]) > 4000, "attachments": [{key: file.get(key) for key in ("id", "name", "kind")} for file in item.get("attachments", [])], "skills": [{"id": skill["id"], "name": skill["name"]} for skill in item.get("skills", [])]} for item in page], "beforeId": page[0]["id"] if len(rows) > 20 else None}
+        if method == "workspace.runtime.history.context":
+            return self.history_context(params)
+        if method == "workspace.runtime.conversation":
+            return self.get("conversation", params.get("id"))
+        if method == "workspace.runtime.execution.context":
+            conversation = self.get("conversation", params.get("conversationId"))
+            message = self.get("message", params.get("messageId"))
+            if message["conversationId"] != conversation["id"]:
+                raise ValueError("현재 대화의 실행 메시지가 아닙니다.")
+            root = self.get("message", message["rootId"]) if message.get("rootId") else message
+            if root["conversationId"] != conversation["id"] or root["senderId"] != "user":
+                raise ValueError("원래 사용자 요청의 연결을 확인해주세요.")
+            return {"conversation": conversation, "message": message, "root": {key: root.get(key) for key in ("id", "body", "cancelledAt", "status")}}
         if method == "workspace.runtime.proposal":
             return self.proposals.create(params)
         if method == "workspace.runtime.library":
@@ -199,6 +221,8 @@ class AgentWorkspace:
             return self.skill_editor.read(params)
         if method == "workspace.skill.editor.save":
             return self.skill_editor.save(params)
+        if method in {"workspace.skill.editor.history.list", "workspace.skill.editor.history.get", "workspace.skill.editor.history.delete"}:
+            return self.skill_editor.history(params, method.rsplit(".", 1)[-1])
         if method == "workspace.skill.demonstration":
             return self.skills.demonstration(params)
         if method == "workspace.skill.demonstration.get":
@@ -336,13 +360,34 @@ class AgentWorkspace:
             return self.conversation_create(params)
         if method == "workspace.conversation.get":
             conversation = self.get("conversation", params.get("id"))
-            return {**conversation, "messages": sorted([item for item in self.all("message") if item["conversationId"] == conversation["id"]], key=lambda item: item["createdAt"])}
+            rows = self.db.execute("SELECT data FROM workspace_objects WHERE kind='message' AND json_extract(data,'$.conversationId')=? ORDER BY json_extract(data,'$.createdAt'),rowid", (conversation["id"],))
+            return {**conversation, "messages": [json.loads(row[0]) for row in rows]}
+        if method == "workspace.conversation.page":
+            return self.conversation_page(params)
         if method == "workspace.conversation.update":
             return self.conversation_update(params)
         if method == "workspace.message.send":
             return self.message_send(params)
         if method == "workspace.message.retry":
             return self.message_retry(params)
+        if method == "workspace.message.receipt":
+            return self.message_receipt(params)
+        if method == "workspace.composer.get":
+            return WorkspaceComposerDrafts(self).read(params)
+        if method == "workspace.composer.save":
+            return WorkspaceComposerDrafts(self).save(params)
+        if method == "workspace.runtime.composer.inspect":
+            return WorkspaceComposerDrafts(self).inspect(params)
+        if method == "workspace.runtime.verification":
+            return WorkspaceVerifications(self).dispatch(params)
+        if method == "workspace.runtime.verification.settle":
+            return WorkspaceVerifications(self).settle(params)
+        if method == "workspace.verification.list":
+            return WorkspaceVerifications(self).list(params)
+        if method == "workspace.verification.get":
+            return WorkspaceVerifications(self).read(params)
+        if method == "workspace.runtime.verification.reassign":
+            return WorkspaceVerifications(self).reassign(params)
         if method == "workspace.message.react":
             return self.message_react(params)
         if method == "workspace.search":
@@ -375,6 +420,51 @@ class AgentWorkspace:
             self.publish("library_pin", item)
             return item
         raise ValueError("허용되지 않은 워크스페이스 요청입니다.")
+
+    def history_context(self, params):
+        conversation = self.get("conversation", params.get("conversationId"))
+        rows = self.db.execute("SELECT data FROM workspace_objects WHERE kind='message' AND json_extract(data,'$.conversationId')=? AND id!=? AND COALESCE(json_extract(data,'$.kind'),'')!='tool' ORDER BY json_extract(data,'$.createdAt') DESC,rowid DESC LIMIT 1001", (conversation["id"], params.get("excludeId") or ""))
+        parts, remaining, truncated = [], 32000, False
+        for row in rows:
+            if len(parts) == 1000:
+                truncated = True
+                break
+            item = json.loads(row[0])
+            entry = {"senderId": item["senderId"], "body": item["body"]}
+            if "attachments" in item:
+                entry["attachments"] = [{key: file.get(key) for key in ("name", "path", "kind")} for file in item["attachments"]]
+            if "skills" in item:
+                entry["skills"] = [skill["name"] for skill in item["skills"]]
+            text = json.dumps(entry, ensure_ascii=False, separators=(",", ":"))
+            if len(text) > remaining:
+                parts.append(text[-remaining:] if remaining else "")
+                truncated = True
+                break
+            parts.append(text)
+            remaining -= len(text) + 1
+            if remaining <= 0:
+                truncated = rows.fetchone() is not None
+                break
+        return {"text": "\n".join(reversed(parts)), "truncated": truncated, "limit": 32000}
+
+    def conversation_page(self, params):
+        conversation = self.get("conversation", params.get("id"))
+        before, anchor = params.get("beforeId"), params.get("anchorId")
+        if before is not None and anchor is not None:
+            raise ValueError("이전 기록과 이동 위치를 동시에 지정하지 마세요.")
+        boundary = before if before is not None else anchor
+        values = [conversation["id"]]
+        condition = ""
+        if boundary is not None:
+            identity = self.text(boundary, "메시지 조회 위치", 240)
+            row = self.db.execute("SELECT rowid,json_extract(data,'$.createdAt'),json_extract(data,'$.conversationId') FROM workspace_objects WHERE kind='message' AND id=?", (identity,)).fetchone()
+            if not row or row[2] != conversation["id"]:
+                raise ValueError("이 대화에 속한 메시지 조회 위치를 확인해주세요.")
+            condition = " AND (json_extract(data,'$.createdAt')<? OR (json_extract(data,'$.createdAt')=? AND rowid" + ("<" if before is not None else "<=") + "?))"
+            values.extend([row[1], row[1], row[0]])
+        rows = self.db.execute("SELECT data FROM workspace_objects WHERE kind='message' AND json_extract(data,'$.conversationId')=?" + condition + " ORDER BY json_extract(data,'$.createdAt') DESC,rowid DESC LIMIT 101", values).fetchall()
+        messages = [json.loads(row[0]) for row in rows[:100]]
+        return {**conversation, "messages": list(reversed(messages)), "previousCursor": messages[-1]["id"] if len(rows) > 100 else None, "anchorId": anchor}
 
     def library(self, conversation_id=None):
         if conversation_id:
@@ -586,6 +676,8 @@ class AgentWorkspace:
 
     def message_retry(self, params):
         source = self.get("message", params.get("id"))
+        if source.get("verificationRequest"):
+            raise ValueError("검증 재배정 메시지는 검증 상세에서 최신 시도와 원본 버전을 확인한 뒤 다시 배정해주세요.")
         if source["senderId"] != "user" or not source.get("targets"):
             raise ValueError("사용자가 보낸 요청만 다시 시도할 수 있습니다.")
         operation = self.text(params.get("clientOperationId"), "전송 ID", 160)
@@ -603,6 +695,21 @@ class AgentWorkspace:
         return self.message_send({"conversationId": source["conversationId"], "clientOperationId": operation,
                                   "body": source["body"], "targets": targets, "attachments": source.get("attachments", []),
                                   "skillIds": [skill["id"] for skill in source.get("skills", [])], "skillInputs": {skill["id"]: skill.get("inputValues", {}) for skill in source.get("skills", [])}, "replyTo": source.get("replyTo"), **({"demonstrationId": source["demonstrationId"]} if source.get("demonstrationId") else {})}, retry_of=source["id"])
+
+    def message_receipt(self, params):
+        conversation = self.get("conversation", params.get("conversationId"))
+        operation = self.text(params.get("clientOperationId"), "전송 ID", 160)
+        if type(params.get("resume", False)) is not bool:
+            raise ValueError("대기 대상 재통지 여부를 확인해주세요.")
+        row = self.db.execute("SELECT message_id FROM workspace_operations WHERE id=?", (operation,)).fetchone()
+        if not row:
+            return None
+        item = self.get("message", row[0])
+        if item.get("conversationId") != conversation["id"] or item.get("senderId") != "user":
+            raise ValueError("다른 대화에 사용한 전송 ID입니다.")
+        if params.get("resume") and not conversation["archived"]:
+            self.dispatch_queued(item)
+        return item
 
     def message_send(self, params, retry_of=None):
         with self.db:
@@ -626,6 +733,10 @@ class AgentWorkspace:
             raise ValueError("전송할 첨부 목록을 확인해주세요.")
         attachment_keys = [{key: item[key] for key in ("id", "path", "name", "kind", "size", "characters") if key in item} for item in raw_attachments]
         request = {"conversationId": conversation["id"], "body": body, "targets": params.get("targets"), "replyTo": params.get("replyTo"), "attachments": attachment_keys, "skillIds": params.get("skillIds") or [], "skillInputs": params.get("skillInputs") or {}, "demonstrationId": params.get("demonstrationId"), "retryOf": retry_of}
+        if request["targets"] is not None and (not isinstance(request["targets"], list) or any(not isinstance(target, str) for target in request["targets"])):
+            raise ValueError("전송 대상 목록을 확인해주세요.")
+        if not isinstance(request["skillIds"], list) or any(not isinstance(identity, str) for identity in request["skillIds"]) or not isinstance(request["skillInputs"], dict):
+            raise ValueError("전송할 스킬과 입력값을 확인해주세요.")
         serialized = json.dumps(request, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         if len(serialized) > 200000:
             raise ValueError("전송 요청의 크기 한도를 확인해주세요.")

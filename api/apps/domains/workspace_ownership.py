@@ -27,17 +27,34 @@ class WorkspaceOwnership:
         _, _, _, project = self.scope(params)
         return [item for item in self.workspace.all("file_owner") if item["project"] == project]
 
+    @staticmethod
+    def physical_path(root, value):
+        relative = canonical_file(root, value)
+        return str((Path(root).resolve() / relative).resolve()).casefold()
+
+    def owner_path(self, item):
+        root = item.get("projectRoot")
+        if root is None:
+            root = self.workspace.get("agent", item["agentId"]).get("projectRoot")
+        if not root or not Path(root).is_absolute() or self.workspace.memory.project(root) != item["project"]:
+            raise ValueError("기존 파일 배정의 프로젝트 경로를 확인할 수 없습니다. 기존 실행을 완료하거나 중단한 뒤 다시 배정해주세요.")
+        physical = self.physical_path(root, item["path"])
+        if item.get("physicalPath") is not None and item["physicalPath"] != physical:
+            raise ValueError("기존 배정 이후 파일 경로의 연결 대상이 바뀌었습니다. 기존 실행을 완료하거나 중단한 뒤 다시 배정해주세요.")
+        return physical
+
     def check_legacy(self, root, plan, run_id=None):
-        project = self.workspace.memory.project(root)
-        assigned = {value.casefold() for worker in plan["workers"] for value in worker.get("ownedFiles", [])}
-        if any(item["project"] == project and item["path"].casefold() in assigned for item in self.workspace.all("file_owner")):
+        assigned = {self.physical_path(root, value) for worker in plan["workers"] for value in worker.get("ownedFiles", [])}
+        if not assigned:
+            return
+        if any(self.owner_path(item) in assigned for item in self.workspace.all("file_owner")):
             raise ValueError("새 에이전트 실행이 소유한 파일입니다. 해당 실행을 먼저 완료하거나 중단해주세요.")
         if self.workspace.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runs'").fetchone():
             for row in self.workspace.db.execute("SELECT data FROM runs"):
                 other = json.loads(row[0])
-                if other.get("id") == run_id or other.get("status") in {"completed", "failed", "stopped", "blocked"} or not other.get("projectRoot") or self.workspace.memory.project(other["projectRoot"]) != project:
+                if other.get("id") == run_id or other.get("status") in {"completed", "failed", "stopped", "blocked"} or not other.get("projectRoot"):
                     continue
-                existing = {value.casefold() for worker in other.get("workers", []) for value in worker.get("ownedFiles", [])}
+                existing = {self.physical_path(other["projectRoot"], value) for worker in other.get("workers", []) for value in worker.get("ownedFiles", [])}
                 if assigned & existing:
                     raise ValueError("다른 CLI 실행이 소유한 파일입니다. 해당 실행을 먼저 완료하거나 중단해주세요.")
 
@@ -69,6 +86,8 @@ class WorkspaceOwnership:
             owner = owners.get(canonical.casefold())
             if not owner or (owner["conversationId"], owner["agentId"]) != (conversation["id"], agent["id"]):
                 raise ValueError("미배정 또는 다른 실행 소유 파일 변경을 감지했습니다: " + canonical)
+            if self.owner_path(owner) != self.physical_path(root, canonical):
+                raise ValueError("배정 이후 변경된 파일 경로입니다: " + canonical)
             if active_ids is not None and owner["messageId"] not in active_ids:
                 raise ValueError("현재 작업에 배정되지 않은 파일입니다: " + canonical)
         return {"allowed": True}
@@ -96,23 +115,24 @@ class WorkspaceOwnership:
         files = [canonical_file(root, value) for value in values]
         if len({value.casefold() for value in files}) != len(files):
             raise ValueError("중복된 파일 경로입니다.")
-        owners = self.list(params)
+        owners = w.all("file_owner")
+        owned_paths = [(self.owner_path(item), item) for item in owners]
+        physical = {value: self.physical_path(root, value) for value in files}
         if w.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runs'").fetchone():
             for row in w.db.execute("SELECT data FROM runs"):
                 run = json.loads(row[0])
-                if run.get("status") in {"completed", "failed", "stopped", "blocked"} or not run.get("projectRoot") or w.memory.project(run["projectRoot"]) != project:
+                if run.get("status") in {"completed", "failed", "stopped", "blocked"} or not run.get("projectRoot"):
                     continue
-                legacy_files = {value.casefold() for worker in run.get("workers", []) for value in worker.get("ownedFiles", [])}
-                if any(value.casefold() in legacy_files for value in files):
+                legacy_files = {self.physical_path(run["projectRoot"], value) for worker in run.get("workers", []) for value in worker.get("ownedFiles", [])}
+                if any(value in legacy_files for value in physical.values()):
                     raise ValueError("기존 CLI 실행이 소유한 파일입니다. 해당 실행을 먼저 완료하거나 중단해주세요.")
         for value in files:
-            previous = next((item for item in owners if item["path"].casefold() == value.casefold()), None)
-            if previous and (previous["conversationId"], previous["agentId"]) != (conversation["id"], agent["id"]):
+            if any(location == physical[value] and (item["project"] != project or (item["conversationId"], item["agentId"]) != (conversation["id"], agent["id"])) for location, item in owned_paths):
                 raise ValueError("다른 실행이 소유한 파일입니다: " + value)
         items = []
         for value in files:
             identity = project + ":" + value.casefold()
-            item = {"id": identity, "project": project, "path": value, "conversationId": conversation["id"], "agentId": agent["id"], "messageId": message["id"], "updatedAt": time.time()}
+            item = {"id": identity, "project": project, "projectRoot": str(Path(root).resolve()), "physicalPath": physical[value], "path": value, "conversationId": conversation["id"], "agentId": agent["id"], "messageId": message["id"], "updatedAt": time.time()}
             w.put("file_owner", item)
             items.append(item)
         return items

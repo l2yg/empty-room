@@ -18,6 +18,9 @@ contextBridge.exposeInMainWorld('room', {
   chooseProject: () => ipcRenderer.invoke('room:choose', 'project'),
   chooseCli: () => ipcRenderer.invoke('room:choose', 'cli'),
   openLogin: url => ipcRenderer.invoke('room:open-login', url),
+  onPrepareClose: callback => {const listener=(_event,token)=>callback(token);ipcRenderer.on('room:prepare-close',listener);return ()=>ipcRenderer.removeListener('room:prepare-close',listener);},
+  closePrepared: (token,result) => ipcRenderer.send('room:close-prepared',{token,...result}),
+  onCloseCancelled: callback => {const listener=()=>callback();ipcRenderer.on('room:close-cancelled',listener);return ()=>ipcRenderer.removeListener('room:close-cancelled',listener);},
   subscribe: callback => {
     const listener = (_event, data) => callback(data);
     ipcRenderer.on('room:event', listener);
