@@ -4,6 +4,8 @@ from urllib.parse import unquote
 from xml.etree import ElementTree as ET
 from apps.domains.workspace_xlsx_archive import parse_xml, REL
 from apps.domains.workspace_presentation_notes_create import notes_filename, notes_document
+from apps.domains.workspace_presentation_text import run_property, STYLE_ATTRIBUTES
+from apps.domains.workspace_presentation_paragraph import annotate_paragraphs
 
 
 P = "http://schemas.openxmlformats.org/presentationml/2006/main"
@@ -136,6 +138,12 @@ def editable_notes(source, slide_filename, create_indexes=None):
                 append_body.append(paragraph)
     paragraphs = {}
     for field, node in zip(fields, nodes):
+        for name, attribute in STYLE_ATTRIBUTES.items():
+            try:
+                field[name] = run_property(node, parents, attribute)
+                field[name + "Editable"] = True
+            except ValueError:
+                field[name + "Editable"] = False
         paragraph = parents.get(parents.get(node))
         if paragraph is not None and paragraph.tag == "{" + A + "}p":
             paragraphs.setdefault(paragraph, []).append(field)
@@ -148,6 +156,7 @@ def editable_notes(source, slide_filename, create_indexes=None):
             field.update(paragraphStart=members[0]["index"], paragraphEditable=bool(editable))
     if len(nodes) > 200 or sum(len(node.text or "") for node in nodes) > 200000 or any(len(node.text or "") > 10000 for node in nodes):
         raise ValueError("발표자 노트의 텍스트 편집 한도를 넘었습니다.")
+    annotate_paragraphs(nodes, fields, parents)
     return filename, root, namespaces, nodes, fields
 
 

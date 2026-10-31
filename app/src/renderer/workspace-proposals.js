@@ -30,8 +30,8 @@
   const monthDay=field('매월 실행일','select');monthDay.id='proposal-month-day';for(const value of [...Array.from({length:31},(_,index)=>String(index+1)),'last']){const option=node('option','',value==='last'?'말일':value+'일');option.value=value;monthDay.append(option);}
   const clock=field('실행 시각');clock.type='time';clock.id='proposal-clock';
   const zone=field('시간대 · 예: Asia/Seoul');zone.maxLength=100;zone.id='proposal-zone';
-  const exclude=field('제외 날짜 · YYYY-MM-DD, 줄바꿈 또는 쉼표로 구분','textarea');exclude.id='proposal-exclude-dates';exclude.rows=3;exclude.maxLength=4400;
-  const excludeHelp=node('p','field-help','선택한 시간대의 예약 실행에서 제외합니다. 최대 366일이며 지금 실행에는 적용하지 않습니다. 공휴일을 자동으로 추가하지 않습니다.');form.append(excludeHelp);
+  const exclude=field('제외 날짜/기간 · YYYY-MM-DD 또는 시작일..종료일','textarea');exclude.id='proposal-exclude-dates';exclude.rows=3;exclude.maxLength=5000;
+  const excludeHelp=node('p','field-help','줄바꿈/쉼표로 구분하며 기간은 양 끝 날짜를 포함합니다. 최대 24개 기간, 개별 날짜와 합친 실제 제외일 최대 366일입니다. 선택한 시간대의 예약만 제외하고 지금 실행에는 적용하지 않습니다.');form.append(excludeHelp);
   const enabledLabel=node('label','check-row'),enabled=node('input'),enabledText=document.createTextNode('');enabled.type='checkbox';enabledLabel.append(enabled,enabledText);form.append(enabledLabel);
   const note=node('p','field-help','저장은 초안을 라이브러리에 반영합니다. 사용 설정을 켜지 않으면 자동 실행하지 않습니다.');form.append(note);
   const actions=node('div','dialog-actions'),reject=button('저장하지 않기',()=>resolve(false)),save=node('button','primary-button','저장');save.type='submit';actions.append(button('목록',showList),reject,save);form.append(actions);
@@ -50,8 +50,9 @@
   function renderDocuments(item){const selected=item.payload.trigger?.documentId||'';eventDocument.replaceChildren();const empty=node('option','','문서를 선택하세요');empty.value='';eventDocument.append(empty);for(const doc of documents.filter(doc=>doc.conversationId===item.conversationId)){const option=node('option','',doc.title);option.value=doc.id;eventDocument.append(option);}if(selected&&!documents.some(doc=>doc.id===selected)){const missing=node('option','','삭제된 문서 · 다시 선택하세요');missing.value=selected;eventDocument.append(missing);}eventDocument.value=selected;cooldown.value=String(item.payload.trigger?.cooldownSeconds||300);dailyLimit.value=String(item.payload.trigger?.maxDailyRuns||10);}
   function eventLabel(trigger){return (trigger.type==='webhook'?'웹훅 수신':'문서 저장: '+(documents.find(doc=>doc.id===trigger.documentId)?.title||'삭제된 문서'))+' · 최소 '+trigger.cooldownSeconds+'초 · UTC 하루 '+trigger.maxDailyRuns+'회 시도';}
   function syncExclusions(){exclude.parentElement.hidden=excludeHelp.hidden=editing?.kind!=='routine'||editing?.action==='delete'||!['weekly','monthly'].includes(mode.value);}mode.addEventListener('change',syncExclusions);
-  function weeklyLabel(weekly){return weekly.weekdays.map(day=>dayNames[day]).join('·')+' '+weekly.time+' · '+weekly.timeZone+(weekly.excludeDates?.length?' · 제외 '+weekly.excludeDates.join(', '):'');}
-  function monthlyLabel(monthly){return '매월 '+(monthly.day==='last'?'말일':monthly.day+'일')+' '+monthly.time+' · '+monthly.timeZone+(monthly.excludeDates?.length?' · 제외 '+monthly.excludeDates.join(', '):'');}
+  function rangeLabel(schedule){return schedule.excludeRanges?.length?' · 제외 기간 '+schedule.excludeRanges.map(period=>period.start+' ~ '+period.end).join(', '):'';}
+  function weeklyLabel(weekly){return weekly.weekdays.map(day=>dayNames[day]).join('·')+' '+weekly.time+' · '+weekly.timeZone+(weekly.excludeDates?.length?' · 제외 '+weekly.excludeDates.join(', '):'')+rangeLabel(weekly);}
+  function monthlyLabel(monthly){return '매월 '+(monthly.day==='last'?'말일':monthly.day+'일')+' '+monthly.time+' · '+monthly.timeZone+(monthly.excludeDates?.length?' · 제외 '+monthly.excludeDates.join(', '):'')+rangeLabel(monthly);}
   function review(item){
     editing=item;error.textContent='';list.hidden=true;form.hidden=false;title.textContent=(item.kind==='skill'?'스킬':'루틴')+(item.targetId?' 수정 검토':' 초안 검토');
     loadEvidence(item);
@@ -64,7 +65,7 @@
     for(const input of [mode,interval,next])input.parentElement.hidden=item.kind!=='routine';
     mode.value=item.payload.trigger?(item.payload.trigger.type==='webhook'?'webhook':'event'):item.payload.monthly?'monthly':item.payload.weekly?'weekly':item.payload.intervalSeconds?'interval':'once';monthDay.value=String(item.payload.monthly?.day||1);interval.value=String((item.payload.intervalSeconds||3600)/60);next.value=localDate(item.payload.nextAt||Date.now()/1000+300);next.required=item.kind==='routine';renderDocuments(item);
     for(const input of week.querySelectorAll('input'))input.checked=(item.payload.weekly?.weekdays||[0,1,2,3,4]).includes(Number(input.value));clock.value=item.payload.monthly?.time||item.payload.weekly?.time||'09:00';zone.value=item.payload.monthly?.timeZone||item.payload.weekly?.timeZone||Intl.DateTimeFormat().resolvedOptions().timeZone;
-    exclude.value=(item.payload.weekly?.excludeDates||item.payload.monthly?.excludeDates||[]).join('\n');syncExclusions();
+    exclude.value=[...(item.payload.weekly?.excludeDates||item.payload.monthly?.excludeDates||[]),...(item.payload.weekly?.excludeRanges||item.payload.monthly?.excludeRanges||[]).map(period=>period.start+'..'+period.end)].join('\n');syncExclusions();
     if(item.kind==='routine')syncMode();enabled.checked=false;enabledText.textContent=item.kind==='skill'?'이 에이전트에서 사용하기':'자동 실행 켜기 · 앱이 켜져 있을 때 실행';
     const conversation=conversations.find(chat=>chat.id===item.conversationId),owner=agents.find(agent=>agent.id===conversation?.resultOwnerId);
     scope.textContent='대화: '+(conversation?.title||'대화')+' · 제안: '+(agents.find(agent=>agent.id===item.agentId)?.name||'에이전트')+(item.kind==='routine'?' · 담당: '+(owner?.name||'에이전트'):'');
@@ -82,7 +83,7 @@
     try{const changes=editing.action==='delete'?{}:editing.kind==='skill'?{name:name.value,description:description.value,instructions:instructions.value,inputVariables:variables.value.split(/\r?\n/).map(value=>value.trim()).filter(Boolean)}:{title:name.value,instructions:instructions.value,intervalSeconds:mode.value==='interval'?Number(interval.value)*60:0,weekly:mode.value==='weekly'?{weekdays:[...week.querySelectorAll('input:checked')].map(input=>Number(input.value)),time:clock.value,timeZone:zone.value.trim()}:null};
       if(editing.action!=='delete'&&editing.kind==='routine')changes.monthly=mode.value==='monthly'?{day:monthDay.value==='last'?'last':Number(monthDay.value),time:clock.value,timeZone:zone.value.trim()}:null;
       if(editing.action!=='delete'&&editing.kind==='routine')changes.trigger=['event','webhook'].includes(mode.value)?{type:mode.value==='webhook'?'webhook':'document.saved',...(mode.value==='event'?{documentId:eventDocument.value}:{}),cooldownSeconds:Number(cooldown.value),maxDailyRuns:Number(dailyLimit.value)}:null;
-      const dates=exclude.value.trim()?exclude.value.trim().split(/[\s,]+/):[];for(const calendar of [changes.weekly,changes.monthly])if(calendar&&dates.length)calendar.excludeDates=dates;
+      const dates=[],ranges=[];for(const value of exclude.value.trim().split(/[\s,]+/).filter(Boolean)){if(value.includes('..')){const parts=value.split('..');if(parts.length!==2)throw new Error('제외 기간은 시작일..종료일 형식으로 입력하세요.');ranges.push({start:parts[0],end:parts[1]});}else dates.push(value);}for(const calendar of [changes.weekly,changes.monthly])if(calendar){if(dates.length)calendar.excludeDates=dates;if(ranges.length)calendar.excludeRanges=ranges;}
       for(const calendar of [changes.weekly,changes.monthly])if(calendar){const holidays=editing.payload.weekly?.holidayCalendar||editing.payload.monthly?.holidayCalendar;if(holidays)calendar.holidayCalendar=structuredClone(holidays);}
       if(editing.action!=='delete'&&editing.kind==='routine'&&!['weekly','monthly','event','webhook'].includes(mode.value))changes.nextAt=next.value===localDate(editing.payload.nextAt)?editing.payload.nextAt:new Date(next.value).getTime()/1000;
       await api('workspace.proposal.resolve',{id:editing.id,approved,enabled:enabled.checked,changes});showList();await load();

@@ -14,13 +14,38 @@
       root.append(node('p','field-help','전송하면 입력 내용이 '+form.serverName+'에 전달됩니다.'));
       function renderFields(schemas,parent,readers){for(const field of schemas){
         const title=field.label+(field.required?' · 필수':' · 선택'),id='elicitation-'+item.id+'-'+fieldSequence++;
+        if(field.type==='enum'){
+          const label=node('label','',title),select=node('select');label.dataset.elicitationField='';select.required=field.required;select.id=id;label.append(select);parent.append(label);const empty=node('option','','선택하세요');empty.value='';select.append(empty);
+          for(const [index,choice]of field.choices.entries()){const option=node('option','',choice.label);option.value=String(index);select.append(option);}
+          if(field.description){const help=node('p','detail-path',field.description);help.id=id+'-help';select.setAttribute('aria-describedby',help.id);parent.append(help);}
+          readers.push({key:field.key,value:()=>select.value===''?undefined:field.choices[Number(select.value)].value});continue;
+        }
+        if(field.type==='union'){
+          const group=node('fieldset','elicitation-group'),label=node('label','',title+' · 전송 타입'),select=node('select'),branches=[];group.dataset.elicitationField='';select.required=field.required;label.append(select);group.append(label);parent.append(group);
+          const empty=node('option','',field.required?'타입을 선택하세요':'전송하지 않음');empty.value='';select.append(empty);
+          const names={string:'문자열',number:'숫자',integer:'정수',boolean:'예/아니요',object:'객체',array:'목록',null:'값 없음 (null)'};
+          for(const [index,variant]of field.variants.entries()){
+            const option=node('option','',names[variant.type]);option.value=String(index);select.append(option);const body=node('fieldset','elicitation-body'),children=[];body.hidden=true;body.disabled=true;body.setAttribute('aria-label',field.label+' · '+names[variant.type]);group.append(body);
+            if(variant.type!=='null')renderFields([{...variant,required:true}],body,children);branches.push({body,value:()=>variant.type==='null'?null:children[0].value()});
+          }
+          select.onchange=()=>branches.forEach((branch,index)=>{const active=select.value===String(index);branch.body.hidden=!active;branch.body.disabled=!active;});
+          readers.push({key:field.key,value:()=>select.value===''?undefined:branches[Number(select.value)].value()});continue;
+        }
+        if(field.nullable||field.type==='null'){
+          const group=node('fieldset','elicitation-group'),label=node('label','',title),mode=node('select'),body=node('fieldset','elicitation-body'),children=[];group.dataset.elicitationField='';mode.required=field.required;label.append(mode);group.append(label);parent.append(group);
+          for(const [value,text]of [['',field.required?'전송할 값을 선택하세요':'전송하지 않음'],...(field.type==='null'?[]:[['value','값 입력']]),['null','값 없음 (null) 전송']]){const option=node('option','',text);option.value=value;mode.append(option);}
+          if(field.description)group.append(node('p','detail-path',field.description));
+          body.disabled=true;body.hidden=true;if(field.type!=='null'){group.append(body);renderFields([{...field,nullable:false,required:true}],body,children);}
+          mode.onchange=()=>{body.disabled=mode.value!=='value';body.hidden=mode.value!=='value';};
+          readers.push({key:field.key,value:()=>mode.value==='null'?null:mode.value==='value'?children[0].value():undefined});continue;
+        }
         if(field.type==='object'||field.type==='array'&&field.item){
           const group=node('fieldset','elicitation-group'),body=node('fieldset','elicitation-body');body.setAttribute('aria-label',field.label+' 입력 내용');group.dataset.elicitationField='';group.append(node('legend','',title));if(field.description)group.append(node('p','detail-path',field.description));
           let enabled=null;if(!field.required){const label=node('label','question-choice','이 항목 입력'),toggle=node('input');toggle.type='checkbox';label.prepend(toggle);group.append(label);enabled=toggle;body.disabled=true;body.hidden=true;toggle.onchange=()=>{body.disabled=!toggle.checked;body.hidden=!toggle.checked;};}group.append(body);parent.append(group);
           if(field.type==='object'){const children=[];renderFields(field.fields,body,children);readers.push({key:field.key,value:()=>enabled&&!enabled.checked?undefined:values(children)});continue;}
           body.append(node('p','field-help',field.minItems+'~'+field.maxItems+'개 항목을 입력하세요.'));
           const entries=[],list=node('div','elicitation-list'),add=node('button','secondary-button','항목 추가');add.type='button';body.append(list,add);
-          const cost=schema=>1+(schema.type==='object'?schema.fields.reduce((total,child)=>total+cost(child),0):0);
+          const cost=schema=>1+(schema.nullable?1:0)+(schema.type==='union'?schema.variants.reduce((total,variant)=>total+(variant.type==='null'?0:cost(variant)),0):schema.type==='object'?schema.fields.reduce((total,child)=>total+cost(child),0):0);
           function refresh(){add.dataset.inputLimit=String(entries.length>=field.maxItems);add.disabled=busy||entries.length>=field.maxItems;entries.forEach((entry,index)=>entry.legend.textContent='항목 '+(index+1));}
           add.onclick=()=>{
             if(busy||entries.length>=field.maxItems)return;
@@ -41,6 +66,7 @@
           readers.push({key:field.key,value:()=>input.value===''?undefined:options[Number(input.value)].value});
         }else if(['number','integer'].includes(field.type)){
           input.type='number';input.step=field.type==='integer'?'1':'any';input.required=field.required;if(field.minimum!==undefined)input.min=field.minimum;if(field.maximum!==undefined)input.max=field.maximum;readers.push({key:field.key,value:()=>input.value===''?undefined:Number(input.value)});
+          const constraints=[];if(field.exclusiveMinimum!==undefined)constraints.push(field.exclusiveMinimum+'보다 큰 값');if(field.exclusiveMaximum!==undefined)constraints.push(field.exclusiveMaximum+'보다 작은 값');if(field.multipleOf!==undefined)constraints.push(field.multipleOf+'의 배수');if(constraints.length){const help=node('p','detail-path',constraints.join(' · '));help.id=id+'-number-help';input.setAttribute('aria-describedby',[input.getAttribute('aria-describedby'),help.id].filter(Boolean).join(' '));parent.append(help);}
         }else{
           input.type={email:'email',uri:'url',date:'date'}[field.format]||'text';input.maxLength=10000;input.required=field.required&&(field.minLength??0)>0;if(field.format==='date-time')input.placeholder='2026-10-28T09:00:00+09:00';
           readers.push({key:field.key,value:()=>input.value!==''||field.required?input.value:undefined});

@@ -200,6 +200,30 @@ class WorkspaceTeamSecurityTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.remote("vault.authorize", {**scope, "allowedTeams": admin_policy})
 
+    def test_team_vault_receipt_checks_original_scope_without_reauthorizing_or_repeating_input(self):
+        params = self.vault_audit_request()
+        query = {key: value for key, value in params.items() if key != "phase"}
+        self.assertEqual(self.w.teams.vault.receipt(query), {"tracked": False})
+        self.w.teams.vault.record(params)
+        self.assertEqual(self.w.teams.vault.receipt(query), {"tracked": True, "phase": "pending"})
+        self.w.teams.vault.record({**params, "phase": "approved"})
+        member = self.w.get("team_member", self.member["id"])
+        self.w.teams.issue({"id": member["id"], "expectedRevision": member["revision"]})
+        before = self.w.all("team_vault_use")
+        with patch.object(self.w.teams.vault, "request_principals", side_effect=AssertionError("receipt must not authorize")):
+            self.assertEqual(self.w.teams.vault.receipt(query), {"tracked": True, "phase": "approved"})
+        self.assertEqual(self.w.all("team_vault_use"), before)
+        self.w.teams.vault.record({**params, "phase": "unknown"})
+        self.assertEqual(self.w.teams.vault.receipt(query), {"tracked": True, "phase": "unknown"})
+        with self.assertRaises(ValueError):
+            self.w.teams.vault.receipt({**query, "sources": [{"sourceMessageId": "other", "rootId": "other"}]})
+        for extra in ({"phase": "inserted"}, {"field": "value"}, {"allowedTeams": []}):
+            with self.assertRaises(ValueError):
+                self.w.teams.vault.receipt({**query, **extra})
+        with self.assertRaises(ValueError):
+            self.remote("vault.receipt", query)
+        self.assertEqual(self.w.teams.vault.receipt({**query, "operationId": uuid.uuid4().hex}), {"tracked": False})
+
     def test_team_vault_audit_state_and_log_roll_back_together(self):
         params = self.vault_audit_request()
         with patch.object(self.w.teams, "audit", side_effect=RuntimeError("audit unavailable")):

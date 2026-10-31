@@ -49,6 +49,7 @@ workspaceMethods.add('workspace.vault.use');
 workspaceMethods.add('workspace.vault.history');
 workspaceMethods.add('workspace.vault.scope');
 workspaceMethods.add('workspace.vault.lock.recover');
+for(const action of ['status','retry'])workspaceMethods.add('workspace.vault.team-audit.'+action);
 workspaceMethods.add('workspace.external_action.list');
 workspaceMethods.add('workspace.external_action.get');
 workspaceMethods.add('workspace.external_action.resolve');

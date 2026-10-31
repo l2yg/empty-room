@@ -3,6 +3,11 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const {withLocalStoreLock,inspectLocalStoreLock,recoverLocalStoreLock}=require('./local-store-lock.cjs');
 
+function nextRevision(item) {
+  const revision = item.revision ?? 1;
+  if (!Number.isSafeInteger(revision) || revision < 1 || revision >= Number.MAX_SAFE_INTEGER) throw new Error('비밀 항목의 변경 버전 한도에 도달했습니다. 변경하거나 일회성 입력을 수행하지 않았습니다.');
+  return revision + 1;
+}
 function allowedOrigins(values) {
   if (!Array.isArray(values) || values.length > 20) throw new Error('허용 사이트는 HTTPS 출처를 최대 20개 지정해주세요.');
   return [...new Set(values.map(value => {
@@ -141,11 +146,12 @@ class WorkspaceVault {
     const origins = allowedOrigins(params.allowedOrigins ?? existing?.allowedOrigins ?? []);
     const targets = allowedTargets(params.allowedTargets ?? existing?.allowedTargets ?? []);
     const teams = allowedTeams(params.allowedTeams ?? existing?.allowedTeams ?? []);
+    const revision = existing ? nextRevision(existing) : 1;
     let encrypted;
     try { encrypted = this.storage.encryptString(JSON.stringify(payload)).toString('base64'); }
     catch { throw new Error('운영체제 암호화에 실패해 저장하지 않았습니다.'); }
     if (encrypted.length > 100000) throw new Error('암호화한 항목이 저장 한도를 넘었습니다. 비밀 값의 크기를 줄여주세요.');
-    const item = { id: existing?.id || crypto.randomUUID(), label: params.label.trim(), kind: params.kind, encrypted, allowedOrigins: origins, allowedTargets: targets, allowedTeams:teams, revision: existing ? (existing.revision || 1) + 1 : 1, updatedAt: Date.now() };
+    const item = { id: existing?.id || crypto.randomUUID(), label: params.label.trim(), kind: params.kind, encrypted, allowedOrigins: origins, allowedTargets: targets, allowedTeams:teams, revision, updatedAt: Date.now() };
     this.write(existing ? items.map(value => value.id === item.id ? item : value) : [...items,item]);
     return { id: item.id, label: item.label, kind: item.kind, updatedAt: item.updatedAt, allowedOrigins: origins, allowedTargets: targets, allowedTeams:teams, revision: item.revision };
   }
@@ -163,7 +169,8 @@ class WorkspaceVault {
   scopeLocked(params) {
     const items = this.read(), item = items.find(item => item.id === params?.id);
     if (!item || params.expectedRevision !== (item.revision || 1)) throw new Error('비밀 항목이 변경됐습니다. 목록을 다시 확인해주세요.');
-    item.allowedOrigins = allowedOrigins(params.allowedOrigins);item.allowedTargets = allowedTargets(params.allowedTargets);item.revision = (item.revision || 1) + 1;item.updatedAt = Date.now();
+    const revision = nextRevision(item);
+    item.allowedOrigins = allowedOrigins(params.allowedOrigins);item.allowedTargets = allowedTargets(params.allowedTargets);item.revision = revision;item.updatedAt = Date.now();
     item.allowedTeams=allowedTeams(params.allowedTeams??item.allowedTeams??[]);
     this.write(items);return { updated: true };
   }
@@ -184,8 +191,9 @@ class WorkspaceVault {
     if (!['account','value','cardNumber','cardholder','expiry'].includes(field) || !allowedOrigins(item.allowedOrigins || []).includes(origin)) throw new Error('이 사이트에서 사용할 수 없는 비밀 항목입니다.');
     if (!this.allowsTarget(item,runId,workerId,turnId,messageScope)) throw new Error('이 작업에서 사용할 수 없거나 임시 사용 범위가 만료된 비밀 항목입니다.');
     if (item.allowedTargets.some(target => target.runId === runId && target.workerId === workerId && target.singleUse)) {
+      const revision = nextRevision(item);
       item.allowedTargets = item.allowedTargets.filter(target => target.runId !== runId || target.workerId !== workerId);
-      item.revision = (item.revision || 1) + 1;item.updatedAt = Date.now();
+      item.revision = revision;item.updatedAt = Date.now();
       this.write(items);
     }
     try {

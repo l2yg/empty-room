@@ -6,7 +6,7 @@ import uuid
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from apps.domains.workspace_routine_events import WorkspaceRoutineEvents, event_trigger
-from apps.domains.workspace_holidays import holiday_calendar, excluded_day, country_holidays
+from apps.domains.workspace_holidays import holiday_calendar, excluded_day, country_holidays, calendar_exclusions
 
 
 def excluded_dates(value):
@@ -21,10 +21,26 @@ def excluded_dates(value):
     return sorted(value)
 
 
+def excluded_ranges(value, dates):
+    if not isinstance(value, list) or len(value) > 24:
+        raise ValueError("제외 기간은 최대 24개 지정해주세요.")
+    result = []
+    for period in value:
+        if not isinstance(period, dict) or set(period) != {"start", "end"}:
+            raise ValueError("제외 기간의 시작일·종료일을 확인해주세요.")
+        excluded_dates([period["start"]])
+        excluded_dates([period["end"]])
+        result.append(dict(period))
+    if len({(period["start"], period["end"]) for period in result}) != len(result):
+        raise ValueError("같은 제외 기간을 중복 지정할 수 없습니다.")
+    calendar_exclusions({"excludeDates": dates, "excludeRanges": result})
+    return sorted(result, key=lambda period: (period["start"], period["end"]))
+
+
 def weekly_schedule(value):
     if value is None:
         return None
-    if not isinstance(value, dict) or not {"weekdays", "time", "timeZone"} <= set(value) or set(value) - {"weekdays", "time", "timeZone", "excludeDates", "holidayCalendar"}:
+    if not isinstance(value, dict) or not {"weekdays", "time", "timeZone"} <= set(value) or set(value) - {"weekdays", "time", "timeZone", "excludeDates", "excludeRanges", "holidayCalendar"}:
         raise ValueError("주간 일정의 요일·시각·시간대를 확인해주세요.")
     days, clock, zone = value["weekdays"], value["time"], value["timeZone"]
     if not isinstance(days, list) or not 1 <= len(days) <= 7 or any(type(day) is not int or not 0 <= day <= 6 for day in days) or len(set(days)) != len(days):
@@ -38,27 +54,28 @@ def weekly_schedule(value):
     except (ValueError, ZoneInfoNotFoundError):
         raise ValueError("사용할 수 없는 시간대입니다.") from None
     excluded = excluded_dates(value.get("excludeDates", []))
+    ranges = excluded_ranges(value.get("excludeRanges", []), excluded)
     holidays = holiday_calendar(value.get("holidayCalendar"))
-    return {"weekdays": sorted(days), "time": clock, "timeZone": zone, **({"excludeDates": excluded} if excluded else {}), **({"holidayCalendar": holidays} if holidays else {})}
+    return {"weekdays": sorted(days), "time": clock, "timeZone": zone, **({"excludeDates": excluded} if excluded else {}), **({"excludeRanges": ranges} if ranges else {}), **({"holidayCalendar": holidays} if holidays else {})}
 
 
 def monthly_schedule(value):
     if value is None:
         return None
-    if not isinstance(value, dict) or not {"day", "time", "timeZone"} <= set(value) or set(value) - {"day", "time", "timeZone", "excludeDates", "holidayCalendar"}:
+    if not isinstance(value, dict) or not {"day", "time", "timeZone"} <= set(value) or set(value) - {"day", "time", "timeZone", "excludeDates", "excludeRanges", "holidayCalendar"}:
         raise ValueError("월간 일정의 날짜·시각·시간대를 확인해주세요.")
     day = value["day"]
     if day != "last" and (type(day) is not int or not 1 <= day <= 31):
         raise ValueError("매월 날짜는 1~31 또는 last여야 합니다.")
-    clock = weekly_schedule({"weekdays": [0], "time": value["time"], "timeZone": value["timeZone"], "excludeDates": value.get("excludeDates", []), "holidayCalendar": value.get("holidayCalendar")})
-    return {"day": day, "time": clock["time"], "timeZone": clock["timeZone"], **({"excludeDates": clock["excludeDates"]} if clock.get("excludeDates") else {}), **({"holidayCalendar": clock["holidayCalendar"]} if clock.get("holidayCalendar") else {})}
+    clock = weekly_schedule({"weekdays": [0], "time": value["time"], "timeZone": value["timeZone"], "excludeDates": value.get("excludeDates", []), "excludeRanges": value.get("excludeRanges", []), "holidayCalendar": value.get("holidayCalendar")})
+    return {"day": day, "time": clock["time"], "timeZone": clock["timeZone"], **({"excludeDates": clock["excludeDates"]} if clock.get("excludeDates") else {}), **({"excludeRanges": clock["excludeRanges"]} if clock.get("excludeRanges") else {}), **({"holidayCalendar": clock["holidayCalendar"]} if clock.get("holidayCalendar") else {})}
 
 
 def next_monthly(schedule, after):
     zone = ZoneInfo(schedule["timeZone"])
     first = datetime.fromtimestamp(after, zone)
     hour, minute = map(int, schedule["time"].split(":"))
-    excluded = set(schedule.get("excludeDates", []))
+    excluded = calendar_exclusions(schedule)
     for offset in range(61 + len(excluded) * 2):
         year, month = divmod(first.year * 12 + first.month - 1 + offset, 12)
         month += 1
@@ -79,7 +96,7 @@ def next_weekly(schedule, after):
     zone = ZoneInfo(schedule["timeZone"])
     first = datetime.fromtimestamp(after, zone).date()
     hour, minute = map(int, schedule["time"].split(":"))
-    excluded = set(schedule.get("excludeDates", []))
+    excluded = calendar_exclusions(schedule)
     for offset in range(367 + len(excluded) * 7):
         day = first + timedelta(days=offset)
         if day.weekday() not in schedule["weekdays"] or excluded_day(schedule, day):

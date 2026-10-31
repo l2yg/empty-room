@@ -33,3 +33,20 @@ test('scope-only changes preserve ciphertext and version the team policy',()=>{
   assert.throws(()=>vault.scopeLocked({id:'item',expectedRevision:1,allowedOrigins:[],allowedTargets:[],allowedTeams:[]}));assert.deepEqual(items[0].allowedTeams,policy);
   vault.scopeLocked({id:'item',expectedRevision:2,allowedOrigins:[],allowedTargets:[],allowedTeams:[]});assert.deepEqual(items[0].allowedTeams,[]);assert.equal(items[0].revision,3);
 });
+
+test('exhausted revisions reject replacement, scope changes and single-use input before mutation or crypto',()=>{
+  const vault=Object.create(WorkspaceVault.prototype),target={runId:'run',workerId:'worker',turnId:'a'.repeat(64),expiresAt:Date.now()+60000,singleUse:true};
+  const item={id:'item',label:'항목',kind:'secret',encrypted:'placeholder',revision:Number.MAX_SAFE_INTEGER,allowedOrigins:['https://example.test'],allowedTargets:[target]};
+  let writes=0,cryptoCalls=0;vault.available=()=>true;vault.read=()=>[item];vault.write=()=>{writes++;};vault.storage={encryptString(){cryptoCalls++;throw new Error('unexpected encrypt');},decryptString(){cryptoCalls++;throw new Error('unexpected decrypt');}};
+  assert.throws(()=>vault.saveLocked({id:'item',expectedRevision:item.revision,label:'항목',kind:'secret',value:'placeholder'}),/버전 한도/);
+  assert.throws(()=>vault.scopeLocked({id:'item',expectedRevision:item.revision,allowedOrigins:[],allowedTargets:[]}),/버전 한도/);
+  assert.throws(()=>vault.useValueLocked('item',item.revision,'https://example.test','value','run','worker',target.turnId),/버전 한도/);
+  assert.equal(writes,0);assert.equal(cryptoCalls,0);assert.deepEqual(item.allowedTargets,[target]);assert.deepEqual(item.allowedOrigins,['https://example.test']);assert.equal(item.revision,Number.MAX_SAFE_INTEGER);
+});
+
+test('the final safe revision remains readable and does not wrap to a reusable version',()=>{
+  const vault=Object.create(WorkspaceVault.prototype);let stored={id:'item',revision:Number.MAX_SAFE_INTEGER-1,allowedOrigins:[],allowedTargets:[],encrypted:'placeholder'};
+  vault.read=()=>[structuredClone(stored)];vault.write=items=>{stored=structuredClone(items[0]);};
+  vault.scopeLocked({id:'item',expectedRevision:stored.revision,allowedOrigins:[],allowedTargets:[]});assert.equal(stored.revision,Number.MAX_SAFE_INTEGER);assert.equal(Number.isSafeInteger(stored.revision),true);
+  assert.throws(()=>vault.scopeLocked({id:'item',expectedRevision:stored.revision,allowedOrigins:[],allowedTargets:[]}),/버전 한도/);assert.equal(stored.revision,Number.MAX_SAFE_INTEGER);
+});

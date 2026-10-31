@@ -1,4 +1,5 @@
 from functools import lru_cache
+from datetime import date
 
 try:
     from holidays import country_holidays, list_supported_countries
@@ -35,8 +36,21 @@ def holiday_dates(country, subdivision, observed, year):
     return frozenset(country_holidays(country, subdiv=subdivision, observed=observed, years=year))
 
 
+def calendar_exclusions(schedule):
+    days = set(schedule.get("excludeDates", []))
+    for period in schedule.get("excludeRanges", []):
+        start, end = date.fromisoformat(period["start"]), date.fromisoformat(period["end"])
+        if not 0 <= (end - start).days < 366:
+            raise ValueError("제외 기간은 시작일부터 종료일까지 최대 366일이어야 합니다.")
+        days.update(date.fromordinal(ordinal).isoformat() for ordinal in range(start.toordinal(), end.toordinal() + 1))
+        if len(days) > 366:
+            raise ValueError("개별 날짜와 기간을 합친 제외 날짜는 최대 366일입니다.")
+    return days
+
+
 def excluded_day(schedule, day):
-    if day.isoformat() in schedule.get("excludeDates", []):
+    value = day.isoformat()
+    if value in schedule.get("excludeDates", []) or any(period["start"] <= value <= period["end"] for period in schedule.get("excludeRanges", [])):
         return True
     calendar = schedule.get("holidayCalendar")
     return bool(calendar and day in holiday_dates(calendar["country"], calendar["subdivision"], calendar["observed"], day.year))

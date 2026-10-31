@@ -37,6 +37,26 @@ class WorkspaceRoutineTests(unittest.TestCase):
         schedule = weekly_schedule({"weekdays": [0], "time": "09:00", "timeZone": "UTC", "excludeDates": dates})
         self.assertEqual(next_weekly(schedule, stamp("2026-10-26T00:00:00+00:00")), (first + timedelta(weeks=366, hours=9)).replace(tzinfo=datetime.fromisoformat("2026-01-01T00:00:00+00:00").tzinfo).timestamp())
 
+    def test_exclusion_ranges_include_endpoints_and_combine_with_individual_dates(self):
+        stamp = lambda value: datetime.fromisoformat(value).timestamp()
+        schedule = weekly_schedule({"weekdays": list(range(7)), "time": "09:00", "timeZone": "UTC", "excludeRanges": [{"start": "2026-10-26", "end": "2026-10-28"}], "excludeDates": ["2026-10-29"]})
+        self.assertEqual(next_weekly(schedule, stamp("2026-10-26T00:00:00+00:00")), stamp("2026-10-30T09:00:00+00:00"))
+        monthly = monthly_schedule({"day": "last", "time": "09:00", "timeZone": "UTC", "excludeRanges": [{"start": "2026-10-01", "end": "2026-11-30"}]})
+        self.assertEqual(next_monthly(monthly, stamp("2026-10-01T00:00:00+00:00")), stamp("2026-12-31T09:00:00+00:00"))
+        overlap = weekly_schedule({**schedule, "excludeRanges": [{"start": "2026-10-26", "end": "2026-10-28"}, {"start": "2026-10-27", "end": "2026-10-29"}]})
+        self.assertEqual(next_weekly(overlap, stamp("2026-10-26T00:00:00+00:00")), stamp("2026-10-30T09:00:00+00:00"))
+
+    def test_invalid_ranges_and_combined_exclusion_limits_fail_closed(self):
+        invalid = [None, {}, [{"start": "2026-02-30", "end": "2026-03-01"}], [{"start": "2026-10-28", "end": "2026-10-26"}], [{"start": "2026-01-01", "end": "2027-01-02"}], [{"start": "2026-01-01", "end": "2026-01-01", "extra": True}], [{"start": "2026-01-01", "end": "2026-01-01"}] * 2]
+        for ranges in invalid:
+            for normalize, base in ((weekly_schedule, {"weekdays": [0]}), (monthly_schedule, {"day": 1})):
+                with self.subTest(ranges=ranges), self.assertRaises(ValueError):
+                    normalize({**base, "time": "09:00", "timeZone": "UTC", "excludeRanges": ranges})
+        base = {"weekdays": [0], "time": "09:00", "timeZone": "UTC", "excludeRanges": [{"start": "2026-01-01", "end": "2027-01-01"}]}
+        self.assertEqual(len(weekly_schedule(base)["excludeRanges"]), 1)
+        with self.assertRaises(ValueError):
+            weekly_schedule({**base, "excludeDates": ["2027-01-02"]})
+
     def test_invalid_or_duplicate_exclusion_dates_are_rejected(self):
         for dates in (None, "2026-01-01", [True], ["2026-01-01"] * 2, ["2026-02-30"], ["20260101"], ["2026-1-01"], ["2026-01-01T00:00"], [str(index) for index in range(367)]):
             for normalize, base in ((weekly_schedule, {"weekdays": [0]}), (monthly_schedule, {"day": 1})):

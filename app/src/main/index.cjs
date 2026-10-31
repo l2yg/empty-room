@@ -2,6 +2,7 @@ const { app, BrowserWindow, ipcMain, dialog, shell, Menu, clipboard, nativeImage
 const { installMediaProtocol } = require('./workspace-media.cjs');
 const { captureToolResult } = require('./workspace-tool-results.cjs');
 const { WorkspaceVault } = require('./workspace-vault.cjs');
+const { WorkspaceVaultAuditOutbox } = require('./workspace-vault-audit-outbox.cjs');
 const { WorkspaceMcpConfig } = require('./workspace-mcp-config.cjs');
 const { WorkspaceCommandRules } = require('./workspace-command-rules.cjs');
 const { WorkspaceTerminalHistory } = require('./workspace-terminal-history.cjs');
@@ -35,6 +36,7 @@ const browserProcess = process.argv.includes('--room-browser');
 let commandRules,commandRulesSaving=false,commandRulesReloading=false;
 let terminalHistory;
 let artifactOutbox;
+let vaultAuditOutbox;
 const artifactRelinks=new Set();
 const browserPrepared = browserProcess ? prepareBrowserProcess(app) : false;
 const primaryInstance = browserProcess || app.requestSingleInstanceLock();
@@ -130,6 +132,7 @@ app.whenReady().then(async () => {
   chatAttachments = new ChatAttachments(app);
   artifactOutbox = new WorkspaceArtifactOutbox(app);
   const workspaceVault = new WorkspaceVault(app, safeStorage);
+  vaultAuditOutbox = new WorkspaceVaultAuditOutbox(app);
   const workspaceMcpConfig = new WorkspaceMcpConfig();
   ipcMain.handle('room:attachments', async (event, action, params = {}) => {
     trusted(event);
@@ -201,6 +204,7 @@ app.whenReady().then(async () => {
     publishRoom('room:event', event);
   });
   const starting = backend.start().catch(error => { startupError = error.message; });
+  starting.then(()=>{if(!startupError)return vaultAuditOutbox.recover(backend);}).catch(()=>console.error('팀 비밀 감사 복구를 완료하지 못했습니다. 다음 비밀 사용 전에 다시 확인합니다.'));
   ipcMain.on('room:close-prepared',(event,packet)=>{
     try{trusted(event);if(!closePreparation||packet?.token!==closePreparation.token||typeof packet.ok!=='boolean'||!Array.isArray(packet.errors)||packet.errors.length>20||packet.errors.some(value=>typeof value!=='string'||value.length>500))return;closePreparation.resolve({ok:packet.ok,errors:packet.errors});}catch{}
   });
@@ -448,6 +452,11 @@ app.whenReady().then(async () => {
       }finally{commandRulesSaving=false;}
     }
     if(method==='workspace.vault.list')return workspaceVault.list();
+    if(method==='workspace.vault.team-audit.status')return vaultAuditOutbox.summary();
+    if(method==='workspace.vault.team-audit.retry'){
+      await starting;if(startupError)throw new Error(startupError);trusted(event);
+      const result=await vaultAuditOutbox.recover(backend);return {...result,...await vaultAuditOutbox.summary()};
+    }
     if(method==='workspace.external_action.execute'){
       const item=await backend.request('workspace.external_action.get',{id:params?.id});
       if(item.status!=='approved')return item;
@@ -472,11 +481,12 @@ app.whenReady().then(async () => {
       return backend.request(method,params);
     }
     if(method==='workspace.vault.lock.recover'){
-      const prepared=workspaceVault.lockRecovery(params?.target);
+      const store=['team-audit','team-audit-recovery'].includes(params?.target)?vaultAuditOutbox:workspaceVault;
+      const prepared=store.lockRecovery(params?.target);
       if(!prepared.lock)return {recovered:false,missing:true};
       const result=await nativeDialog(event,parent=>dialog.showMessageBox(parent,{type:'warning',title:'저장소 잠금 복구',message:'다른 앱과 이전 버전을 모두 종료했나요?',detail:'현재 앱을 제외하고 이 저장소를 사용하는 모든 앱을 종료한 경우에만 계속하세요. 소유자를 확인할 수 없는 구형 잠금은 다른 앱의 사용 여부를 판별할 수 없습니다. 잠금 파일은 복구용 이름으로 보존하며 비밀 값과 사용 기록은 변경하지 않습니다.',buttons:['취소','다른 앱 종료 확인 · 잠금 복구'],defaultId:0,cancelId:0,noLink:true}));
       if(result.response!==1)return {recovered:false,canceled:true};
-      trusted(event);return workspaceVault.recoverLock(prepared.target,prepared.lock.fingerprint);
+      trusted(event);return store.recoverLock(prepared.target,prepared.lock.fingerprint);
     }
     if(['workspace.vault.save','workspace.vault.scope'].includes(method)){
       const prepared=vaultScopeParams(params,workspaceVault),previous=prepared.id?workspaceVault.list().items.find(item=>item.id===prepared.id):null;
@@ -488,11 +498,14 @@ app.whenReady().then(async () => {
     if(method==='workspace.vault.delete')return workspaceVault.delete(params?.id,params?.expectedRevision);
     if(method==='workspace.vault.history')return workspaceVault.history().slice(-100).reverse();
     if(method==='workspace.vault.use'){
+      await starting;if(startupError)throw new Error(startupError);trusted(event);
+      await vaultAuditOutbox.recover(backend);
+      return vaultAuditOutbox.attempt(async auditDelivery=>{
       if(!['account','value','cardNumber','cardholder','expiry'].includes(params?.field)||typeof params.runId!=='string'||typeof params.workerId!=='string')throw new Error('비밀을 입력할 브라우저와 항목을 선택해주세요.');
       const metadata=workspaceVault.list(),item=metadata.items.find(item=>item.id===params.id);
       if(!metadata.available||!item||item.revision!==params.expectedRevision)throw new Error('저장소와 항목 버전을 다시 확인해주세요.');
       const auditId=await workspaceVault.beginUse(item,params.field,params.runId,params.workerId);let inputStarted=false,origin='',teamAuditScope=null;
-      const teamAudit=async phase=>{if(!teamAuditScope)return true;const result=await backend.request('workspace.runtime.team.vault.audit',{...teamAuditScope,operationId:auditId,phase});if(phase==='pending'&&result.tracked===false){teamAuditScope=null;return true;}if(result.tracked!==true||result.phase!==phase)throw new Error('비밀 사용의 팀 감사 기록을 확인하지 못했습니다.');return true;};
+      const teamAudit=async phase=>{if(!teamAuditScope)return true;const packet={...teamAuditScope,operationId:auditId,phase};auditDelivery.stage(packet);const result=await backend.request('workspace.runtime.team.vault.audit',packet);if(phase==='pending'&&result.tracked===false){auditDelivery.complete(auditId);teamAuditScope=null;return true;}if(result.tracked!==true||result.phase!==phase)throw new Error('비밀 사용의 팀 감사 기록을 확인하지 못했습니다.');if(!['pending','approved'].includes(phase))auditDelivery.complete(auditId);return true;};
       try{
       if(!workspaceVault.allowsTarget(item,params.runId,params.workerId,workspaceRuntime.vaultTurn(params.runId,params.workerId),workspaceRuntime.vaultMessage(params.runId,params.workerId)))throw new Error('현재 메시지/작업의 사용을 허용한 뒤 다시 시도해주세요. 임시 범위는 대상 변경·작업 종료·앱 재시작·15분 경과 시 만료됩니다.');
       const attempt=await workspaceRuntime.prepareVaultUse(params.runId,params.workerId,item.allowedTeams||[]),scopeCurrent=()=>{trusted(event);if(!attempt.current())throw new Error('비밀 사용 시도 이후 현재 요청이 변경됐습니다. 입력을 중단하고 처음부터 검토하세요.');};scopeCurrent();
@@ -524,6 +537,7 @@ app.whenReady().then(async () => {
         if(inputStarted)throw new Error('비밀 입력 결과를 확인하지 못했습니다. 중복 입력하지 말고 브라우저를 직접 확인하세요.');
         throw error;
       }
+      });
     }
     if(method==='workspace.message.send'){
       await starting;if(startupError)throw new Error(startupError);trusted(event);
@@ -734,7 +748,7 @@ app.on('before-quit', event => {
   closing = true;
   (async () => {
     const failures = [];
-    for (const stop of [() => workspaceRemote?.stop(), () => workspaceRemoteUploadBridge?workspaceRemoteUploadBridge.close():workspaceRemoteUploads?.close(), () => workspaceWebhooks?.stop(), () => workspaceWebhookSignatures?.flush(), () => workspaceSpeech?.close(), () => workspaceRuntime?.close(), () => embeddedBrowsers?.close(), () => orchestrator?.close({ terminate: false }), () => terminals?.close(), () => backend?.close()]) {
+    for (const stop of [() => workspaceRemote?.stop(), () => workspaceRemoteUploadBridge?workspaceRemoteUploadBridge.close():workspaceRemoteUploads?.close(), () => workspaceWebhooks?.stop(), () => workspaceWebhookSignatures?.flush(), () => workspaceSpeech?.close(), () => vaultAuditOutbox?.close(), () => workspaceRuntime?.close(), () => embeddedBrowsers?.close(), () => orchestrator?.close({ terminate: false }), () => terminals?.close(), () => backend?.close()]) {
       try { await stop(); } catch (error) { failures.push(error.message); }
     }
     if (failures.length) console.error('앱 종료 정리 실패:', failures.join('\n'));

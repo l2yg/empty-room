@@ -45,12 +45,10 @@ class WorkspaceTeamVault:
                 raise PermissionError("이 비밀 항목의 사용을 허용하지 않은 팀 또는 역할의 요청입니다.")
         return {"allowed": True}
 
-    def record(self, params):
-        if not isinstance(params, dict) or set(params) != {"conversationId", "agentId", "sources", "operationId", "phase"}:
-            raise ValueError("비밀 사용 감사 요청 항목을 확인해주세요.")
-        operation, phase, sources = params["operationId"], params["phase"], params["sources"]
-        if not isinstance(operation, str) or not re.fullmatch(r"[a-f0-9-]{32,36}", operation) or not isinstance(phase, str) or phase not in {"pending", "approved", "canceled", "failed", "inserted", "unknown"}:
-            raise ValueError("비밀 사용 감사 ID와 단계를 확인해주세요.")
+    def receipt_identity(self, params):
+        operation, sources = params["operationId"], params["sources"]
+        if not isinstance(operation, str) or not re.fullmatch(r"[a-f0-9-]{32,36}", operation):
+            raise ValueError("비밀 사용 감사 ID를 확인해주세요.")
         if not isinstance(sources, list) or not sources or len(sources) > 128 or any(not isinstance(item, dict) or set(item) != {"sourceMessageId", "rootId"} or any(not isinstance(value, str) or not value or len(value) > 240 for value in item.values()) for item in sources):
             raise ValueError("현재 작업의 출발 요청 목록을 확인해주세요.")
         if len({item["sourceMessageId"] for item in sources}) != len(sources):
@@ -60,6 +58,31 @@ class WorkspaceTeamVault:
         agent_id = w.text(params["agentId"], "에이전트", 240)
         identity = hashlib.sha256(json.dumps([conversation_id, agent_id, operation]).encode()).hexdigest()
         signature = hashlib.sha256(json.dumps(sources, sort_keys=True).encode()).hexdigest()
+        return conversation_id, agent_id, identity, signature
+
+    def receipt(self, params):
+        """Inspect one host-owned attempt without granting permission or replaying input."""
+        if not isinstance(params, dict) or set(params) != {"conversationId", "agentId", "sources", "operationId"}:
+            raise ValueError("비밀 사용 감사 확인 항목을 확인해주세요.")
+        _, _, identity, signature = self.receipt_identity(params)
+        row = self.workspace.db.execute("SELECT data FROM workspace_objects WHERE kind='team_vault_use' AND id=?", (identity,)).fetchone()
+        if not row:
+            return {"tracked": False}
+        item = json.loads(row[0])
+        if item["sourceSignature"] != signature:
+            raise ValueError("기존 비밀 사용 감사의 출발 요청과 다릅니다.")
+        if item["phase"] not in {"pending", "approved", "canceled", "failed", "inserted", "unknown"}:
+            raise ValueError("비밀 사용 감사의 저장 단계를 확인할 수 없습니다.")
+        return {"tracked": True, "phase": item["phase"]}
+
+    def record(self, params):
+        if not isinstance(params, dict) or set(params) != {"conversationId", "agentId", "sources", "operationId", "phase"}:
+            raise ValueError("비밀 사용 감사 요청 항목을 확인해주세요.")
+        operation, phase, sources = params["operationId"], params["phase"], params["sources"]
+        if not isinstance(phase, str) or phase not in {"pending", "approved", "canceled", "failed", "inserted", "unknown"}:
+            raise ValueError("비밀 사용 감사 단계를 확인해주세요.")
+        conversation_id, agent_id, identity, signature = self.receipt_identity(params)
+        w = self.workspace
         with w.db:
             if not w.db.in_transaction:
                 w.db.execute("BEGIN IMMEDIATE")

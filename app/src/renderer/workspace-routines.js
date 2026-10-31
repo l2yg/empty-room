@@ -30,8 +30,8 @@
   const monthDay=field('month-day','매월 실행일','select');for(const value of [...Array.from({length:31},(_,index)=>String(index+1)),'last']){const option=node('option','',value==='last'?'말일':value+'일');option.value=value;monthDay.append(option);}
   const clock=field('clock','실행 시각');clock.type='time';clock.value='09:00';
   const zone=field('zone','시간대 · 예: Asia/Seoul');zone.maxLength=100;
-  const exclude=field('exclude-dates','제외 날짜 · YYYY-MM-DD, 줄바꿈 또는 쉼표로 구분','textarea');exclude.rows=3;exclude.maxLength=4400;
-  const excludeHelp=node('p','field-help','휴일·휴무일을 최대 366개 지정할 수 있습니다. 위 시간대의 날짜로 예약만 건너뛰며, 지금 실행은 제외하지 않습니다.');form.append(excludeHelp);
+  const exclude=field('exclude-dates','제외 날짜 또는 기간 · YYYY-MM-DD 또는 YYYY-MM-DD..YYYY-MM-DD','textarea');exclude.rows=3;exclude.maxLength=5000;
+  const excludeHelp=node('p','field-help','줄바꿈 또는 쉼표로 구분합니다. 기간은 양 끝 날짜를 포함하며 최대 24개, 개별 날짜와 합친 실제 제외일은 최대 366일입니다. 위 시간대의 예약만 건너뛰며 지금 실행은 제외하지 않습니다.');form.append(excludeHelp);
   const holidayCountry=field('holiday-country','공휴일 제외 국가','select'),holidaySubdivision=field('holiday-subdivision','공휴일 지역','select'),holidayObserved=field('holiday-observed','대체공휴일 포함');holidayObserved.type='checkbox';holidayObserved.checked=true;
   let calendarInfo={available:false,countries:{}};
   const holidayHelp=node('p','field-help','선택한 국가·지역의 공휴일을 일정 시간대의 날짜로 제외합니다. 법정 임시공휴일과 최신 변경은 데이터 버전에 따라 다를 수 있습니다.');form.append(holidayHelp);
@@ -77,6 +77,7 @@
       if(routine.trigger?.type==='webhook')section.append(webhooks.card(routine));
       const holiday=routine.weekly?.holidayCalendar||routine.monthly?.holidayCalendar;if(holiday)section.append(node('p','field-help','공휴일 제외 · '+holiday.country+(holiday.subdivision?' / '+holiday.subdivision:'')+(holiday.observed?' · 대체공휴일 포함':'')));
       const exclusions=(routine.weekly||routine.monthly)?.excludeDates;if(exclusions?.length)section.append(node('p','muted','제외 날짜 · '+exclusions.length+'일'));
+      const ranges=(routine.weekly||routine.monthly)?.excludeRanges;if(ranges?.length)section.append(node('p','muted','제외 기간 · '+ranges.map(period=>period.start+' ~ '+period.end).join(', ')));
       if(routine.skillIds?.length)section.append(node('p','muted','스킬 · '+routine.skillIds.map(id=>skills.find(skill=>skill.id===id)?.name||'삭제된 스킬').join(', ')));
       const controls=node('div','detail-actions');controls.append(
         action(routine.enabled?'일시정지':'자동 실행 켜기',()=>api('workspace.routine.save',{id:routine.id,enabled:!routine.enabled})),
@@ -108,7 +109,7 @@
     mode.value=routine?.trigger?(routine.trigger.type==='webhook'?'webhook':'event'):routine?.monthly?'monthly':routine?.weekly?'weekly':routine?.intervalSeconds?'interval':'once';monthDay.value=String(routine?.monthly?.day||1);interval.value=String((routine?.intervalSeconds||3600)/60);next.value=localDate(routine?.nextAt||Date.now()/1000+300);enabled.checked=routine?.enabled||false;
     renderDocuments(routine?.trigger?.documentId||'');cooldown.value=String(routine?.trigger?.cooldownSeconds||300);dailyLimit.value=String(routine?.trigger?.maxDailyRuns||10);
     for(const input of week.querySelectorAll('input'))input.checked=(routine?.weekly?.weekdays||[0,1,2,3,4]).includes(Number(input.value));clock.value=routine?.monthly?.time||routine?.weekly?.time||'09:00';zone.value=routine?.monthly?.timeZone||routine?.weekly?.timeZone||Intl.DateTimeFormat().resolvedOptions().timeZone;syncMode();
-    exclude.value=(routine?.weekly?.excludeDates||routine?.monthly?.excludeDates||[]).join('\n');exclude.parentElement.hidden=excludeHelp.hidden=!['weekly','monthly'].includes(mode.value);
+    exclude.value=[...(routine?.weekly?.excludeDates||routine?.monthly?.excludeDates||[]),...(routine?.weekly?.excludeRanges||routine?.monthly?.excludeRanges||[]).map(period=>period.start+'..'+period.end)].join('\n');exclude.parentElement.hidden=excludeHelp.hidden=!['weekly','monthly'].includes(mode.value);
     fillHolidayCountries(routine?.weekly?.holidayCalendar||routine?.monthly?.holidayCalendar);syncHolidays();
     syncEvent();
     form.hidden=false;list.hidden=true;fields.title.focus();
@@ -119,7 +120,7 @@
       params.skillInputs=Object.fromEntries(params.skillIds.map(id=>[id,Object.fromEntries([...skillChoices.querySelectorAll('input[data-skill-id]:not(:disabled)')].filter(input=>input.dataset.skillId===id).map(input=>[input.dataset.variable,input.value]))]));
       params.weekly=mode.value==='weekly'?{weekdays:[...week.querySelectorAll('input:checked')].map(input=>Number(input.value)),time:clock.value,timeZone:zone.value.trim()}:null;
       params.monthly=mode.value==='monthly'?{day:monthDay.value==='last'?'last':Number(monthDay.value),time:clock.value,timeZone:zone.value.trim()}:null;
-      const dates=exclude.value.trim()?exclude.value.trim().split(/[\s,]+/):[];for(const calendar of [params.weekly,params.monthly])if(calendar&&dates.length)calendar.excludeDates=dates;
+      const dates=[],ranges=[];for(const value of exclude.value.trim().split(/[\s,]+/).filter(Boolean)){if(value.includes('..')){const parts=value.split('..');if(parts.length!==2)throw new Error('제외 기간은 시작일..종료일 형식으로 입력하세요.');ranges.push({start:parts[0],end:parts[1]});}else dates.push(value);}for(const calendar of [params.weekly,params.monthly])if(calendar){if(dates.length)calendar.excludeDates=dates;if(ranges.length)calendar.excludeRanges=ranges;}
       for(const calendar of [params.weekly,params.monthly])if(calendar&&holidayCountry.value)calendar.holidayCalendar={country:holidayCountry.value,subdivision:holidaySubdivision.value||null,observed:holidayObserved.checked};
       params.trigger=['event','webhook'].includes(mode.value)?{type:mode.value==='webhook'?'webhook':'document.saved',...(mode.value==='event'?{documentId:eventDocument.value}:{}),cooldownSeconds:Number(cooldown.value),maxDailyRuns:Number(dailyLimit.value)}:null;
       if(!['weekly','monthly','event','webhook'].includes(mode.value)&&(!editing||next.value!==localDate(editing.nextAt)))params.nextAt=new Date(next.value).getTime()/1000;

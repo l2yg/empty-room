@@ -1,6 +1,7 @@
 import hashlib
 import json
 import time
+from apps.domains.workspace_presentation_paragraph import EDIT_STYLE_KEYS
 from apps.domains.workspace_presentation_drafts import WorkspacePresentationDrafts
 
 
@@ -107,8 +108,10 @@ class WorkspacePresentationProposals:
             draft = WorkspacePresentationDrafts(self.workspace).read(params)["draft"]
             if not draft or draft["draftRevision"] != params.get("expectedRevision"):
                 raise ValueError("PPTX 편집 초안이 변경됐습니다. 검토 내용을 다시 확인해주세요.")
-            actual = {(edit.get("target", "slide"), edit["slideIndex"], edit["textIndex"]): (edit["text"], bool(edit.get("removeParagraph"))) for edit in draft["edits"]}
-            if any(actual.get((item["edits"][index].get("target", "slide"), item["edits"][index]["slideIndex"], item["edits"][index]["textIndex"])) != (item["edits"][index]["text"], bool(item["edits"][index].get("removeParagraph"))) for index in selected):
+            def edit_value(edit):
+                return (edit["text"], bool(edit.get("removeParagraph")), tuple((name in edit, edit.get(name)) for name in EDIT_STYLE_KEYS))
+            actual = {(edit.get("target", "slide"), edit["slideIndex"], edit["textIndex"]): edit_value(edit) for edit in draft["edits"]}
+            if any(actual.get((item["edits"][index].get("target", "slide"), item["edits"][index]["slideIndex"], item["edits"][index]["textIndex"])) != edit_value(item["edits"][index]) for index in selected):
                 raise ValueError("제안 텍스트가 초안에 보관되지 않았습니다. 원본은 변경하지 않았습니다.")
         item.update(status=status, resolvedAt=time.time(), selectedIndexes=selected)
         self.workspace.put("presentation_proposal", item)

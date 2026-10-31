@@ -11,15 +11,22 @@
       notesBody.append(node('p','field-help',notes?.message||'이 슬라이드의 발표자 노트를 확인할 수 없습니다.'));
       if(!notes?.available)return;
       if(Array.isArray(notes.fields)){
-        notesBody.append(node('p','field-help',notes.createdInCopy?'원본에는 노트가 없습니다. 입력한 노트는 초안에 보관하고 PPTX 사본 저장 시 새 파일로 만듭니다. 입력을 비우면 생성하지 않습니다. 기본 노트 배치이며 원본 슬라이드는 유지합니다.':'기존 노트의 텍스트 구간과 빈 문단을 편집합니다. 전체 입력 위치는 최대 200개이며 이를 넘는 빈 문단은 표시하지 않습니다. 사본 저장과 초안 보관에 함께 포함됩니다. 서식 변경은 지원하지 않습니다.'));
+        notesBody.append(node('p','field-help',notes.createdInCopy?'원본에는 노트가 없습니다. 텍스트 또는 문자 서식을 지정한 노트를 초안에 보관하고 PPTX 사본에 새 파일로 만듭니다. 모두 되돌리면 생성하지 않습니다. 기본 노트 배치이며 원본 슬라이드는 유지합니다.':'기존 노트의 일반 텍스트 구간과 빈 문단을 편집합니다. 굵기·기울임·글자 크기는 구조를 확인한 구간과 추가 문단에서 변경할 수 있습니다. 입력 위치는 최대 200개입니다.'));
         const shown=[...notes.fields],start=notes.appendIndex;
-        if(Number.isInteger(start)){const edits=[...patches.values()].filter(item=>item.target==='notes'&&item.slideIndex===loaded.slideIndex&&item.textIndex>=start),end=Math.min(200,Math.max(start,paragraphCounts.get(loaded.slideIndex)||start,...edits.map(item=>item.textIndex+1)));for(let index=start;index<end;index++)shown.push({index,text:'',label:'추가 노트 문단',readOnly:false,newParagraph:true});addParagraph=node('button','secondary-button','노트 문단 추가');addParagraph.type='button';addParagraph.disabled=end>=200;addParagraph.onclick=()=>{if(busy||!draftReady||loaded.readOnlyReason||end>=200)return;paragraphCounts.set(loaded.slideIndex,end+1);renderNotes();sync();noteFields.at(-1)?.input.focus();};notesBody.append(node('p','field-help','내용을 입력한 추가 문단만 초안과 사본에 포함합니다. 기존 구간 번호를 유지하며 마지막 노트 본문에 추가합니다.'),addParagraph);}
+        if(Number.isInteger(start)){const edits=[...patches.values()].filter(item=>item.target==='notes'&&item.slideIndex===loaded.slideIndex&&item.textIndex>=start),end=Math.min(200,Math.max(start,paragraphCounts.get(loaded.slideIndex)||start,...edits.map(item=>item.textIndex+1)));for(let index=start;index<end;index++)shown.push({index,text:'',label:'추가 노트 문단',readOnly:false,newParagraph:true,boldEditable:true,italicEditable:true,fontSizeEditable:true});addParagraph=node('button','secondary-button','노트 문단 추가');addParagraph.type='button';addParagraph.disabled=end>=200;addParagraph.onclick=()=>{if(busy||!draftReady||loaded.readOnlyReason||end>=200)return;paragraphCounts.set(loaded.slideIndex,end+1);renderNotes();sync();noteFields.at(-1)?.input.focus();};notesBody.append(node('p','field-help','텍스트 또는 문자 서식을 지정한 추가 문단을 초안과 사본에 포함합니다. 기존 구간 번호를 유지하며 마지막 노트 본문에 추가합니다.'),addParagraph);}
         for(const field of shown){
+          if(field.newParagraph)for(const name of ['underline','fontFamily','color'])if(field[name+'Editable']===undefined)field[name+'Editable']=true;
+          if(field.newParagraph&&field.alignmentStart===undefined){field.alignmentStart=field.index;field.alignmentEditable=true;}
+          if(field.newParagraph)for(const name of ['lineSpacing','spaceBefore','spaceAfter'])if(field[name+'Editable']===undefined)field[name+'Editable']=true;
+          if(field.newParagraph)for(const name of ['leftMargin','rightMargin','indent','level'])if(field[name+'Editable']===undefined)field[name+'Editable']=true;
+          if(field.newParagraph&&field.bulletEditable===undefined)field.bulletEditable=true;
+          if(field.newParagraph&&field.tabsEditable===undefined)field.tabsEditable=true;
           const removal=patches.get(key(loaded.slideIndex,field.paragraphStart,'notes'))?.removeParagraph;
           if(removal&&field.index!==field.paragraphStart)continue;
           const group=node('div','document-editor');
           if(removal)group.append(node('p','field-help','이 노트 문단을 사본에서 삭제합니다. 복원하면 원본 문단으로 돌아갑니다.'));
           else{const label=node('label','document-editor',field.label+' · 노트 텍스트 '+(field.index+1)+(field.emptyParagraph?' · 빈 문단':'')+(field.readOnly?' · 자동 필드/읽기 전용':'')),input=node('textarea');input.rows=3;input.maxLength=10000;input.value=patches.get(key(loaded.slideIndex,field.index,'notes'))?.text??field.text;input.oninput=()=>editText(input,field,'notes');label.append(input);group.append(label);noteFields.push({input,field});}
+          if(!removal)appendStyleControls(noteFields.at(-1),group,'notes');
           if(field.paragraphEditable&&field.index===field.paragraphStart&&!notes.createdInCopy){const remove=node('button','secondary-button',removal?'원본 문단 복원':'문단 삭제');remove.type='button';remove.disabled=busy||!draftReady||!!loaded.readOnlyReason;remove.onclick=()=>{if(busy||!draftReady||loaded.readOnlyReason)return;const updated=new Map(patches);for(const member of notes.fields.filter(item=>item.paragraphStart===field.index))updated.delete(key(loaded.slideIndex,member.index,'notes'));if(!removal)updated.set(key(loaded.slideIndex,field.index,'notes'),{slideIndex:loaded.slideIndex,textIndex:field.index,target:'notes',text:'',removeParagraph:true});if(updated.size>1000){error.textContent='누적 편집은 최대 1,000구간입니다.';return;}patches=updated;renderNotes();sync();scheduleDraft();};group.append(remove);}
           notesBody.append(group);
         }
@@ -46,17 +53,87 @@
     }
     const key=(slide,index,target='slide')=>(target==='notes'?'notes:':'')+slide+':'+index;
     const signature=()=>JSON.stringify({edits:[...patches.values()].sort((a,b)=>a.slideIndex-b.slideIndex||(a.target||'slide').localeCompare(b.target||'slide')||a.textIndex-b.textIndex),slideOrder,deletedSlides:[...deletedSlides].sort((a,b)=>a-b)});
-    const editLabel=edit=>(edit.removeParagraph?'노트 문단 삭제 · 시작 구간 ':edit.target==='notes'?'노트 텍스트 ':'텍스트 ')+(edit.textIndex+1);
-    const copyEdit=edit=>({slideIndex:edit.slideIndex,textIndex:edit.textIndex,text:edit.text,...(edit.target?{target:edit.target}:{}),...(edit.removeParagraph?{removeParagraph:true}:{})});
+    const boldLabel=value=>value===null?'상속':value?'굵게':'보통';
+    const underlineNames={none:'없음',words:'단어만',sng:'한 줄',dbl:'두 줄',heavy:'굵은 선',dotted:'점선',dottedHeavy:'굵은 점선',dash:'파선',dashHeavy:'굵은 파선',dashLong:'긴 파선',dashLongHeavy:'굵은 긴 파선',dotDash:'일점쇄선',dotDashHeavy:'굵은 일점쇄선',dotDotDash:'이점쇄선',dotDotDashHeavy:'굵은 이점쇄선',wavy:'물결선',wavyHeavy:'굵은 물결선',wavyDbl:'두 줄 물결선'};
+    const alignmentNames={l:'왼쪽',ctr:'가운데',r:'오른쪽',just:'양쪽',justLow:'낮은 양쪽',dist:'균등 분할',thaiDist:'태국어 균등 분할'};
+    const tabNames={l:'왼쪽',ctr:'가운데',r:'오른쪽',dec:'소수점'};
+    const marginKeys=['leftMargin','rightMargin','indent'],paragraphKeys=['alignment','lineSpacing','spaceBefore','spaceAfter',...marginKeys,'level','bullet','tabs'],pointKeys=['fontSize','lineSpacing','spaceBefore','spaceAfter'];
+    const styleEqual=(left,right)=>left===right||Array.isArray(left)&&Array.isArray(right)&&left.length===right.length&&left.every((tab,index)=>tab.position===right[index].position&&tab.alignment===right[index].alignment)||left?.unit==='percent'&&right?.unit==='percent'&&left.value===right.value||left?.kind===right?.kind&&left?.kind!==undefined&&(left.kind==='none'||left.kind==='char'&&left.char===right.char||left.kind==='auto'&&left.scheme===right.scheme&&Object.hasOwn(left,'startAt')===Object.hasOwn(right,'startAt')&&left.startAt===right.startAt);
+    const styleKeys=['bold','italic','fontSize','underline','fontFamily','color',...paragraphKeys],styleEdits=edit=>Object.fromEntries(styleKeys.filter(name=>Object.hasOwn(edit||{},name)).map(name=>[name,Array.isArray(edit[name])?edit[name].map(tab=>({position:tab.position,alignment:tab.alignment})):edit[name]?.unit==='percent'?{unit:'percent',value:edit[name].value}:edit[name]])),hasStyle=edit=>styleKeys.some(name=>Object.hasOwn(edit||{},name));
+    const styleNames={bold:'굵기',italic:'기울임',fontSize:'크기',underline:'밑줄',fontFamily:'글꼴',color:'문자 색상',alignment:'문단 정렬',lineSpacing:'줄 간격',spaceBefore:'문단 앞 간격',spaceAfter:'문단 뒤 간격',leftMargin:'왼쪽 여백',rightMargin:'오른쪽 여백',indent:'첫 줄 들여쓰기',level:'문단 수준',bullet:'글머리표',tabs:'문단 탭'};
+    const numberSchemeLabel=scheme=>{const prefixes=[['alphaLc','영문 소문자'],['alphaUc','영문 대문자'],['romanLc','로마 소문자'],['romanUc','로마 대문자'],['circleNumDb','전각 원문자'],['circleNumWdBlack','검은 원문자'],['circleNumWdWhite','흰 원문자'],['arabicDb','전각 숫자'],['ea1Chs','중국어 간체'],['ea1Cht','중국어 번체'],['ea1JpnChsDb','일본어 전각'],['ea1JpnKor','일본어·한국어'],['arabic1','아랍식 1'],['arabic2','아랍식 2'],['hebrew2','히브리어'],['thaiAlpha','태국 문자'],['thaiNum','태국 숫자'],['hindiAlpha1','힌디어 문자 1'],['hindiAlpha','힌디어 문자'],['hindiNum','힌디어 숫자'],['arabic','숫자']];const prefix=prefixes.find(([value])=>scheme.startsWith(value));return (prefix?.[1]||'번호')+' · '+(scheme.endsWith('ParenBoth')?'양쪽 괄호':scheme.endsWith('ParenR')?'오른쪽 괄호':scheme.endsWith('Period')?'마침표':scheme.endsWith('Minus')?'하이픈':'구분자 없음');};
+    const styleDisplay=(name,value)=>value===null?'상속':name==='bullet'?(value.kind==='picture'?'그림 글머리표':value.kind==='none'?'없음':value.kind==='char'?value.char:numberSchemeLabel(value.scheme)+(Object.hasOwn(value,'startAt')?' · 시작 '+value.startAt:' · 시작 값 생략')):marginKeys.includes(name)?value/12700+'pt':name==='level'?(value+1)+'단계':name==='alignment'?alignmentNames[value]||value:pointKeys.includes(name)?(typeof value==='object'?value.value/1000+'%':value/100+'pt'):name==='color'?(typeof value==='object'?(value.type||value.kind)+(value.value?' · '+value.value:'')+(value.modified?' · 투명도/색상 변환 있음':''):value):name==='fontFamily'?(typeof value==='object'?Object.entries(value).map(([kind,font])=>kind+': '+(font||'테마/상속')).join(' / '):value):name==='underline'?underlineNames[value]||value:name==='bold'?boldLabel(value):value?'켜기':'끄기';
+    const displayStyle=(name,value)=>name==='tabs'&&value!==null?(value.length?value.map(tab=>tab.position/12700+'pt '+tabNames[tab.alignment]).join(', '):'직접 탭 없음'):styleDisplay(name,value);
+    const editLabel=edit=>(edit.removeParagraph?'노트 문단 삭제 · 시작 구간 ':edit.target==='notes'?'노트 텍스트 ':'텍스트 ')+(edit.textIndex+1)+styleKeys.filter(name=>Object.hasOwn(edit,name)).map(name=>{const before='before'+name[0].toUpperCase()+name.slice(1);return ' · '+styleNames[name]+' '+(Object.hasOwn(edit,before)?displayStyle(name,edit[before])+' → ':'')+displayStyle(name,edit[name]);}).join('');
+    const copyEdit=edit=>({slideIndex:edit.slideIndex,textIndex:edit.textIndex,text:edit.text,...(edit.target?{target:edit.target}:{}),...(edit.removeParagraph?{removeParagraph:true}:{}),...styleEdits(edit)});
     async function checkNoteConflicts(updated){
       const edits=[...updated.values()].filter(edit=>edit.target==='notes'),slides=new Set(edits.filter(edit=>edit.removeParagraph).map(edit=>edit.slideIndex));
       for(const slideIndex of slides){const value=slideIndex===loaded.slideIndex?loaded:await window.room.request('workspace.presentation.read',{id,revision,slideIndex});const noteFields=value.notes?.fields||[];for(const removal of edits.filter(edit=>edit.slideIndex===slideIndex&&edit.removeParagraph)){const first=noteFields.find(field=>field.index===removal.textIndex);if(!first?.paragraphEditable||first.paragraphStart!==removal.textIndex)throw new Error('노트 문단 삭제 위치를 확인할 수 없습니다. 현재 초안은 유지합니다.');const members=new Set(noteFields.filter(field=>field.paragraphStart===first.index).map(field=>field.index));if(edits.some(edit=>edit!==removal&&edit.slideIndex===slideIndex&&members.has(edit.textIndex)))throw new Error('삭제할 노트 문단에 다른 텍스트 편집이 있습니다. 문단을 복원하거나 해당 편집을 되돌린 뒤 적용하세요.');}}
     }
     function editText(input,field,target='slide'){
       const identity=key(loaded.slideIndex,field.index,target),previous=patches.get(identity)?.text??field.text,updated=new Map(patches);
-      if(input.value===field.text)updated.delete(identity);else updated.set(identity,{slideIndex:loaded.slideIndex,textIndex:field.index,text:input.value,...(target==='notes'?{target}:{})});
+      const styled=patches.get(identity);if(input.value===field.text&&!hasStyle(styled))updated.delete(identity);else updated.set(identity,{slideIndex:loaded.slideIndex,textIndex:field.index,text:input.value,...(target==='notes'?{target}:{}),...styleEdits(styled)});
       if(updated.size>1000||[...updated.values()].reduce((sum,item)=>sum+item.text.length,0)>200000){input.value=previous;error.textContent='본문과 노트의 누적 편집은 최대 1,000구간·200,000자입니다.';return;}
       patches=updated;if(target==='slide')for(const run of layoutRuns.get(field.index)||[])run.textContent=input.value;error.textContent='';sync();scheduleDraft();
+    }
+    const styleValue=(edit,property)=>!Object.hasOwn(edit||{},property)?'original':edit[property]===null?'inherit':property==='tabs'?edit.tabs.map(tab=>tab.position/12700+' '+tabNames[tab.alignment]).join('\n'):property==='bullet'?JSON.stringify(edit.bullet):marginKeys.includes(property)?String(edit[property]/12700):property==='level'?String(edit[property]+1):['underline','fontFamily','color','alignment'].includes(property)?edit[property]:pointKeys.includes(property)?typeof edit[property]==='object'?String(edit[property].value/1000)+'%':String(edit[property]/100):edit[property]?'on':'off';
+    function parseStyleInput(input,property){
+      const raw=input.trim();if(['original','원본'].includes(raw))return undefined;if(['inherit','상속'].includes(raw))return null;
+      if(property==='alignment'){if(!Object.hasOwn(alignmentNames,raw))throw new Error('문단 정렬을 다시 선택하세요.');return raw;}
+      if(property==='underline'){if(!Object.hasOwn(underlineNames,raw))throw new Error('밑줄 종류를 다시 선택하세요.');return raw;}
+      if(property==='color'){if(!/^#[0-9a-f]{6}$/i.test(raw))throw new Error('문자 색상은 #RRGGBB 또는 original/inherit로 입력하세요.');return raw.toUpperCase();}
+      if(property==='fontFamily'){if(!raw||raw.length>200||raw.startsWith('+')||/[\u0000-\u001f\uD800-\uDFFF\uFFFE\uFFFF]/u.test(raw))throw new Error('직접 글꼴 이름을 200자 이내로 입력하세요. 테마 토큰 대신 inherit로 상속할 수 있습니다.');return raw;}
+      if(property==='level'){if(!/^[1-9]$/.test(raw))throw new Error('문단 수준은 1~9 또는 original/inherit로 입력하세요.');return Number(raw)-1;}
+      if(property==='tabs'){
+        const lines=raw?raw.split(/\r?\n/):[];if(lines.length>32)throw new Error('문단 탭은 최대 32개 지정하세요.');
+        const tabs=lines.map(line=>{const parts=line.trim().split(/\s+/);if(parts.length!==2||!/-?\d/.test(parts[0])||!/^[-]?\d{1,6}(?:\.\d{1,20})?$/.test(parts[0]))throw new Error('탭은 한 줄에 위치(pt)와 왼쪽/가운데/오른쪽/소수점을 입력하세요.');const position=Math.round(Number(parts[0])*12700),alignment=Object.keys(tabNames).find(key=>tabNames[key]===parts[1]);if(!alignment||!Number.isInteger(position)||position< -2147483648||position>2147483647)throw new Error('탭 위치 범위와 정렬을 확인하세요.');return {position,alignment};});
+        if(tabs.some((tab,index)=>index>0&&tabs[index-1].position>=tab.position))throw new Error('탭은 중복 없이 위치가 증가하는 순서로 지정하세요.');return tabs;
+      }
+      if(property==='bullet'){const value=JSON.parse(raw);if(value?.kind==='none'&&Object.keys(value).length===1||value?.kind==='char'&&Object.keys(value).length===2&&typeof value.char==='string'&&[...value.char].length===1&&!/[\u0000-\u001f\uD800-\uDFFF\uFFFE\uFFFF]/u.test(value.char)||value?.kind==='auto'&&(loaded.bulletSchemes||[]).includes(value.scheme)&&Object.keys(value).every(key=>['kind','scheme','startAt'].includes(key))&&(!Object.hasOwn(value,'startAt')||Number.isInteger(value.startAt)&&value.startAt>=1&&value.startAt<=32767))return value;throw new Error('글머리표 문자·번호 형식·시작 값을 확인하세요.');}
+      if(marginKeys.includes(property)){
+        if(!/^-?\d{1,4}(?:\.\d{1,2})?$/.test(raw))throw new Error('여백·들여쓰기는 pt 소수 둘째 자리까지 입력하세요.');
+        const negative=raw.startsWith('-'),[whole,fraction='']=(negative?raw.slice(1):raw).split('.'),value=(negative?-1:1)*(Number(whole)*100+Number(fraction.padEnd(2,'0')))*127;
+        if(value>51206400||value<(property==='indent'?-51206400:0))throw new Error(styleNames[property]+'는 '+(property==='indent'?'-4032':'0')+'~4032pt 범위입니다.');return value;
+      }
+      if(pointKeys.includes(property)){
+        if(property!=='fontSize'&&raw.endsWith('%')){
+          const number=raw.slice(0,-1);if(!/^\d{1,5}(?:\.\d{1,3})?$/.test(number))throw new Error('백분율은 소수 셋째 자리까지 입력하세요. 예: 120%');
+          const [whole,fraction='']=number.split('.'),value=Number(whole)*1000+Number(fraction.padEnd(3,'0'));if(value>13200000)throw new Error('백분율 간격은 0~13200% 범위입니다.');return {unit:'percent',value};
+        }
+        const minimum=property==='fontSize'?100:0,maximum=property==='fontSize'?400000:158400;
+        if(!/^\d{1,4}(?:\.\d{1,2})?$/.test(raw))throw new Error('pt 값은 소수 둘째 자리까지 또는 original/inherit로 입력하세요.');
+        const [whole,fraction='']=raw.split('.'),value=Number(whole)*100+Number(fraction.padEnd(2,'0'));if(value<minimum||value>maximum)throw new Error(styleNames[property]+'는 '+minimum/100+'~'+maximum/100+'pt 범위입니다.');return value;
+      }
+      if(!['on','off'].includes(raw))throw new Error('문자 속성을 다시 선택하세요.');return raw==='on';
+    }
+    function editBold(control,field,property='bold',target='slide'){
+      if(busy||!draftReady||loaded.readOnlyReason||!field[property+'Editable'])return false;
+      const identity=key(loaded.slideIndex,field.index,target),previous=patches.get(identity),patch={...(previous||{slideIndex:loaded.slideIndex,textIndex:field.index,text:field.text,...(target==='notes'?{target}:{})})};
+      let value;try{value=parseStyleInput(control.value,property);}catch(reason){control.value=styleValue(previous,property);error.textContent=reason.message;return false;}
+      if(value===undefined||styleEqual(value,field[property]))delete patch[property];else patch[property]=value;
+      const updated=new Map(patches);if(patch.text===field.text&&!hasStyle(patch))updated.delete(identity);else updated.set(identity,patch);
+      if(updated.size>1000||[...updated.values()].reduce((sum,item)=>sum+item.text.length,0)>200000){control.value=styleValue(previous,property);error.textContent='누적 편집 한도를 넘었습니다. 현재 편집을 유지합니다.';return false;}
+      patches=updated;error.textContent='';renderLayout();sync();scheduleDraft();return true;
+    }
+    function appendStyleControls(entry,container,target='slide'){
+      const {field}=entry,patch=patches.get(key(loaded.slideIndex,field.index,target));entry.styleControls=[];
+      for(const property of styleKeys){
+        if(paragraphKeys.includes(property)&&field.alignmentStart!==field.index)continue;
+        if(property==='bullet'){
+          const group=node('fieldset','document-editor'),mode=node('select'),character=node('input'),scheme=node('select'),start=node('input');group.append(node('legend','',field.label+' · 문단 글머리표'),node('p','field-help','종류 변경은 원본 그림 글머리표를 대체합니다. 기존 글머리표의 글꼴·색·크기와 문단 여백은 유지합니다.'));
+          const label=(text,control)=>{const item=node('label','',text);item.append(control);group.append(item);return item;};label('종류',mode);for(const [value,text]of [['original','원본 유지'],['inherit','상위 종류 상속'],['none','없음'],['char','문자'],['auto','자동 번호']]){const option=node('option','',text);option.value=value;mode.append(option);}
+          const seed=patch?.bullet??field.bullet;character.type='text';character.maxLength=2;character.value=seed?.char||'•';const charLabel=label('글머리표 문자 하나',character);for(const value of loaded.bulletSchemes||[]){const option=node('option','',numberSchemeLabel(value));option.value=value;scheme.append(option);}scheme.value=seed?.scheme||'arabicPeriod';const schemeLabel=label('번호 형식',scheme);start.type='text';start.maxLength=5;start.value=seed?.startAt??'';start.placeholder='생략 또는 1~32767';const startLabel=label('시작 값 · 비우면 직접 시작 값 생략',start);
+          mode.value=!Object.hasOwn(patch||{},'bullet')?'original':patch.bullet===null?'inherit':patch.bullet.kind;
+          const refresh=()=>{charLabel.hidden=mode.value!=='char';schemeLabel.hidden=startLabel.hidden=mode.value!=='auto';};
+          const restore=()=>{const current=patches.get(key(loaded.slideIndex,field.index,target)),source=current?.bullet??field.bullet;mode.value=!Object.hasOwn(current||{},'bullet')?'original':current.bullet===null?'inherit':current.bullet.kind;character.value=source?.char||'•';scheme.value=source?.scheme||'arabicPeriod';start.value=source?.startAt??'';refresh();};
+          const apply=()=>{refresh();let value=mode.value;if(!['original','inherit'].includes(value)){const bullet={kind:value};if(value==='char')bullet.char=character.value;if(value==='auto'){bullet.scheme=scheme.value;if(start.value!==''){if(!/^[1-9]\d{0,4}$/.test(start.value)){error.textContent='번호 시작 값은 생략 또는 1~32767 정수로 입력하세요.';restore();return;}bullet.startAt=Number(start.value);}}value=JSON.stringify(bullet);}if(!editBold({value},field,'bullet',target))restore();};mode.onchange=character.onchange=scheme.onchange=start.onchange=apply;refresh();container.append(group);for(const control of [mode,character,scheme,start])entry.styleControls.push(['bullet',control]);continue;
+        }
+        const textInputs=[...pointKeys,...marginKeys,'level','fontFamily','color','tabs'];
+        const label=node('label','',field.label+' · '+({bold:'문자 굵기',italic:'기울임',fontSize:'글자 크기(pt) · original: 원본 / inherit: 상속',underline:'밑줄',fontFamily:'글꼴 이름 · 세 문자 영역에 함께 적용 / original: 원본 / inherit: 상속',color:'문자 색상 #RRGGBB · 지정하면 원본 채우기/투명도 대체 / original: 원본 / inherit: 상속',alignment:'문단 전체 정렬 · 첫 구간에서만 변경',lineSpacing:'줄 간격 · 숫자: pt / 예: 120% / original: 원본 / inherit: 상속',spaceBefore:'문단 앞 간격 · 숫자: pt / 예: 50% / original: 원본 / inherit: 상속',spaceAfter:'문단 뒤 간격 · 숫자: pt / 예: 50% / original: 원본 / inherit: 상속',leftMargin:'왼쪽 여백(pt) / original: 원본 / inherit: 상속',rightMargin:'오른쪽 여백(pt) / original: 원본 / inherit: 상속',indent:'첫 줄 들여쓰기(pt) · 내어쓰기는 음수 / original: 원본 / inherit: 상속',level:'문단 수준 1~9 · 상위 서식에 영향 / original: 원본 / inherit: 상속',tabs:'탭 · 한 줄에 위치(pt) 정렬. 예: 36 왼쪽 / 72 소수점. 빈 값: 직접 탭 비우기 / original: 원본 / inherit: 상속'}[property])),control=node(property==='tabs'?'textarea':textInputs.includes(property)?'input':'select');
+        if(textInputs.includes(property)){if(property==='tabs')control.rows=4;else control.type='text';control.maxLength=property==='tabs'?2000:property==='fontFamily'?200:12;if(field[property]!==undefined)label.append(document.createTextNode(' · 원본 '+displayStyle(property,field[property])));}
+        else for(const [value,text]of [['original','원본 유지'],...(property==='alignment'?Object.entries(alignmentNames):property==='underline'?Object.entries(underlineNames):[['on',property==='bold'?'굵게':'기울임'],['off','보통']]),['inherit','상위 서식 상속']]){const option=node('option','',text);option.value=value;control.append(option);}
+        control.value=styleValue(patch,property);control.onchange=()=>editBold(control,field,property,target);label.append(control);container.append(label);entry.styleControls.push([property,control]);
+      }
     }
     const fullOrder=()=>slideOrder.length?slideOrder:Array.from({length:loaded?.slideCount||0},(_,index)=>index+1);
     const order=()=>fullOrder().filter(index=>!deletedSlides.includes(index));
@@ -102,7 +179,7 @@
       try{
         if(source.revision!==revision)throw new Error('가져온 초안의 원본 버전이 다릅니다. 다시 선택해주세요.');
         const updated=new Map(patches);let replaced=0;
-        for(const edit of source.edits){const identity=key(edit.slideIndex,edit.textIndex,edit.target),current=updated.get(identity);if(current&&(current.text!==edit.text||!!current.removeParagraph!==!!edit.removeParagraph))replaced++;updated.set(identity,copyEdit(edit));}
+        for(const edit of source.edits){const identity=key(edit.slideIndex,edit.textIndex,edit.target),current=updated.get(identity);if(current&&(current.text!==edit.text||!!current.removeParagraph!==!!edit.removeParagraph||JSON.stringify(styleEdits(current))!==JSON.stringify(styleEdits(edit))))replaced++;updated.set(identity,copyEdit(edit));}
         await checkNoteConflicts(updated);
         if(updated.size>1000||[...updated.values()].reduce((sum,item)=>sum+item.text.length,0)>200000)throw new Error('가져온 내용을 합치면 편집 한도를 넘습니다. 현재 편집은 유지합니다.');
         const orderChanged=source.slideOrder?.length&&JSON.stringify(source.slideOrder)!==JSON.stringify(fullOrder()),removed=source.deletedSlides??[],deletionChanged=JSON.stringify(removed)!==JSON.stringify(deletedSlides);
@@ -141,7 +218,7 @@
           if(!draftReady||loaded.readOnlyReason)throw new Error('현재 초안 보관 상태와 원본의 읽기 전용 여부를 확인해주세요.');
           if(selectedIndexes.some(index=>deletedSlides.includes(item.edits[index].slideIndex)))throw new Error('삭제한 슬라이드의 제안입니다. 해당 슬라이드를 복원한 뒤 적용해주세요.');
           const updated=new Map(patches);
-          for(const index of selectedIndexes){const edit=item.edits[index],identity=key(edit.slideIndex,edit.textIndex,edit.target),current=updated.get(identity);if(current&&(!!current.removeParagraph!==!!edit.removeParagraph||current.text!==edit.before&&current.text!==edit.text))throw new Error('슬라이드 '+edit.slideIndex+'의 '+editLabel(edit)+'에 다른 사용자 편집이 있습니다. 현재 편집을 유지합니다.');updated.set(identity,copyEdit(edit));}
+          for(const index of selectedIndexes){const edit=item.edits[index],identity=key(edit.slideIndex,edit.textIndex,edit.target),current=updated.get(identity);if(current&&(!!current.removeParagraph!==!!edit.removeParagraph||current.text!==edit.before&&current.text!==edit.text||styleKeys.some(name=>Object.hasOwn(current,name)&&(!Object.hasOwn(edit,name)||!styleEqual(current[name],edit[name])))))throw new Error('슬라이드 '+edit.slideIndex+'의 '+editLabel(edit)+'에 다른 사용자 편집이 있습니다. 현재 편집을 유지합니다.');updated.set(identity,copyEdit(edit));}
           await checkNoteConflicts(updated);
           if(updated.size>1000||[...updated.values()].reduce((sum,edit)=>sum+edit.text.length,0)>200000)throw new Error('제안을 합치면 누적 편집 한도를 넘습니다. 현재 편집을 유지합니다.');
           patches=updated;render();if(!await flushDraft())throw new Error('제안을 현재 편집에 반영했지만 보관하지 못했습니다. 제안은 대기로 유지합니다. '+draftError);
@@ -172,7 +249,7 @@
           if(fresh.readOnlyReason||!field||field.readOnly||field.text!==chosen.field.text)throw new Error('현재 원본의 대상 구간을 다시 확인할 수 없습니다. 기존 편집은 유지합니다.');
           if(revision!==base||loaded?.slideIndex!==slideIndex||signature()!==stamp||!pane.isConnected||!draftReady)throw new Error('원본 확인 중 편집 상태가 변경됐습니다. 병합을 다시 검토하세요.');
           const updated=new Map(patches),identity=key(slideIndex,field.index,chosen.target);
-          if(edit.text===field.text)updated.delete(identity);else updated.set(identity,{slideIndex,textIndex:field.index,text:edit.text,...(chosen.target==='notes'?{target:'notes'}:{})});
+          const current=updated.get(identity);if(edit.text===field.text&&!hasStyle(current))updated.delete(identity);else updated.set(identity,{slideIndex,textIndex:field.index,text:edit.text,...(chosen.target==='notes'?{target:'notes'}:{}),...styleEdits(current)});
           await checkNoteConflicts(updated);
           if(updated.size>1000||[...updated.values()].reduce((sum,item)=>sum+item.text.length,0)>200000)throw new Error('병합하면 누적 편집 한도를 넘습니다. 기존 편집은 유지합니다.');
           if(revision!==base||loaded?.slideIndex!==slideIndex||signature()!==stamp||!pane.isConnected)throw new Error('병합 확인 중 편집 상태가 변경됐습니다. 기존 편집은 유지합니다.');
@@ -238,6 +315,7 @@
       moveBefore.disabled=busy||!draftReady||!loaded||!!loaded.readOnlyReason||position<=0;moveAfter.disabled=busy||!draftReady||!loaded||!!loaded.readOnlyReason||position>=order().length-1;
       removeSlide.disabled=busy||!draftReady||!loaded||!!loaded.readOnlyReason||order().length<2;restoreSlides.disabled=busy||!draftReady||!deletedSlides.length;
       for(const {input,field}of [...fields,...noteFields]){input.disabled=busy;input.readOnly=!!loaded.readOnlyReason||field.readOnly;}
+      for(const {styleControls,field}of [...fields,...noteFields])for(const [property,control]of styleControls||[])control.disabled=busy||!draftReady||!!loaded.readOnlyReason||!field[property+'Editable'];
       if(addParagraph)addParagraph.disabled=busy||!draftReady||!!loaded.readOnlyReason||noteFields.length>=200;
       notesBody.inert=busy;
       for(const action of notesBody.querySelectorAll('button'))if(action!==addParagraph)action.disabled=busy||!draftReady||!!loaded.readOnlyReason;
@@ -254,6 +332,7 @@
       for(const field of loaded.fields){
         const group=node('label','document-editor',field.label+' · 텍스트 '+(field.index+1)+(field.readOnly?' · 자동 필드/읽기 전용':'')),input=node('textarea');input.rows=2;input.maxLength=10000;input.value=patches.get(key(loaded.slideIndex,field.index))?.text??field.text;
         input.oninput=()=>editText(input,field);group.append(input);body.append(group);fields.push({input,field});
+        appendStyleControls(fields.at(-1),body);
       }
       if(!fields.length)body.append(node('p','field-help','이 슬라이드에는 표시할 본문 텍스트 구간이 없습니다. 기존 발표자 노트는 아래에서 확인하세요. 이미지·차트 편집은 지원하지 않습니다.'));
       renderLayout();
