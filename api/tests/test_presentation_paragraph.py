@@ -1,4 +1,6 @@
 import sys
+import io
+import zipfile
 import unittest
 from pathlib import Path
 from xml.etree import ElementTree as ET
@@ -7,9 +9,63 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from apps.domains.workspace_presentation_text import A
 from apps.domains.workspace_presentation_paragraph import ALIGNMENT_VALUES, annotate_paragraphs, paragraph_alignment, set_paragraph_alignment, paragraph_spacing, set_paragraph_spacing, PARAGRAPH_INTS, paragraph_integer, set_paragraph_integer, BULLET_SCHEMES, paragraph_bullet, set_paragraph_bullet, paragraph_tabs, set_paragraph_tabs
 from apps.domains.workspace_presentation_drafts import WorkspacePresentationDrafts
+from apps.domains.workspace_presentation_paragraph import paragraph_bool, set_paragraph_bool
+from apps.domains.workspace_presentation_notes import editable_notes
 
 
 class PresentationParagraphTests(unittest.TestCase):
+    def test_created_empty_notes_serialize_direction_and_tabs_without_touching_source(self):
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, 'w'):
+            pass
+        original = buffer.getvalue()
+        with zipfile.ZipFile(io.BytesIO(original)) as source:
+            _, root, _, nodes, fields = editable_notes(source, 'ppt/slides/slide1.xml', {0, 1})
+            parents = {child: parent for parent in root.iter() for child in parent}
+            for index, direction in enumerate((True, False)):
+                self.assertTrue(fields[index]['rightToLeftEditable'])
+                self.assertTrue(fields[index]['defaultTabSizeEditable'])
+                set_paragraph_integer(nodes[index], 457201 + index, parents, 'defaultTabSize')
+                set_paragraph_bool(nodes[index], direction, parents, 'rightToLeft')
+                set_paragraph_tabs(nodes[index], [{'position': 914400, 'alignment': 'dec'}], parents)
+            restored = ET.fromstring(ET.tostring(root, encoding='utf-8'))
+            restored_parents = {child: parent for parent in restored.iter() for child in parent}
+            restored_nodes = list(restored.iter('{' + A + '}t'))
+            for index, direction in enumerate((True, False)):
+                self.assertEqual(restored_nodes[index].text or '', '')
+                self.assertIs(paragraph_bool(restored_nodes[index], restored_parents, 'rightToLeft'), direction)
+                self.assertEqual(paragraph_integer(restored_nodes[index], restored_parents, 'defaultTabSize'), 457201 + index)
+                self.assertEqual(paragraph_tabs(restored_nodes[index], restored_parents), [{'position': 914400, 'alignment': 'dec'}])
+        self.assertEqual(buffer.getvalue(), original)
+
+    def test_direction_and_default_tabs_preserve_independent_paragraph_properties(self):
+        body, parents, nodes, fields = self.fixture('<a:p><a:pPr algn="r" rtl="true" defTabSz="1"><a:tabLst><a:tab pos="12700" algn="l"/></a:tabLst></a:pPr><a:r><a:t>본문</a:t></a:r><a:r><a:t>뒤</a:t></a:r></a:p>')
+        annotate_paragraphs(nodes, fields, parents)
+        self.assertTrue(fields[0]['rightToLeftEditable'])
+        self.assertFalse(fields[1]['rightToLeftEditable'])
+        self.assertEqual(paragraph_integer(nodes[0], parents, 'defaultTabSize'), 1)
+        for value in (True, False, None):
+            set_paragraph_bool(nodes[0], value, parents, 'rightToLeft')
+            self.assertIs(paragraph_bool(nodes[0], parents, 'rightToLeft'), value)
+            self.assertEqual(paragraph_tabs(nodes[0], parents), [{'position': 12700, 'alignment': 'l'}])
+            self.assertEqual(paragraph_alignment(nodes[0], parents), 'r')
+        for value in (-2147483648, 0, 2147483647, None):
+            set_paragraph_integer(nodes[0], value, parents, 'defaultTabSize')
+            self.assertEqual(paragraph_integer(nodes[0], parents, 'defaultTabSize'), value)
+
+    def test_direction_rejects_coercion_and_invalid_original(self):
+        _, parents, nodes, _ = self.fixture('<a:p><a:r><a:t>본문</a:t></a:r></a:p>')
+        for value in (0, 1, 'true', [], {}):
+            with self.assertRaises(ValueError):
+                set_paragraph_bool(nodes[0], value, parents, 'rightToLeft')
+            with self.assertRaises(ValueError):
+                WorkspacePresentationDrafts.validate([{'slideIndex': 1, 'textIndex': 0, 'text': '본문', 'rightToLeft': value}], 1)
+        _, parents, nodes, fields = self.fixture('<a:p><a:pPr rtl="yes"/><a:r><a:t>본문</a:t></a:r></a:p>')
+        annotate_paragraphs(nodes, fields, parents)
+        self.assertFalse(fields[0]['rightToLeftEditable'])
+        with self.assertRaises(ValueError):
+            set_paragraph_bool(nodes[0], None, parents, 'rightToLeft')
+
     def fixture(self, content):
         body = ET.fromstring('<a:txBody xmlns:a="' + A + '">' + content + '</a:txBody>')
         parents = {child: parent for parent in body.iter() for child in parent}
