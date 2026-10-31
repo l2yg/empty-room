@@ -38,6 +38,104 @@ function fixture() {
 const message=(id,targets=['research'])=>({id,conversationId:'chat',senderId:'user',body:'자료 조사',targets});
 const settle=()=>new Promise(resolve=>setImmediate(resolve));
 
+test('browser handoff blocks new parallel tools and approvals until explicit user completion',async()=>{
+  const f=fixture(),browser=[];f.runtime.browserWorkspace=async params=>{browser.push(params.action);return {};};await f.runtime.execute(message('browser-wait'));
+  await f.runtime.serverRequest({id:'prior-approval',method:'item/commandExecution/requestApproval',params:{threadId:'thread-1',command:'example'}});
+  const previous=f.runtime.pendingApprovals()[0];
+  const handoff={id:'browser-handoff',method:'item/tool/call',params:{threadId:'thread-1',callId:'handoff',tool:'workspace_browser',arguments:{action:'handoff'}}};
+  await f.runtime.serverRequest(handoff);const pending=f.runtime.pendingApprovals().find(item=>item.method==='workspace/browser/handoff');assert.ok(pending);
+  assert.throws(()=>f.runtime.resolveApproval(previous.id,{approved:true}),/사용자 인계/);
+  for(const request of [
+    {id:'blocked-doc',method:'item/tool/call',params:{threadId:'thread-1',callId:'doc',tool:'workspace_documents',arguments:{action:'search',query:'기준'}}},
+    {id:'blocked-command',method:'item/commandExecution/requestApproval',params:{threadId:'thread-1',command:'example'}},
+    {id:'blocked-input',method:'mcpServer/elicitation/request',params:{threadId:'thread-1',mode:'form',serverName:'fixture',requestedSchema:{type:'object',properties:{}}}}
+  ]){await f.runtime.serverRequest(request);assert.match(f.responses.at(-1).error,/사용자 인계/);}
+  assert.equal(f.writes.some(call=>call.method==='workspace.runtime.document'),false);
+  await f.runtime.serverRequest({...handoff,id:'duplicate'});assert.equal(f.responses.at(-1).result.success,false);assert.deepEqual(browser,['handoff']);
+  await f.runtime.resolveApproval(pending.id,{action:'resume'});assert.deepEqual(browser,['handoff','resume']);
+  f.runtime.resolveApproval(previous.id,{approved:false});
+  await f.runtime.serverRequest({id:'after-resume',method:'item/tool/call',params:{threadId:'thread-1',callId:'doc-resumed',tool:'workspace_documents',arguments:{action:'search',query:'기준'}}});assert.equal(f.responses.at(-1).result.success,true);
+  await f.runtime.close();
+});
+
+test('handoff preparation blocks new work before the user card has been published',async()=>{
+  const f=fixture();let release;f.runtime.browserWorkspace=params=>params.action==='handoff'?new Promise(resolve=>{release=resolve;}):Promise.resolve({userControl:true});await f.runtime.execute(message('browser-starting'));
+  const handoff=f.runtime.serverRequest({id:'starting-handoff',method:'item/tool/call',params:{threadId:'thread-1',callId:'starting',tool:'workspace_browser',arguments:{action:'handoff'}}});await settle();
+  await f.runtime.serverRequest({id:'too-early',method:'item/tool/call',params:{threadId:'thread-1',callId:'parallel',tool:'workspace_documents',arguments:{action:'search',query:'기준'}}});assert.match(f.responses.at(-1).error,/사용자 인계/);assert.equal(f.writes.some(call=>call.method==='workspace.runtime.document'),false);
+  release({});await handoff;await f.runtime.close();
+});
+
+test('handoff preparation failures revoke only the same host-generated handoff ID',async()=>{
+  const f=fixture(),packets=[];f.runtime.browserWorkspace=async params=>{packets.push(params);if(params.action==='handoff')throw new Error('window changed');return {userControl:true};};await f.runtime.execute(message('handoff-prepare-failed'));
+  await f.runtime.serverRequest({id:'failed-handoff',method:'item/tool/call',params:{threadId:'thread-1',callId:'prepare-failed',tool:'workspace_browser',arguments:{action:'handoff'}}});await settle();
+  assert.deepEqual(packets.map(item=>item.action),['handoff','pause']);assert.match(packets[0].handoffId,/^[a-f0-9-]{36}$/);assert.equal(packets[0].handoffId,packets[1].handoffId);assert.equal(f.runtime.pendingApprovals().length,0);assert.equal(f.responses.find(item=>item.id==='failed-handoff').result.success,false);await f.runtime.close();
+});
+
+test('ownership approval begun before handoff cannot resume after handoff has already completed',async()=>{
+  const f=fixture();f.runtime.browserWorkspace=async()=>({});await f.runtime.execute(message('browser-ownership-race'));
+  f.server.emit('notification',{method:'item/started',params:{threadId:'thread-1',item:{id:'patch',type:'fileChange',changes:[{path:'a.py',kind:'update'}]}}});
+  await f.runtime.serverRequest({id:'file-before-handoff',method:'item/fileChange/requestApproval',params:{threadId:'thread-1',itemId:'patch'}});const previous=f.runtime.pendingApprovals()[0];
+  const request=f.runtime.backend.request.bind(f.runtime.backend);let release;f.runtime.backend.request=async(method,params)=>method==='workspace.runtime.files.check'?new Promise(resolve=>{release=resolve;}):request(method,params);
+  const approval=f.runtime.resolveApproval(previous.id,{approved:true});const rejected=assert.rejects(approval,/사용자 인계/);await settle();
+  await f.runtime.serverRequest({id:'handoff-race',method:'item/tool/call',params:{threadId:'thread-1',callId:'handoff-race',tool:'workspace_browser',arguments:{action:'handoff'}}});
+  const pending=f.runtime.pendingApprovals().find(item=>item.method==='workspace/browser/handoff');await f.runtime.resolveApproval(pending.id,{action:'resume'});release({allowed:true});await rejected;
+  assert.equal(f.responses.some(response=>response.id==='file-before-handoff'),false);await f.runtime.close();
+});
+
+test('expired and provider-resolved browser handoffs pause automation once and block work until cleanup finishes',async()=>{
+  for(const mode of ['expired','resolved','not-live']){
+    const f=fixture(),browser=[];let release;f.runtime.browserWorkspace=async params=>{browser.push(params.action);if(params.action==='pause')await new Promise(resolve=>{release=resolve;});return {userControl:true};};await f.runtime.execute(message('expired-browser-'+mode));
+    await f.runtime.serverRequest({id:'handoff-expiry',method:'item/tool/call',params:{threadId:'thread-1',callId:'expiry',tool:'workspace_browser',arguments:{action:'handoff'}}});
+    const pending=f.runtime.pendingApprovals()[0];
+    if(mode==='expired')f.server.emit('input-expired',{threadId:'thread-1',requestId:'handoff-expiry'});
+    else if(mode==='resolved')f.server.emit('notification',{method:'serverRequest/resolved',params:{threadId:'thread-1',requestId:'handoff-expiry'}});
+    else{f.server.inputLive=()=>false;f.runtime.pendingApprovals();}
+    assert.deepEqual(browser,['handoff','pause']);assert.equal(f.runtime.pendingApprovals().length,0);assert.throws(()=>f.runtime.resolveApproval(pending.id,{action:'resume'}),/만료/);
+    f.server.emit('input-expired',{threadId:'thread-1',requestId:'handoff-expiry'});assert.deepEqual(browser,['handoff','pause']);
+    await f.runtime.serverRequest({id:'while-pausing',method:'item/tool/call',params:{threadId:'thread-1',callId:'paused-doc',tool:'workspace_documents',arguments:{action:'search',query:'기준'}}});assert.match(f.responses.at(-1).error,/사용자 인계/);
+    release();await settle();await f.runtime.close();
+  }
+});
+
+test('failed browser revocation keeps new work blocked until a new handoff succeeds',async()=>{
+  const f=fixture();f.runtime.browserWorkspace=async params=>{if(params.action==='pause')throw new Error('browser unavailable');return {};};await f.runtime.execute(message('failed-browser-pause'));
+  const request={id:'handoff-failed-pause',method:'item/tool/call',params:{threadId:'thread-1',callId:'failed-pause',tool:'workspace_browser',arguments:{action:'handoff'}}};await f.runtime.serverRequest(request);
+  f.server.emit('input-expired',{threadId:'thread-1',requestId:request.id});await settle();
+  await f.runtime.serverRequest({id:'unsafe-after-failure',method:'item/tool/call',params:{threadId:'thread-1',callId:'doc',tool:'workspace_documents',arguments:{action:'search',query:'기준'}}});assert.match(f.responses.at(-1).error,/사용자 인계/);assert.equal(f.events.some(event=>event.type==='workspace.error'&&/차단을 확인하지 못/.test(event.message)),true);
+  f.runtime.browserWorkspace=async()=>({userControl:true});await f.runtime.serverRequest({...request,id:'new-handoff'});const pending=f.runtime.pendingApprovals()[0];await f.runtime.resolveApproval(pending.id,{action:'cancel'});
+  await f.runtime.serverRequest({id:'after-safe-cancel',method:'item/tool/call',params:{threadId:'thread-1',callId:'doc-after',tool:'workspace_documents',arguments:{action:'search',query:'기준'}}});assert.equal(f.responses.at(-1).result.success,true);await f.runtime.close();
+});
+
+test('vault authority rechecks all current request roots and invalidates its guard when inputs change',async()=>{
+  const f=fixture();await f.runtime.execute(message('vault-root'));const context=[...f.runtime.contexts.values()][0];context.messages.add('peer-source');context.requestSources.set('peer-source','other-root');
+  const roots=[],request=f.runtime.backend.request.bind(f.runtime.backend);f.runtime.backend.request=async(method,params)=>{if(method==='workspace.runtime.team.check'){roots.push(params.rootId);return {allowed:true};}return request(method,params);};
+  const active=await f.runtime.verifyVaultRequests('workspace:chat:research','research');assert.deepEqual(new Set(roots),new Set(['vault-root','other-root']));assert.equal(active(),true);
+  const scope=f.runtime.vaultAuditScope('workspace:chat:research','research');assert.deepEqual(Object.keys(scope).sort(),['agentId','conversationId','sources']);assert.deepEqual(scope.sources,[{sourceMessageId:'vault-root',rootId:'vault-root'},{sourceMessageId:'peer-source',rootId:'other-root'}]);
+  context.requestSources.set('peer-source','changed-root');assert.equal(active(),false);assert.equal(scope.sources[1].rootId,'other-root');await f.runtime.close();
+});
+
+test('vault role policy is sent only to the host authority route with the actual request scope',async()=>{
+  const f=fixture(),request=f.runtime.backend.request.bind(f.runtime.backend),checks=[];await f.runtime.execute(message('team-vault-policy'));f.runtime.backend.request=async(method,params)=>{if(method==='workspace.runtime.team.check')return {allowed:true};if(method==='workspace.runtime.team.vault.authorize'){checks.push(params);return {allowed:true};}return request(method,params);};
+  const allowedTeams=[{teamId:'a'.repeat(32),roles:['member']}],attempt=await f.runtime.prepareVaultUse('workspace:chat:research','research',allowedTeams);assert.equal(attempt.current(),true);assert.deepEqual(checks,[{conversationId:'chat',agentId:'research',sources:[{sourceMessageId:'team-vault-policy',rootId:'team-vault-policy'}],allowedTeams}]);await f.runtime.close();
+});
+
+test('a vault use stays bound to its initial request set and initial manual-operation state',async()=>{
+  const f=fixture(),request=f.runtime.backend.request.bind(f.runtime.backend);f.runtime.backend.request=async(method,params)=>method==='workspace.runtime.team.check'?{allowed:true}:request(method,params);
+  const manual=await f.runtime.prepareVaultUse('workspace:chat:research','research');assert.equal(manual.scope,null);assert.equal(manual.current(),true);
+  await f.runtime.execute(message('vault-initial'));assert.equal(manual.current(),false);
+  const attempt=await f.runtime.prepareVaultUse('workspace:chat:research','research'),context=[...f.runtime.contexts.values()][0];assert.equal(attempt.current(),true);
+  context.messages.add('additional-input');context.requestSources.set('additional-input','additional-root');assert.equal(attempt.current(),false);assert.deepEqual(attempt.scope.sources,[{sourceMessageId:'vault-initial',rootId:'vault-initial'}]);
+  await f.runtime.close();
+});
+
+test('vault authority rejects revoked permissions and request changes during asynchronous checks',async()=>{
+  const f=fixture();await f.runtime.execute(message('vault-boundary'));const context=[...f.runtime.contexts.values()][0],request=f.runtime.backend.request.bind(f.runtime.backend);let release;
+  f.runtime.backend.request=async(method,params)=>method==='workspace.runtime.team.check'?new Promise(resolve=>{release=resolve;}):request(method,params);
+  const checking=f.runtime.verifyVaultRequests('workspace:chat:research','research'),rejected=assert.rejects(checking,/작업이 변경/);context.requestSources.set('vault-boundary','new-root');release({allowed:true});await rejected;
+  f.runtime.backend.request=async(method,params)=>method==='workspace.runtime.team.check'?{allowed:false}:request(method,params);await assert.rejects(f.runtime.verifyVaultRequests('workspace:chat:research','research'),/권한을 확인하지 못/);
+  f.runtime.backend.request=async(method,params)=>{if(method==='workspace.runtime.team.check')throw new Error('팀 권한 회수');return request(method,params);};await assert.rejects(f.runtime.verifyVaultRequests('workspace:chat:research','research'),/팀 권한 회수/);await f.runtime.close();
+});
+
 test('routine draft tools expose bounded calendar exclusions in both schedule modes',async()=>{
   const f=fixture();await f.runtime.execute(message('calendar-tools'));
   const tool=f.calls.find(call=>call.method==='thread/start').params.dynamicTools.find(tool=>tool.name==='draft_routine');

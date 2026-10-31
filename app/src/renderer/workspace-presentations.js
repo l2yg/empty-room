@@ -151,6 +151,38 @@
       }catch(reason){if(root.isConnected)error.textContent=reason.message;}
       finally{busy=false;sync();}
     }
+    function prepareMerge(edit,baseRevision){
+      if(busy||!loaded||!draftReady||loaded.readOnlyReason||edit.removeParagraph)return;
+      historyView.querySelector('[data-presentation-merge]')?.remove();
+      const pane=node('section','dialog-form'),heading=node('h4','','현재 원본에 텍스트 수동 병합'),pickLabel=node('label','','현재 슬라이드의 대상 구간'),pick=node('select'),before=node('textarea'),after=node('textarea'),notice=node('p','field-help'),apply=node('button','secondary-button','비교한 텍스트를 대상 구간에 적용'),cancel=node('button','secondary-button','병합 검토 닫기');
+      const slideIndex=loaded.slideIndex,base=revision,stamp=signature(),choices=[...fields.map(item=>({...item,target:'slide'})),...noteFields.map(item=>({...item,target:'notes'}))].filter(item=>!item.field.readOnly&&!item.input.readOnly&&!item.field.newParagraph&&!(item.target==='notes'&&[...patches.values()].some(edit=>edit.target==='notes'&&edit.slideIndex===slideIndex&&edit.removeParagraph&&edit.textIndex===item.field.paragraphStart)));
+      pane.dataset.presentationMerge='true';pickLabel.append(pick);pick.append(node('option','','대상 구간을 직접 선택하세요.'));pick.firstChild.value='';
+      choices.forEach((item,index)=>{const option=node('option','',(item.target==='notes'?'발표자 노트':'슬라이드 본문')+' · 구간 '+(item.field.index+1)+' · '+(item.field.label||'텍스트'));option.value=String(index);pick.append(option);});
+      before.rows=after.rows=4;before.readOnly=after.readOnly=true;before.setAttribute('aria-label','선택한 현재 구간의 편집 내용');after.setAttribute('aria-label','과거 초안에서 옮길 텍스트');after.value=edit.text;apply.type=cancel.type='button';apply.disabled=true;notice.setAttribute('role','status');notice.textContent='과거 원본 '+baseRevision+'의 슬라이드 '+edit.slideIndex+' · '+editLabel(edit)+'를 현재 원본 '+base+'의 슬라이드 '+slideIndex+'에 옮깁니다. 순서·삭제·문단 삭제·서식은 옮기지 않습니다. 원래 텍스트와 좌표의 동일성을 자동 추정하지 않습니다.';
+      pick.onchange=()=>{const chosen=pick.value===''?null:choices[Number(pick.value)];before.value=chosen?(patches.get(key(slideIndex,chosen.field.index,chosen.target))?.text??chosen.field.text):'';apply.disabled=!chosen;};
+      cancel.onclick=()=>{if(!busy)pane.remove();};
+      apply.onclick=async()=>{
+        if(busy||pick.value==='')return;const chosen=choices[Number(pick.value)];if(!chosen)return;
+        if(revision!==base||loaded?.slideIndex!==slideIndex||signature()!==stamp||!pane.isConnected){notice.textContent='검토 중 현재 원본·슬라이드·편집이 변경됐습니다. 병합 검토를 다시 열어주세요.';return;}
+        if(!confirm('위의 현재 내용과 과거 초안 텍스트를 비교했나요? 선택한 한 구간의 현재 편집을 과거 텍스트로 바꾸고 현재 원본의 초안에 보관합니다. 원본 PPTX와 과거 초안은 유지합니다.'))return;
+        busy=true;sync();pick.disabled=apply.disabled=cancel.disabled=true;error.textContent='';let applied=false;
+        try{
+          const fresh=await window.room.request('workspace.presentation.read',{id,revision:base,slideIndex});
+          const field=(chosen.target==='notes'?fresh.notes?.fields:fresh.fields)?.find(item=>item.index===chosen.field.index);
+          if(fresh.readOnlyReason||!field||field.readOnly||field.text!==chosen.field.text)throw new Error('현재 원본의 대상 구간을 다시 확인할 수 없습니다. 기존 편집은 유지합니다.');
+          if(revision!==base||loaded?.slideIndex!==slideIndex||signature()!==stamp||!pane.isConnected||!draftReady)throw new Error('원본 확인 중 편집 상태가 변경됐습니다. 병합을 다시 검토하세요.');
+          const updated=new Map(patches),identity=key(slideIndex,field.index,chosen.target);
+          if(edit.text===field.text)updated.delete(identity);else updated.set(identity,{slideIndex,textIndex:field.index,text:edit.text,...(chosen.target==='notes'?{target:'notes'}:{})});
+          await checkNoteConflicts(updated);
+          if(updated.size>1000||[...updated.values()].reduce((sum,item)=>sum+item.text.length,0)>200000)throw new Error('병합하면 누적 편집 한도를 넘습니다. 기존 편집은 유지합니다.');
+          if(revision!==base||loaded?.slideIndex!==slideIndex||signature()!==stamp||!pane.isConnected)throw new Error('병합 확인 중 편집 상태가 변경됐습니다. 기존 편집은 유지합니다.');
+          patches=updated;render();if(!await flushDraft())throw new Error('현재 편집에 텍스트를 반영했지만 초안 보관이 미확인입니다. 현재 입력과 과거 초안은 유지합니다. '+draftError);
+          applied=true;pane.remove();error.textContent='';const completed=node('p','field-help','선택한 텍스트를 현재 원본의 초안에 보관했습니다. 배치를 확인하고 PPTX 사본을 별도로 저장하세요.');completed.setAttribute('role','status');historyView.append(completed);
+        }catch(reason){error.textContent=reason.message;notice.textContent=reason.message;}
+        finally{busy=false;sync();if(pane.isConnected){pick.disabled=cancel.disabled=false;apply.disabled=pick.value==='';}if(applied){const target=(chosen.target==='notes'?noteFields:fields).find(item=>item.field.index===chosen.field.index)?.input;target?.focus();target?.scrollIntoView({block:'nearest'});}}
+      };
+      pane.append(heading,notice,pickLabel,node('p','field-help','현재 대상 구간'),before,node('p','field-help','옮길 과거 초안 텍스트'),after,apply,cancel);historyView.append(pane);pick.focus();
+    }
     async function viewVersion(baseRevision){
       if(busy||!revision)return;busy=true;sync();error.textContent='';
       try{const result=await window.room.request('workspace.presentation.draft.get',{id,revision:baseRevision});if(!root.isConnected)return;historyView.replaceChildren();
@@ -159,7 +191,7 @@
         if(result.draft.slideOrder?.length)historyView.append(node('p','field-help','보관된 표시 순서(원본 번호): '+result.draft.slideOrder.join(' → ')));
         if(result.draft.deletedSlides?.length)historyView.append(node('p','field-help','사본에서 삭제할 원본 슬라이드: '+result.draft.deletedSlides.join(', ')));
         const exportDraft=node('button','secondary-button','이 보관 초안을 JSON 사본으로 저장');exportDraft.type='button';exportDraft.onclick=()=>exportStoredDraft(baseRevision,result.draft.draftRevision);historyView.append(exportDraft,node('p','field-help','텍스트 편집과 원본 버전 정보만 저장합니다. 원본 PPTX·이미지·서식이 포함된 완성본은 아닙니다. 현재 편집의 사본 저장 여부는 바꾸지 않습니다.'));
-        for(const edit of result.draft.edits){const label=node('label','document-editor','슬라이드 '+edit.slideIndex+' · '+editLabel(edit)),text=node('textarea');text.rows=2;text.readOnly=true;text.value=edit.text;label.append(text);historyView.append(label);}
+        for(const edit of result.draft.edits){const label=node('label','document-editor','슬라이드 '+edit.slideIndex+' · '+editLabel(edit)),text=node('textarea');text.rows=2;text.readOnly=true;text.value=edit.text;label.append(text);historyView.append(label);if(baseRevision!==revision&&!edit.removeParagraph){const merge=node('button','secondary-button','현재 슬라이드의 구간을 선택해 텍스트 병합');merge.type='button';merge.onclick=()=>prepareMerge(edit,baseRevision);historyView.append(merge);}}
         if(!result.draft.edits.length)historyView.append(node('p','field-help','보관된 텍스트 편집이 없습니다.'));
       }catch(reason){if(root.isConnected)error.textContent=reason.message;}
       finally{busy=false;sync();}

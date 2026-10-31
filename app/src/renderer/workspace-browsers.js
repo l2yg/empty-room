@@ -15,7 +15,7 @@
         const label=node('h3',session.name||session.workerId||'브라우저'),state=node('p',session.exited?'브라우저 종료 · 사용자 복구 필요':session.userControl?'직접 조작 중 · 자동화 연결 차단':'자동 작업 연결 가능');state.className='field-help';
         const actions=node('div');actions.className='detail-actions';
         if(session.exited)actions.append(button('브라우저 복구',()=>act('recover',session)));
-        else actions.append(button('창 열기',()=>act('show',session)),button(session.userControl?'자동 작업 재개':'직접 조작',()=>act(session.userControl?'resume':'takeover',session)));
+        else{actions.append(button('창 열기',()=>act('show',session)));if(session.browserHandoffPending)actions.append(node('p','사용자 인계 카드에서 완료하고 재개 또는 취소를 선택하세요.'));else actions.append(button(session.userControl?'자동 작업 재개':'직접 조작',()=>act(session.userControl?'resume':'takeover',session)));}
         if(!session.exited){
           if(session.demonstrationPending)actions.append(button('시연 기록 가져오기',()=>record('stop',session)),button('기록 버리기',()=>record('discard',session)));
           else if(session.userControl)actions.append(button('시연 기록 시작',()=>record('start',session)));

@@ -135,6 +135,10 @@ class AgentWorkspace:
             return {"allowed": True}
         if method == "workspace.runtime.team.upload.maintenance":
             return self.teams.uploads.maintenance(params)
+        if method == "workspace.runtime.team.vault.audit":
+            return self.teams.vault.record(params)
+        if method == "workspace.runtime.team.vault.authorize":
+            return self.teams.vault.authorize(params)
         if method == "workspace.runtime.tool.files.save":
             return WorkspaceToolFiles(self).save(params)
         if method == "workspace.tool.files.read":

@@ -4,12 +4,13 @@ const path=require('node:path');
 const crypto=require('node:crypto');
 
 class WorkspaceRemote {
-  constructor(backend,{readAttachment,readDownload,uploadBridge}={}){this.backend=backend;this.readAttachment=readAttachment;this.readDownload=readDownload;this.uploadBridge=uploadBridge;this.uploading=0;this.uploadTimer=null;this.fileReads=0;this.server=null;this.pending=0;this.streams=0;this.recent=new Map();this.sockets=new Set();this.transition=Promise.resolve();}
-  status(){const address=this.server?.listening?this.server.address():null;return {running:!!address,host:address?.address||null,port:address?.port||null,certificateFingerprint:address?this.fingerprint:null,uploadMaintenanceError:this.uploadBridge?.lastMaintenanceError||null};}
+  constructor(backend,{readAttachment,readDownload,uploadBridge,receiveWebhook}={}){this.backend=backend;this.readAttachment=readAttachment;this.readDownload=readDownload;this.uploadBridge=uploadBridge;this.receiveWebhook=receiveWebhook;this.webhooksEnabled=false;this.uploading=0;this.uploadTimer=null;this.fileReads=0;this.server=null;this.pending=0;this.streams=0;this.recent=new Map();this.sockets=new Set();this.transition=Promise.resolve();}
+  status(){const address=this.server?.listening?this.server.address():null;return {running:!!address,host:address?.address||null,port:address?.port||null,certificateFingerprint:address?this.fingerprint:null,webhooksEnabled:!!address&&this.webhooksEnabled,uploadMaintenanceError:this.uploadBridge?.lastMaintenanceError||null};}
   start(options){const job=this.transition.then(()=>this.open(options));this.transition=job.catch(()=>{});return job;}
   stop(){const job=this.transition.then(()=>this.close());this.transition=job.catch(()=>{});return job;}
-  async open({host,port,certificatePath,keyPath}){
+  async open({host,port,certificatePath,keyPath,enableWebhooks=false}){
     if(this.server)throw new Error('원격 수신을 중지한 뒤 설정을 바꿔주세요.');
+    if(typeof enableWebhooks!=='boolean'||enableWebhooks&&!this.receiveWebhook)throw new Error('서명 웹훅 수신 설정을 확인해주세요.');
     if(!['127.0.0.1','0.0.0.0'].includes(host)||!Number.isSafeInteger(port)||port<1024||port>65535)throw new Error('원격 수신 주소와 포트를 확인해주세요.');
     const read=(file,limit)=>{if(typeof file!=='string'||!path.isAbsolute(file)){throw new Error('인증서/키 파일을 선택해주세요.');}const stat=fs.lstatSync(file);if(!stat.isFile()||stat.isSymbolicLink()||stat.size>limit)throw new Error('일반 PEM 인증서/키 파일을 선택해주세요.');return fs.readFileSync(file);};
     const cert=read(certificatePath,1024*1024),certificate=new crypto.X509Certificate(cert),fingerprint=certificate.fingerprint256;
@@ -22,7 +23,7 @@ class WorkspaceRemote {
     server.on('connection',socket=>{this.sockets.add(socket);socket.on('close',()=>this.sockets.delete(socket));});
     server.on('tlsClientError',()=>{});server.on('clientError',(_error,socket)=>socket.destroy());
     await new Promise((resolve,reject)=>{server.once('error',reject);server.listen({host,port,exclusive:true},resolve);}).catch(error=>{server.closeAllConnections();server.close(()=>{});throw new Error('HTTPS 원격 수신을 시작하지 못했습니다. 인증서·키·포트를 확인해주세요.');});
-    this.server=server;this.fingerprint=fingerprint;this.recent.clear();
+    this.server=server;this.webhooksEnabled=enableWebhooks;this.fingerprint=fingerprint;this.recent.clear();
     if(this.uploadBridge){this.uploadBridge.maintain().catch(()=>{});this.uploadTimer=setInterval(()=>this.uploadBridge.maintain().catch(()=>{}),30000);}
     return this.status();
   }
@@ -102,6 +103,15 @@ class WorkspaceRemote {
   }
   async handle(req,res){
     const activeServer=this.server;
+    if(req.url?.startsWith('/events/')){
+      res.setHeader('Connection','close');
+      if(!this.webhooksEnabled||!this.receiveWebhook||req.method!=='POST'||!/^\/events\/github\/[a-f0-9]{32}$/.test(req.url))return this.reply(res,404,{error:'지원하지 않는 경로입니다.'});
+      if(req.headers.origin!==undefined)return this.reply(res,403,{error:'브라우저 출처의 웹훅 요청은 허용하지 않습니다.'});
+      if(this.pending>=16)return this.reply(res,429,{error:'수신 요청이 많습니다.'});
+      const active=()=>!req.aborted&&!res.destroyed&&this.server===activeServer&&!!activeServer?.listening;
+      if(!active())return;this.pending++;
+      try{return await this.receiveWebhook(req,res,active);}finally{this.pending--;}
+    }
     const origin=req.headers.origin;
     if(origin){let valid=false;try{const parsed=new URL(origin);valid=parsed.protocol==='https:'&&parsed.host===req.headers.host;}catch{}if(!valid)return this.reply(res,403,{error:'다른 출처의 요청은 허용하지 않습니다.'});}
     if(req.method==='GET'&&req.url==='/offline-worker.js'){
@@ -130,10 +140,12 @@ class WorkspaceRemote {
       const bodyTimer=setTimeout(()=>req.destroy(),15000);let chunks=[],size=0;try{for await(const chunk of req.iterator({destroyOnReturn:false})){size+=chunk.length;if(size>2097152)return this.reply(res,413,{error:'요청이 너무 큽니다.'});chunks.push(chunk);}}finally{clearTimeout(bodyTimer);}
       if(req.aborted||res.destroyed||!activeServer?.listening||this.server!==activeServer)return;
       let payload;try{payload=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks)));}catch{return this.reply(res,400,{error:'UTF-8 JSON 요청을 확인해주세요.'});}
-      if(!payload||typeof payload!=='object'||Array.isArray(payload)||Object.keys(payload).some(key=>!['action','params'].includes(key))||!['session','list','read','watch','stream','message','send','audit','document.save','template.export','file.read','file.download','upload.status','upload.cancel'].includes(payload.action)||payload.params!==undefined&&(!payload.params||typeof payload.params!=='object'||Array.isArray(payload.params)))return this.reply(res,400,{error:'팀 요청 형식을 확인해주세요.'});
+      if(!payload||typeof payload!=='object'||Array.isArray(payload)||Object.keys(payload).some(key=>!['action','params'].includes(key))||!['session','list','read','watch','stream','message','send','audit','document.save','template.export','file.read','file.download','upload.status','upload.cancel','upload.list'].includes(payload.action)||payload.params!==undefined&&(!payload.params||typeof payload.params!=='object'||Array.isArray(payload.params)))return this.reply(res,400,{error:'팀 요청 형식을 확인해주세요.'});
       if(payload.action!=='document.save'&&size>65536)return this.reply(res,413,{error:'문서 저장 이외의 요청은 64KiB 이하로 보내주세요.'});
-      const params=payload.params||{},allowed={session:[],list:[],audit:[],read:['shareId','beforeId'],watch:['shareId','cursor'],stream:['shareId','cursor'],message:['shareId','messageId','revision','offset'],send:['shareId','body','operationId'],'document.save':['shareId','title','body','expectedRevision','operationId'],'template.export':['shareId'],'file.read':['shareId','offset','revision'],'file.download':['shareId','revision'],'upload.status':['shareId','operationId'],'upload.cancel':['shareId','operationId']}[payload.action];
-      if(Object.keys(params).some(key=>!allowed.includes(key))||Object.values(params).some(value=>value!==null&&!['string','number'].includes(typeof value)))return this.reply(res,400,{error:'요청 항목은 지정된 단일 값만 사용해주세요.'});
+      const params=payload.params||{},allowed={session:[],list:[],audit:[],read:['shareId','beforeId'],watch:['shareId','cursor'],stream:['shareId','cursor'],message:['shareId','messageId','revision','offset'],send:['shareId','body','operationId'],'document.save':['shareId','title','body','expectedRevision','operationId'],'template.export':['shareId'],'file.read':['shareId','offset','revision'],'file.download':['shareId','revision'],'upload.status':['shareId','operationId'],'upload.cancel':['shareId','operationId'],'upload.list':['beforeId']}[payload.action];
+      if(payload.action==='send')allowed.push('uploadOperationIds');
+      if(Object.keys(params).some(key=>!allowed.includes(key))||Object.entries(params).some(([key,value])=>!(payload.action==='send'&&key==='uploadOperationIds')&&value!==null&&!['string','number'].includes(typeof value)))return this.reply(res,400,{error:'요청 항목은 지정된 값만 사용해주세요.'});
+      if(params.uploadOperationIds!==undefined&&(!Array.isArray(params.uploadOperationIds)||params.uploadOperationIds.length>16||params.uploadOperationIds.some(value=>typeof value!=='string'||!/^[a-f0-9-]{32,36}$/.test(value))||new Set(params.uploadOperationIds).size!==params.uploadOperationIds.length))return this.reply(res,400,{error:'업로드 요청 ID는 중복 없이 최대 16개만 지정하세요.'});
       if(allowed.includes('shareId')&&(typeof params.shareId!=='string'||!/^[a-f0-9]{32}$/.test(params.shareId)))return this.reply(res,400,{error:'공유 자료를 확인해주세요.'});
       for(const field of ['beforeId','messageId'])if(params[field]!==undefined&&(typeof params[field]!=='string'||!params[field]||params[field].length>240))return this.reply(res,400,{error:'대화 위치를 확인해주세요.'});
       for(const field of ['cursor','revision'])if(params[field]!=null&&(typeof params[field]!=='string'||!/^[a-f0-9]{64}$/.test(params[field])))return this.reply(res,400,{error:'본문 버전/갱신 위치를 확인해주세요.'});
@@ -144,7 +156,7 @@ class WorkspaceRemote {
       if(payload.action==='stream')return await this.stream(res,auth[1],params,activeServer);
       if(payload.action==='file.read')return await this.filePreview(res,auth[1],params,activeServer);
       if(payload.action==='file.download')return await this.filePreview(res,auth[1],params,activeServer,true);
-      if(payload.action.startsWith('upload.')){
+      if(['upload.status','upload.cancel'].includes(payload.action)){
         if(typeof params.operationId!=='string'||!/^[a-f0-9-]{32,36}$/.test(params.operationId))return this.reply(res,400,{error:'업로드 요청 ID를 확인해주세요.'});
         if(payload.action==='upload.cancel'){if(!this.uploadBridge)return this.reply(res,503,{error:'업로드 정리를 사용할 수 없습니다.'});try{return this.reply(res,200,{result:await this.uploadBridge.cancel(auth[1],params)});}catch(error){return this.reply(res,error.statusCode===403?403:409,{error:'업로드 취소 상태를 확인하지 못했습니다. 같은 ID로 확인하세요.'});}}
       }

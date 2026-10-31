@@ -234,26 +234,36 @@ class EmbeddedBrowsers extends EventEmitter {
   }
   async list() {
     await this.refreshWorkspaces();
-    const result = [...this.sessions.values()].filter(entry => !entry.closed && (entry.browserReady && !entry.exited || entry.packet.workspace && entry.exited)).map(entry => ({ runId: entry.runId, workerId: entry.workerId, userControl: !!entry.userControl, name: entry.name || entry.workerId, exited: !!entry.exited, persistent: !!entry.packet.workspace, demonstrationPending:!!entry.demoSession }));
+    const result = [...this.sessions.values()].filter(entry => !entry.closed && (entry.browserReady && !entry.exited || entry.packet.workspace && entry.exited)).map(entry => ({ runId: entry.runId, workerId: entry.workerId, userControl: !!entry.userControl, name: entry.name || entry.workerId, exited: !!entry.exited, persistent: !!entry.packet.workspace, browserHandoffPending:!!entry.browserHandoffPending, demonstrationPending:!!entry.demoSession }));
     for (const [key, record] of this.workspaces) if (!this.sessions.has(key)) result.push({ runId: key, workerId: record.agentId, name: record.name, persistent: true, exited: true, userControl: true });
     return result;
   }
-  async workspace({ conversationId, agentId, name, action }) {
+  async workspace({ conversationId, agentId, name, action, handoffId }) {
     if (!['open', 'status', 'handoff', 'resume', 'pause'].includes(action)) throw new Error('지원하지 않는 브라우저 작업입니다.');
     const key = 'workspace:' + conversationId + ':' + agentId;
     let entry = this.sessions.get(key);
     if (action === 'pause') {
+      if(handoffId!==undefined&&entry?.browserHandoffId!==handoffId)return {userControl:!!entry?.userControl,stale:true};
       if (entry && !entry.closed) {
+        entry.browserHandoffPending=false;
         entry.userControl = true;entry.controlVersion=(entry.controlVersion||0)+1;for (const socket of entry.sockets) socket.terminate();entry.routes?.clear();this.emit('changed');
       }
       return { userControl: true };
     }
     if (action === 'status') return { available: !!(entry?.browserReady && !entry.closed && !entry.exited), userControl: !!entry?.userControl, recoveryRequired: !!entry?.exited };
-    if (action === 'resume') return this.control(key, agentId, false);
+    if (action === 'resume') {
+      if(!handoffId||entry?.browserHandoffId!==handoffId||!entry.browserHandoffPending)throw new Error('현재 브라우저의 사용자 인계 카드에서만 재개할 수 있습니다.');
+      const result=await this.control(key,agentId,false,{handoffRelease:true});
+      if(entry.closed||entry.exited||entry.browserHandoffId!==handoffId||entry.userControl)throw new Error('재개 중 브라우저 또는 사용자 인계가 변경됐습니다.');
+      entry.browserHandoffPending=false;this.emit('changed');return result;
+    }
     if (entry?.exited) return { available: false, recoveryRequired: true, message: '브라우저가 종료됐습니다. 사용자가 브라우저 작업 공간에서 복구해야 합니다. 자동으로 다시 열거나 다른 브라우저로 우회하지 마세요.' };
     if (action === 'handoff') {
       if (!entry || entry.closed || entry.exited) throw new Error('먼저 브라우저 작업 공간을 열어주세요.');
-      await this.control(key, agentId, true);
+      if(typeof handoffId!=='string'||!/^[a-f0-9-]{32,36}$/.test(handoffId))throw new Error('호스트가 발급한 사용자 인계 ID가 필요합니다.');
+      entry.browserHandoffId=handoffId;entry.browserHandoffPending=true;const child=entry.child;
+      const result=await this.control(key, agentId, true);
+      if(entry.closed||entry.exited||entry.child!==child||entry.browserHandoffId!==handoffId||!entry.browserHandoffPending||!entry.userControl||(entry.controlVersion||0)!==result.controlVersion)throw new Error('인계 준비 중 브라우저 제어 상태가 변경됐습니다.');
       return { userControl: true, message: '브라우저 작업 공간에서 사용자가 직접 조작 중입니다. 자동화는 차단됐습니다. 사용자가 재개한 뒤 상태를 확인하세요. 반복 조회하지 마세요.' };
     }
     if (entry?.userControl) return { userControl: true, message: '사용자가 직접 조작 중입니다. 자동화를 재개할 수 없습니다.' };
@@ -265,19 +275,25 @@ class EmbeddedBrowsers extends EventEmitter {
     if (entry.userControl) return { userControl: true };
     return { available: true, userControl: false, cdpEndpoint: endpoint, message: '앱 내장 브라우저의 이 연결만 사용하세요. 개인 브라우저로 전환하지 마세요. 로그인·인증은 handoff로 사용자에게 넘기고 비밀번호를 요청하거나 기록하지 마세요.' };
   }
-  async control(runId, workerId, userControl) {
+  async control(runId, workerId, userControl,{handoffRelease=false}={}) {
     const entry = [...this.sessions.values()].find(item => item.runId === runId && item.workerId === workerId && item.browserReady && !item.closed && !item.exited);
     if (!entry) throw new Error('이 워커가 열어 둔 브라우저가 없습니다.');
+    if(!userControl&&entry.browserHandoffPending&&!handoffRelease)throw new Error('브라우저 사용자 인계 카드에서 완료하고 재개를 선택하세요.');
+    const version=entry.controlVersion||0,child=entry.child;
     if(!userControl&&entry.demoSession)await this.request(entry,'demonstration-pause',{});
+    if(entry.closed||entry.exited||entry.child!==child||(entry.controlVersion||0)!==version)throw new Error('조작 상태 변경 중 브라우저가 종료되거나 다른 제어 요청이 있었습니다. 상태를 다시 확인해주세요.');
     entry.userControl = userControl;
     entry.controlVersion=(entry.controlVersion||0)+1;
+    const appliedVersion=entry.controlVersion;
+    if(!handoffRelease&&!entry.browserHandoffPending)entry.browserHandoffId=null;
     if (userControl) {
       for (const socket of entry.sockets) socket.terminate();
       entry.routes?.clear();
     }
     this.emit('changed');
     if (userControl) await this.request(entry, 'show', {});
-    return { userControl: entry.userControl };
+    if(entry.closed||entry.exited||entry.child!==child||entry.controlVersion!==appliedVersion)throw new Error('브라우저 창을 준비하는 동안 제어 상태가 변경됐습니다.');
+    return { userControl: entry.userControl,controlVersion:appliedVersion };
   }
   async recover(runId, workerId) {
     let entry = [...this.sessions.values()].find(item => item.runId === runId && item.workerId === workerId && item.packet.workspace && !item.closed);

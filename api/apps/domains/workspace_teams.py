@@ -7,6 +7,7 @@ import time
 import uuid
 
 from apps.domains.workspace_team_uploads import WorkspaceTeamUploads
+from apps.domains.workspace_team_vault import WorkspaceTeamVault
 
 
 class WorkspaceTeams:
@@ -16,6 +17,7 @@ class WorkspaceTeams:
     def __init__(self, workspace):
         self.workspace = workspace
         self.uploads = WorkspaceTeamUploads(workspace)
+        self.vault = WorkspaceTeamVault(workspace)
 
     @staticmethod
     def public_member(item):
@@ -29,7 +31,7 @@ class WorkspaceTeams:
         item = {"id": uuid.uuid4().hex, "teamId": team_id, "actorId": actor.get("id", "local-owner"), "actorName": actor.get("name", "로컬 소유자"), "role": actor.get("role", "owner"), "credentialVersion": actor.get("credentialVersion"), "action": action, "resourceId": resource_id, "createdAt": time.time()}
         if details is not None:
             # Only host-derived, explicitly named metadata belongs in audit.
-            allowed = {"documentId", "beforeRevision", "revision", "operationId", "duplicate", "shareId", "shareRevision", "kind", "access", "allowUploads"}
+            allowed = {"documentId", "beforeRevision", "revision", "operationId", "duplicate", "shareId", "shareRevision", "kind", "access", "allowUploads", "agentId", "vaultPhase", "approvalActor"}
             if not isinstance(details, dict) or set(details) - allowed or any(type(value) not in (str, int, bool) for value in details.values()):
                 raise ValueError("팀 처리 기록의 메타데이터를 확인해주세요.")
             item["details"] = dict(details)
@@ -187,7 +189,8 @@ class WorkspaceTeams:
         body = item.get("body", "")
         return {"id": item["id"], "body": body[:8000], "nextOffset": 8000 if len(body) > 8000 else None,
                 "revision": hashlib.sha256(body.encode("utf-8")).hexdigest(), "status": item["status"],
-                "author": item.get("teamActor", {}).get("name") or ("사용자" if item["senderId"] == "user" else "에이전트"), "createdAt": item["createdAt"]}
+                "author": item.get("teamActor", {}).get("name") or ("사용자" if item["senderId"] == "user" else "에이전트"), "createdAt": item["createdAt"],
+                "attachments": [{key: attachment[key] for key in ("name", "size", "kind") if key in attachment} for attachment in item.get("attachments", [])[:16]]}
 
     def conversation_page(self, identity, before_id=None):
         w = self.workspace
@@ -248,6 +251,8 @@ class WorkspaceTeams:
             if not isinstance(params, dict):
                 raise ValueError("요청 형식을 확인해주세요.")
             fields = {"session": set(), "list": set(), "audit": set(), "read": {"shareId", "beforeId"}, "watch": {"shareId", "cursor"}, "message": {"shareId", "messageId", "revision", "offset"}, "send": {"shareId", "body", "operationId"}, "document.save": {"shareId", "title", "body", "expectedRevision", "operationId"}, "template.export": {"shareId"}, "file.source": {"shareId", "purpose"}, "upload.prepare": {"shareId", "operationId", "name", "size", "sha256"}, "upload.finish": {"shareId", "operationId", "attachment"}, "upload.cancel": {"shareId", "operationId"}, "upload.status": {"shareId", "operationId"}}
+            fields["send"].add("uploadOperationIds")
+            fields["upload.list"] = {"beforeId"}
             if action not in fields or set(params) - fields[action]:
                 raise ValueError("팀 요청 항목을 확인해주세요.")
             if action == "watch" and params.get("cursor") is not None and (not isinstance(params["cursor"], str) or not re.fullmatch(r"[a-f0-9]{64}", params["cursor"])):
@@ -274,6 +279,8 @@ class WorkspaceTeams:
                 result = self.uploads.cancel(team, member, params)
             elif action == "upload.status":
                 result = self.uploads.status(team, member, params)
+            elif action == "upload.list":
+                result = self.uploads.history(team, member, params.get("beforeId"))
             elif action in {"read", "watch", "message", "send", "document.save", "template.export", "file.source", "upload.prepare", "upload.finish"}:
                 share = w.get("team_share", params.get("shareId"))
                 if share["teamId"] != team["id"] or share["access"] == "none":
@@ -341,12 +348,13 @@ class WorkspaceTeams:
                     elif share["kind"] == "file":
                         result = {**resource, "canDownload": share["access"] == "download"}
                 else:
-                    if share["kind"] != "conversation" or share["access"] != "use" or member["role"] not in {"admin", "member"} or set(params) - {"shareId", "body", "operationId"}:
+                    if share["kind"] != "conversation" or share["access"] != "use" or member["role"] not in {"admin", "member"} or set(params) - {"shareId", "body", "operationId", "uploadOperationIds"}:
                         raise PermissionError("이 대화에 작업을 요청할 수 없습니다.")
                     operation = w.text(params.get("operationId"), "전송 ID", 80)
                     if not re.fullmatch(r"[a-f0-9-]{32,36}", operation):
                         raise ValueError("전송 ID를 확인해주세요.")
-                    message, conversation, created = w.message_send_locked({"conversationId": resource["id"], "body": params.get("body"), "clientOperationId": "team:" + member["id"] + ":" + operation})
+                    attachments = self.uploads.message_attachments(team, member, share, params.get("uploadOperationIds", []))
+                    message, conversation, created = w.message_send_locked({"conversationId": resource["id"], "body": params.get("body"), "attachments": attachments, "clientOperationId": "team:" + member["id"] + ":" + operation})
                     if created:
                         message["teamActor"] = {"teamId": team["id"], "teamRevision": team["revision"], "memberId": member["id"], "name": member["name"], "credentialVersion": member["credentialVersion"], "shareId": share["id"], "shareRevision": share["revision"]}
                         w.put("message", message)

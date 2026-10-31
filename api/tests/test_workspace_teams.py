@@ -132,6 +132,86 @@ class WorkspaceTeamSecurityTests(unittest.TestCase):
         self.assertEqual(self.w.all("agent_template"), [])
         self.assertEqual(len(self.w.all("agent")), 1)
 
+    def vault_audit_request(self):
+        share = self.share("conversation", "use", self.chat["id"])
+        with patch.object(self.w, "dispatch_queued"):
+            sent = self.remote("send", {"shareId": share["id"], "operationId": uuid.uuid4().hex, "body": "요청"})
+        root = self.w.get("message", sent["id"])
+        root["deliveries"] = {self.agent["id"]: {"status": "running"}}
+        with self.db:
+            self.w.put("message", root)
+        return {"conversationId": self.chat["id"], "agentId": self.agent["id"], "sources": [{"sourceMessageId": root["id"], "rootId": root["id"]}], "operationId": str(uuid.uuid4()), "phase": "pending"}
+
+    def test_team_vault_audit_binds_authenticated_request_and_records_terminal_result_after_key_rotation(self):
+        params = self.vault_audit_request()
+        self.assertTrue(self.w.teams.vault.record(params)["tracked"])
+        self.w.teams.vault.record({**params, "phase": "approved"})
+        member = self.w.get("team_member", self.member["id"])
+        self.w.teams.issue({"id": member["id"], "expectedRevision": member["revision"]})
+        with self.assertRaises(PermissionError):
+            self.w.teams.vault.record({**params, "phase": "approved"})
+        result = self.w.teams.vault.record({**params, "phase": "inserted"})
+        self.assertEqual(result["phase"], "inserted")
+        records = [item for item in self.w.teams.history(self.team["id"]) if item["action"].startswith("vault.use.")]
+        self.assertEqual(len(records), 3)
+        for item in records:
+            self.assertEqual(item["actorId"], self.member["id"])
+            self.assertEqual(item["details"]["approvalActor"], "local-owner")
+            self.assertEqual(set(item["details"]), {"operationId", "agentId", "vaultPhase", "approvalActor"})
+        self.assertTrue(self.w.teams.vault.record({**params, "phase": "inserted"})["duplicate"])
+        self.assertEqual(len([item for item in self.w.teams.history(self.team["id"]) if item["action"].startswith("vault.use.")]), 3)
+        with self.assertRaises(ValueError):
+            self.w.teams.vault.record({**params, "phase": "unknown"})
+        with self.assertRaises(ValueError):
+            self.remote("vault.audit", params)
+
+    def test_team_vault_audit_revocation_blocks_approval_but_allows_host_failure_reporting(self):
+        params = self.vault_audit_request()
+        self.w.teams.vault.record(params)
+        member = self.w.get("team_member", self.member["id"])
+        self.w.teams.issue({"id": member["id"], "expectedRevision": member["revision"]})
+        with self.assertRaises(PermissionError):
+            self.w.teams.vault.record({**params, "phase": "approved"})
+        self.assertEqual(self.w.teams.vault.record({**params, "phase": "failed"})["phase"], "failed")
+        with self.assertRaises(ValueError):
+            self.w.teams.vault.record({**params, "field": "secret"})
+        with self.assertRaises(ValueError):
+            self.w.teams.vault.record({**params, "sources": [{"sourceMessageId": self.document["id"], "rootId": self.document["id"]}], "phase": "failed"})
+
+    def test_team_vault_use_requires_explicit_team_and_current_role_without_granting_remote_access(self):
+        audit = self.vault_audit_request()
+        scope = {key: audit[key] for key in ("conversationId", "agentId", "sources")}
+        for policy in ([], [{"teamId": "f" * 32, "roles": ["member"]}], [{"teamId": self.team["id"], "roles": ["admin"]}]):
+            with self.assertRaises(PermissionError):
+                self.w.teams.vault.authorize({**scope, "allowedTeams": policy})
+        member_policy = [{"teamId": self.team["id"], "roles": ["member"]}]
+        self.assertEqual(self.w.teams.vault.authorize({**scope, "allowedTeams": member_policy}), {"allowed": True})
+        with self.db:
+            member = self.w.get("team_member", self.member["id"])
+            member["role"] = "admin"
+            self.w.put("team_member", member)
+        with self.assertRaises(PermissionError):
+            self.w.teams.vault.authorize({**scope, "allowedTeams": member_policy})
+        admin_policy = [{"teamId": self.team["id"], "roles": ["admin"]}]
+        self.assertTrue(self.w.teams.vault.authorize({**scope, "allowedTeams": admin_policy})["allowed"])
+        for policy in ([{"teamId": self.team["id"], "roles": ["viewer"]}], admin_policy * 2, [{"teamId": self.team["id"], "roles": ["admin", "admin"]}]):
+            with self.assertRaises(ValueError):
+                self.w.teams.vault.authorize({**scope, "allowedTeams": policy})
+        with self.assertRaises(ValueError):
+            self.remote("vault.authorize", {**scope, "allowedTeams": admin_policy})
+
+    def test_team_vault_audit_state_and_log_roll_back_together(self):
+        params = self.vault_audit_request()
+        with patch.object(self.w.teams, "audit", side_effect=RuntimeError("audit unavailable")):
+            with self.assertRaises(RuntimeError):
+                self.w.teams.vault.record(params)
+        self.assertEqual(self.w.all("team_vault_use"), [])
+        self.w.teams.vault.record(params)
+        with patch.object(self.w.teams, "audit", side_effect=RuntimeError("audit unavailable")):
+            with self.assertRaises(RuntimeError):
+                self.w.teams.vault.record({**params, "phase": "approved"})
+        self.assertEqual(self.w.all("team_vault_use")[0]["phase"], "pending")
+
     def test_upload_preparation_requires_separate_permission_and_a_non_viewer(self):
         share = self.share("conversation", "use", self.chat["id"])
         params = {"shareId": share["id"], "operationId": uuid.uuid4().hex, "name": "file.bin", "size": 0, "sha256": hashlib.sha256(b"").hexdigest()}
@@ -150,6 +230,79 @@ class WorkspaceTeamSecurityTests(unittest.TestCase):
         for name in ("../escape.bin", "nested/file", "..", ""):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 self.remote("upload.prepare", {**params, "operationId": uuid.uuid4().hex, "name": name})
+
+    def test_upload_history_has_stable_pages_and_is_limited_to_the_current_member(self):
+        share = self.share("conversation", "use", self.chat["id"], allowUploads=True)
+        originals = []
+        for _ in range(51):
+            params = {"shareId": share["id"], "operationId": uuid.uuid4().hex, "name": "file.bin", "size": 0, "sha256": hashlib.sha256(b"").hexdigest()}
+            item = self.remote("upload.prepare", params)
+            originals.append((item["id"], params["operationId"]))
+            with self.db:
+                stored = self.w.get("team_upload", item["id"])
+                stored["createdAt"] = 12345
+                self.w.put("team_upload", stored)
+        first = self.remote("upload.list", {})
+        self.assertEqual(len(first["items"]), 50)
+        self.assertIsNotNone(first["beforeId"])
+        # Updating the boundary changes its SQLite rowid, but not its page position.
+        boundary = self.w.get("team_upload", first["beforeId"])
+        self.remote("upload.cancel", {"shareId": share["id"], "operationId": boundary["operationId"]})
+        second = self.remote("upload.list", {"beforeId": first["beforeId"]})
+        self.assertEqual(len(second["items"]), 1)
+        self.assertIsNone(second["beforeId"])
+        self.assertEqual({item["id"] for item in first["items"] + second["items"]}, {identity for identity, _ in originals})
+        self.assertTrue(all(item["recoverable"] for item in first["items"]))
+        self.assertFalse(any(set(item) & {"attachment", "path", "cleanupToken", "memberId", "teamId"} for item in first["items"]))
+        _, other = self.create_member("member")
+        self.assertEqual(self.remote("upload.list", {}, other), {"items": [], "beforeId": None})
+        with self.assertRaises(ValueError):
+            self.remote("upload.list", {"beforeId": first["beforeId"]}, other)
+        self.share("conversation", "none", self.chat["id"], share)
+        self.assertEqual(len(self.remote("upload.list", {})["items"]), 50)
+
+    def test_upload_history_does_not_guess_missing_or_invalid_legacy_operation_ids(self):
+        share = self.share("conversation", "use", self.chat["id"], allowUploads=True)
+        params = {"shareId": share["id"], "operationId": uuid.uuid4().hex, "name": "file.bin", "size": 0, "sha256": hashlib.sha256(b"").hexdigest()}
+        prepared = self.remote("upload.prepare", params)
+        for operation in (None, uuid.uuid4().hex):
+            with self.db:
+                item = self.w.get("team_upload", prepared["id"])
+                item.pop("operationId", None)
+                if operation is not None:
+                    item["operationId"] = operation
+                self.w.put("team_upload", item)
+            record = self.remote("upload.list", {})["items"][0]
+            self.assertFalse(record["recoverable"])
+            self.assertNotIn("operationId", record)
+
+    def test_cancel_missing_upload_prevents_delayed_prepare_and_survives_restart(self):
+        share = self.share("conversation", "use", self.chat["id"], allowUploads=True)
+        params = {"shareId": share["id"], "operationId": uuid.uuid4().hex}
+        missing = self.remote("upload.status", params)
+        self.assertEqual(missing["state"], "missing")
+        canceled = self.remote("upload.cancel", params)
+        self.assertEqual(canceled["id"], missing["id"])
+        self.assertEqual(canceled["state"], "canceled")
+        self.w = AgentWorkspace(self.db, self.events.append)
+        self.assertEqual(self.remote("upload.status", params), canceled)
+        self.assertEqual(self.remote("upload.cancel", params), canceled)
+        with self.assertRaises(ValueError):
+            self.remote("upload.prepare", {**params, "name": "late.bin", "size": 0, "sha256": hashlib.sha256(b"").hexdigest()})
+        self.assertEqual(self.w.all("artifact"), [])
+
+    def test_upload_status_is_member_scoped_and_available_after_share_revocation(self):
+        share = self.share("conversation", "use", self.chat["id"], allowUploads=True)
+        params = {"shareId": share["id"], "operationId": uuid.uuid4().hex}
+        prepared = self.remote("upload.prepare", {**params, "name": "private.bin", "size": 0, "sha256": hashlib.sha256(b"").hexdigest()})
+        _, other = self.create_member("member")
+        self.assertEqual(self.remote("upload.status", params, other)["state"], "missing")
+        self.share("conversation", "none", self.chat["id"], share)
+        result = self.remote("upload.status", params)
+        self.assertEqual(result["id"], prepared["id"])
+        self.assertEqual(result["state"], "pending")
+        self.assertFalse(set(result) & {"path", "attachment", "teamId", "memberId", "cleanupToken"})
+        self.assertEqual(self.remote("upload.cancel", params)["state"], "cleaning")
 
     def test_upload_commit_and_audit_are_atomic_and_do_not_start_a_model(self):
         share = self.share("conversation", "use", self.chat["id"], allowUploads=True)
@@ -216,6 +369,39 @@ class WorkspaceTeamSecurityTests(unittest.TestCase):
             self.assertEqual(self.remote("upload.prepare", params)["artifactId"], finished["artifactId"])
             sent = self.w.message_send({"conversationId": self.chat["id"], "body": "요청", "attachments": [attachment]})
             self.assertEqual(sent["attachments"][0]["id"], prepared["id"])
+
+    def test_remote_send_resolves_only_own_ready_upload_and_keeps_idempotent_attachment_choice(self):
+        share = self.share("conversation", "use", self.chat["id"], allowUploads=True)
+        upload = {"shareId": share["id"], "operationId": uuid.uuid4().hex, "name": "file.bin", "size": 3, "sha256": hashlib.sha256(b"abc").hexdigest()}
+        prepared = self.remote("upload.prepare", upload)
+        request = {"shareId": share["id"], "operationId": uuid.uuid4().hex, "body": "첨부를 확인해줘", "uploadOperationIds": [upload["operationId"]]}
+        with self.assertRaises(PermissionError):
+            self.remote("send", request)
+        with tempfile.TemporaryDirectory() as directory:
+            file = Path(directory) / "file.bin"
+            file.write_bytes(b"abc")
+            attachment = {"id": prepared["id"], "name": "file.bin", "size": 3, "path": str(file), "kind": "file"}
+            self.remote("upload.finish", {"shareId": share["id"], "operationId": upload["operationId"], "attachment": attachment})
+            with patch.object(self.w, "dispatch_queued"):
+                first = self.remote("send", request)
+                duplicate = self.remote("send", request)
+                self.assertEqual(first["id"], duplicate["id"])
+                self.assertTrue(duplicate["duplicate"])
+                self.assertEqual(self.w.get("message", first["id"])["attachments"][0]["id"], prepared["id"])
+                self.assertNotIn("path", first)
+                shared_message = next(item for item in self.remote("read", {"shareId": share["id"]})["messages"] if item["id"] == first["id"])
+                self.assertEqual(shared_message["attachments"], [{"name": "file.bin", "size": 3, "kind": "file"}])
+                self.assertNotIn(str(file), json.dumps(shared_message))
+                with self.assertRaises(ValueError):
+                    self.remote("send", {**request, "uploadOperationIds": []})
+                _, other = self.create_member("member")
+                with self.assertRaises(ValueError):
+                    self.remote("send", {**request, "operationId": uuid.uuid4().hex}, other)
+                with self.assertRaises(ValueError):
+                    self.remote("send", {**request, "operationId": uuid.uuid4().hex, "uploadOperationIds": [upload["operationId"]] * 2})
+                self.share("conversation", "use", self.chat["id"], share, allowUploads=False)
+                with self.assertRaises(PermissionError):
+                    self.remote("send", {**request, "operationId": uuid.uuid4().hex})
 
     def test_referenced_upload_is_retained_and_rechecked_before_cleanup_completion(self):
         share = self.share("conversation", "use", self.chat["id"], allowUploads=True)

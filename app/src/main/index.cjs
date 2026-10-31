@@ -172,7 +172,7 @@ app.whenReady().then(async () => {
   backend = new Backend(app);
   workspaceRemoteUploads=new WorkspaceRemoteUploads(path.join(app.getPath('userData'),'remote-uploads'));
   workspaceRemoteUploadBridge=new WorkspaceRemoteUploadBridge({backend,store:workspaceRemoteUploads,attachments:chatAttachments});
-  workspaceRemote=new WorkspaceRemote(backend,{uploadBridge:workspaceRemoteUploadBridge,readDownload:(id,options)=>readRemoteDownload(fileId=>chatAttachments.metadata(fileId),id,options),readAttachment:(id,options)=>{if(chatAttachments.metadata(id).path!==options.expectedPath)throw new Error('등록된 파일 경로가 변경됐습니다.');return chatAttachments.readForModel(id,options);}});
+  workspaceRemote=new WorkspaceRemote(backend,{receiveWebhook:(req,res,active)=>workspaceWebhooks.handleHttps(req,res,active),uploadBridge:workspaceRemoteUploadBridge,readDownload:(id,options)=>readRemoteDownload(fileId=>chatAttachments.metadata(fileId),id,options),readAttachment:(id,options)=>{if(chatAttachments.metadata(id).path!==options.expectedPath)throw new Error('등록된 파일 경로가 변경됐습니다.');return chatAttachments.readForModel(id,options);}});
   workspaceWebhookSignatures=new WorkspaceWebhookSignatures(app,safeStorage,backend);
   workspaceSpeech=new WorkspaceSpeech();
   workspaceWebhooks=new WorkspaceWebhooks({backend,signatures:workspaceWebhookSignatures,publish:event=>publishRoom('room:event',event)});
@@ -212,13 +212,15 @@ app.whenReady().then(async () => {
     if(method==='workspace.remote.cleanup')return workspaceRemoteUploadBridge.maintain();
     if(method==='workspace.remote.start'){
       if(!['127.0.0.1','0.0.0.0'].includes(params?.host)||!Number.isSafeInteger(params.port)||params.port<1024||params.port>65535)throw new Error('원격 수신 주소와 포트를 확인해주세요.');
+      if(params.enableWebhooks!==undefined&&typeof params.enableWebhooks!=='boolean')throw new Error('서명 웹훅 수신 설정을 확인해주세요.');
       const confirmation=await nativeDialog(event,parent=>dialog.showMessageBox(parent,{type:'warning',title:'팀 원격 HTTPS 수신 시작',message:params.host==='0.0.0.0'?'이 PC의 네트워크 주소로 팀 접속을 허용할까요?':'이 PC의 로컬 HTTPS 접속을 허용할까요?',detail:'신뢰할 수 있는 TLS 인증서와 개인 키를 선택해야 합니다. 개인 키 원문/경로를 설정에 저장하지 않습니다. 방화벽·공유기·공개 DNS·인증서 신뢰 설정은 자동 변경하지 않습니다. 멤버 접속 키와 명시적 자료 공유가 별도로 필요하며 작업 요청 허용 시 이 PC의 에이전트가 실행될 수 있습니다. 앱 종료 시 수신은 중지됩니다.',buttons:['취소','인증서 선택 후 수신 시작'],defaultId:0,cancelId:0,noLink:true}));
       if(confirmation.response!==1)return {canceled:true};
+      if(params.enableWebhooks===true){const answer=await nativeDialog(event,parent=>dialog.showMessageBox(parent,{type:'warning',title:'HTTPS GitHub 웹훅 수신 허용',message:'이 HTTPS 수신기에 서명된 GitHub 이벤트 경로도 허용할까요?',detail:'허용 경로: /events/github/{루틴 ID}\n루틴별 서명 키·허용 저장소·이벤트 설정이 별도로 필요합니다. 유효한 이벤트는 기존 루틴의 작업을 실행할 수 있습니다. 팀 멤버 접속 키와 별도의 인증 경계이며 서명 없는 Bearer 웹훅은 공개하지 않습니다. 외부 주소·방화벽·GitHub 설정은 직접 준비해야 합니다. 앱 종료 또는 HTTPS 수신 중지 시 이 경로도 닫힙니다.',buttons:['취소','서명 웹훅도 허용'],defaultId:0,cancelId:0,noLink:true}));if(answer.response!==1)return {canceled:true};}
       const certificate=await nativeDialog(event,parent=>dialog.showOpenDialog(parent,{title:'TLS PEM 인증서 선택',properties:['openFile'],filters:[{name:'PEM 인증서',extensions:['pem','crt','cer']}]}));
       if(certificate.canceled)return {canceled:true};
       const key=await nativeDialog(event,parent=>dialog.showOpenDialog(parent,{title:'TLS PEM 개인 키 선택',properties:['openFile'],filters:[{name:'PEM 개인 키',extensions:['pem','key']}]}));
       if(key.canceled)return {canceled:true};
-      trusted(event);return workspaceRemote.start({host:params.host,port:params.port,certificatePath:certificate.filePaths[0],keyPath:key.filePaths[0]});
+      trusted(event);return workspaceRemote.start({host:params.host,port:params.port,enableWebhooks:params.enableWebhooks===true,certificatePath:certificate.filePaths[0],keyPath:key.filePaths[0]});
     }
     if(method==='workspace.team.member.issue'){
       const answer=await nativeDialog(event,parent=>dialog.showMessageBox(parent,{type:'warning',title:'멤버 접속 키 발급',message:'기존 키를 무효화하고 새 접속 키를 발급할까요?',detail:'접속 키를 가진 사람은 해당 멤버 역할로 공유 자료를 읽거나 허용된 대화에 작업을 요청할 수 있습니다. 키는 한 번만 표시하며 원문은 저장하지 않습니다. 안전한 별도 경로로 전달하세요. 분실하면 다시 발급해 기존 키를 회수할 수 있습니다.',buttons:['취소','새 키 발급'],defaultId:0,cancelId:0,noLink:true}));
@@ -476,38 +478,49 @@ app.whenReady().then(async () => {
       if(result.response!==1)return {recovered:false,canceled:true};
       trusted(event);return workspaceVault.recoverLock(prepared.target,prepared.lock.fingerprint);
     }
-    if(method==='workspace.vault.save')return workspaceVault.save(vaultScopeParams(params,workspaceVault));
+    if(['workspace.vault.save','workspace.vault.scope'].includes(method)){
+      const prepared=vaultScopeParams(params,workspaceVault),previous=prepared.id?workspaceVault.list().items.find(item=>item.id===prepared.id):null;
+      prepared.allowedTeams=workspaceVault.teamPolicy(prepared.allowedTeams??previous?.allowedTeams??[]);
+      const grants=prepared.allowedTeams.flatMap(item=>item.roles.filter(role=>!previous?.allowedTeams?.find(team=>team.teamId===item.teamId)?.roles.includes(role)).map(role=>({teamId:item.teamId,role})));
+      if(grants.length){const teams=await backend.request('workspace.team.list');if(grants.some(grant=>!teams.some(team=>team.id===grant.teamId)))throw new Error('새로 허용할 팀을 현재 목록에서 확인해주세요.');const answer=await nativeDialog(event,parent=>dialog.showMessageBox(parent,{type:'warning',title:'팀 요청의 비밀 사용 범위 허용',message:'선택한 팀 역할의 요청에서 이 비밀 항목을 사용하도록 허용할까요?',detail:grants.map(grant=>(teams.find(team=>team.id===grant.teamId)?.name||grant.teamId)+' · '+(grant.role==='admin'?'관리자':'멤버')).join('\n')+'\n비밀 원문/목록은 팀에 공개하지 않습니다. 사이트·작업 범위와 로컬 소유자의 매 사용 승인은 계속 필요합니다. 해당 역할의 이후 유효한 요청에도 적용됩니다.',buttons:['취소','이 팀/역할 범위로 저장'],defaultId:0,cancelId:0,noLink:true}));if(answer.response!==1)return {canceled:true};trusted(event);}
+      return method==='workspace.vault.save'?workspaceVault.save(prepared):workspaceVault.scope(prepared);
+    }
     if(method==='workspace.vault.delete')return workspaceVault.delete(params?.id,params?.expectedRevision);
     if(method==='workspace.vault.history')return workspaceVault.history().slice(-100).reverse();
-    if(method==='workspace.vault.scope')return workspaceVault.scope(vaultScopeParams(params,workspaceVault));
     if(method==='workspace.vault.use'){
       if(!['account','value','cardNumber','cardholder','expiry'].includes(params?.field)||typeof params.runId!=='string'||typeof params.workerId!=='string')throw new Error('비밀을 입력할 브라우저와 항목을 선택해주세요.');
       const metadata=workspaceVault.list(),item=metadata.items.find(item=>item.id===params.id);
       if(!metadata.available||!item||item.revision!==params.expectedRevision)throw new Error('저장소와 항목 버전을 다시 확인해주세요.');
-      const auditId=await workspaceVault.beginUse(item,params.field,params.runId,params.workerId);let inputStarted=false,origin='';
+      const auditId=await workspaceVault.beginUse(item,params.field,params.runId,params.workerId);let inputStarted=false,origin='',teamAuditScope=null;
+      const teamAudit=async phase=>{if(!teamAuditScope)return true;const result=await backend.request('workspace.runtime.team.vault.audit',{...teamAuditScope,operationId:auditId,phase});if(phase==='pending'&&result.tracked===false){teamAuditScope=null;return true;}if(result.tracked!==true||result.phase!==phase)throw new Error('비밀 사용의 팀 감사 기록을 확인하지 못했습니다.');return true;};
       try{
       if(!workspaceVault.allowsTarget(item,params.runId,params.workerId,workspaceRuntime.vaultTurn(params.runId,params.workerId),workspaceRuntime.vaultMessage(params.runId,params.workerId)))throw new Error('현재 메시지/작업의 사용을 허용한 뒤 다시 시도해주세요. 임시 범위는 대상 변경·작업 종료·앱 재시작·15분 경과 시 만료됩니다.');
+      const attempt=await workspaceRuntime.prepareVaultUse(params.runId,params.workerId,item.allowedTeams||[]),scopeCurrent=()=>{trusted(event);if(!attempt.current())throw new Error('비밀 사용 시도 이후 현재 요청이 변경됐습니다. 입력을 중단하고 처음부터 검토하세요.');};scopeCurrent();
+      teamAuditScope=attempt.scope;await teamAudit('pending');scopeCurrent();
       const target=await embeddedBrowsers.vaultRequest(params.runId,params.workerId,'vault-target');origin=target.origin;
       const paymentField=['cardNumber','cardholder','expiry'].includes(params.field);
       if(paymentField&&(item.kind!=='payment'||!['text','tel'].includes(target.type)))throw new Error('결제 정보는 선택한 사이트의 텍스트/전화번호 형식 입력칸에만 입력할 수 있습니다.');
       if(!item.allowedOrigins.includes(target.origin)||params.field==='value'&&target.type!=='password'||params.field==='account'&&(item.kind!=='login'||!['text','email','tel'].includes(target.type)))throw new Error('허용된 사이트의 계정/비밀번호 입력칸을 선택해주세요.');
       const fieldName={account:'계정',value:'비밀 값',cardNumber:'카드 번호',cardholder:'카드 명의',expiry:'유효기간 (MM/YY)'}[params.field];
-      const result=await nativeDialog(event,parent=>dialog.showMessageBox(parent,{type:'question',title:'비밀 항목 사용 확인',message:item.label+' · '+fieldName+' 입력',detail:'대상: '+target.origin+'\n현재 선택한 입력칸에 이번 한 번 입력합니다. 자동 제출하지 않습니다. 사이트가 입력 내용을 읽을 수 있습니다. 로그인·결제 제출은 별도 사용자 조작이며, 직접 절차를 마친 뒤 자동화를 재개하세요.',buttons:['취소','이번 한 번 입력'],defaultId:0,cancelId:0,noLink:true}));
-      if(result.response!==1){await workspaceVault.updateUse(auditId,'canceled',origin);return {inserted:false,canceled:true};}
-      trusted(event);
+      const result=await nativeDialog(event,parent=>dialog.showMessageBox(parent,{type:'question',title:'비밀 항목 사용 확인',message:item.label+' · '+fieldName+' 입력',detail:'대상: '+target.origin+'\n현재 선택한 입력칸에 이번 한 번 입력합니다. 자동 제출하지 않습니다. 사이트가 입력 내용을 읽을 수 있습니다. 로그인·결제 제출은 별도 사용자 조작이며, 직접 절차를 마친 뒤 자동화를 재개하세요.'+(teamAuditScope?'\n팀 요청의 시도·로컬 소유자 승인·결과 단계는 팀 감사에 기록합니다. 비밀 이름/값/사이트 주소는 팀 기록에 넣지 않습니다.':''),buttons:['취소','이번 한 번 입력'],defaultId:0,cancelId:0,noLink:true}));
+      if(result.response!==1){const records=await Promise.allSettled([workspaceVault.updateUse(auditId,'canceled',origin),teamAudit('canceled')]);return {inserted:false,canceled:true,auditSaved:records.every(item=>item.status==='fulfilled')};}
+      scopeCurrent();
       await workspaceVault.updateUse(auditId,'approved',origin);
-      let value=await workspaceVault.useValue(item.id,item.revision,target.origin,params.field,params.runId,params.workerId,()=>({turnId:workspaceRuntime.vaultTurn(params.runId,params.workerId),messageScope:workspaceRuntime.vaultMessage(params.runId,params.workerId)}));
+      await teamAudit('approved');
+      let value=await workspaceVault.useValue(item.id,item.revision,target.origin,params.field,params.runId,params.workerId,()=>{scopeCurrent();return {turnId:workspaceRuntime.vaultTurn(params.runId,params.workerId),messageScope:workspaceRuntime.vaultMessage(params.runId,params.workerId)};},()=>workspaceRuntime.verifyVaultRequests(params.runId,params.workerId,item.allowedTeams||[]));
       try{
         trusted(event);
+        const authority=await workspaceRuntime.verifyVaultRequests(params.runId,params.workerId,item.allowedTeams||[]);scopeCurrent();if(authority&&!authority())throw new Error('브라우저 입력 직전 작업이 변경됐습니다.');
+        const currentVault=workspaceVault.list(),currentItem=currentVault.items.find(value=>value.id===item.id),expectedInputRevision=item.revision+(item.allowedTargets.some(target=>target.runId===params.runId&&target.workerId===params.workerId&&target.singleUse)?1:0);
+        if(!currentVault.available||!currentItem||currentItem.revision!==expectedInputRevision)throw new Error('복호화 후 비밀 항목 또는 사용 범위가 변경됐습니다. 입력을 중단합니다. 일회성 허용은 소진됐을 수 있습니다.');
         if(!workspaceVault.allowsTarget(item,params.runId,params.workerId,workspaceRuntime.vaultTurn(params.runId,params.workerId),workspaceRuntime.vaultMessage(params.runId,params.workerId)))throw new Error('입력 직전 사용 범위가 만료됐습니다. 일회성 허용은 소진됐을 수 있으므로 목록을 확인해주세요.');
         inputStarted=true;const result=await embeddedBrowsers.vaultRequest(params.runId,params.workerId,'vault-fill',{target,field:params.field,value});
         if(result.inserted!==true)throw new Error('입력 결과를 확인하지 못했습니다.');
-        try{await workspaceVault.updateUse(auditId,'inserted',origin);return {inserted:true,auditSaved:true};}
-        catch{return {inserted:true,auditSaved:false};}
+        value=null;const records=await Promise.allSettled([workspaceVault.updateUse(auditId,'inserted',origin),teamAudit('inserted')]);return {inserted:true,auditSaved:records.every(item=>item.status==='fulfilled')};
       }
       finally{value=null;}
       }catch(error){
-        try{await workspaceVault.updateUse(auditId,inputStarted?'unknown':'failed',origin);}catch{}
+        await Promise.allSettled([workspaceVault.updateUse(auditId,inputStarted?'unknown':'failed',origin),teamAudit(inputStarted?'unknown':'failed')]);
         if(inputStarted)throw new Error('비밀 입력 결과를 확인하지 못했습니다. 중복 입력하지 말고 브라우저를 직접 확인하세요.');
         throw error;
       }
@@ -558,7 +571,7 @@ app.whenReady().then(async () => {
       if(workspaceRuntime.externalExecutions.size||workspaceRuntime.mcpConfigurationChanging)throw new Error('외부 도구 실행이나 다른 연결 설정 저장이 끝난 뒤 변경해주세요.');
       workspaceRuntime.mcpConfigurationChanging=true;
       try{
-      const confirmation=await nativeDialog(event,parent=>dialog.showMessageBox(parent,{type:'question',title:'외부 도구 연결 설정 저장',message:String(params?.name||'연결')+' 설정을 저장할까요?',detail:'Codex 공통 사용자 설정에 반영되므로 다른 Codex 클라이언트에도 영향을 줄 수 있습니다. 기존 인증·환경 설정은 유지합니다. 사용을 켜면 해당 프로그램 실행/서버 연결이 발생할 수 있습니다.\n'+(params?.transport==='http'?String(params.url||'기존 주소 유지'):String(params?.command||'')),buttons:['취소','저장하고 다시 불러오기'],defaultId:0,cancelId:0,noLink:true}));
+      const confirmation=await nativeDialog(event,parent=>dialog.showMessageBox(parent,{type:'question',title:'외부 도구 연결 설정 저장',message:String(params?.name||'연결')+' 설정을 저장할까요?',detail:'Codex 공통 사용자 설정에 반영되므로 다른 Codex 클라이언트에도 영향을 줄 수 있습니다. '+(params?.replaceTransport===true?'방식을 바꾸면 해당 연결 항목을 새 주소/프로그램/인수로 교체하고 사용 OFF로 저장합니다. 인증·환경·추가 옵션이 있는 연결은 방식 교체를 거절합니다.':'기존 인증·환경 설정은 유지합니다.')+' 사용을 켜면 해당 프로그램 실행/서버 연결이 발생할 수 있습니다.\n'+(params?.transport==='http'?String(params.url||'기존 주소 유지'):String(params?.command||'')),buttons:['취소','저장하고 다시 불러오기'],defaultId:0,cancelId:0,noLink:true}));
       if(confirmation.response!==1)return {saved:false};trusted(event);
       const result=await workspaceMcpConfig.save(await workspaceRuntime.server(),params);
       try{await workspaceRuntime.mcpReload();return {...result,reloadQueued:true};}catch{return {...result,reloadQueued:false};}

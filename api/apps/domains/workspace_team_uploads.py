@@ -58,7 +58,7 @@ class WorkspaceTeamUploads:
         if count >= 100 or total + size > 268435456:
             raise ValueError("팀 업로드의 100개/256MiB 준비·등록·정리 한도에 도달했습니다.")
         now = time.time()
-        item = {"id": identity, "teamId": team["id"], "memberId": member["id"], "teamRevision": team["revision"], "credentialVersion": member["credentialVersion"], "shareRevision": share["revision"], "state": "pending", "createdAt": now, "expiresAt": now + 900, **request}
+        item = {"id": identity, "operationId": params["operationId"], "teamId": team["id"], "memberId": member["id"], "teamRevision": team["revision"], "credentialVersion": member["credentialVersion"], "shareRevision": share["revision"], "state": "pending", "createdAt": now, "expiresAt": now + 900, **request}
         w.put("team_upload", item)
         return self.public(item)
 
@@ -107,7 +107,7 @@ class WorkspaceTeamUploads:
             if w.db.execute("SELECT COUNT(*) FROM workspace_objects WHERE kind='team_upload' AND json_extract(data,'$.teamId')=?", (team["id"],)).fetchone()[0] >= 1000:
                 raise ValueError("팀 업로드 요청 기록 한도에 도달했습니다.")
             now = time.time()
-            item = {"id": identity, "teamId": team["id"], "memberId": member["id"], "shareId": share_id, "conversationId": "", "name": "", "size": 0, "sha256": "", "createdAt": now, "state": "canceled", "cleanupConfirmedAt": now}
+            item = {"id": identity, "operationId": params["operationId"], "teamId": team["id"], "memberId": member["id"], "shareId": share_id, "conversationId": "", "name": "", "size": 0, "sha256": "", "createdAt": now, "state": "canceled", "cleanupConfirmedAt": now}
             w.put("team_upload", item)
             return self.public(item)
         item = json.loads(row[0])
@@ -129,6 +129,28 @@ class WorkspaceTeamUploads:
         if item["teamId"] != team["id"] or item["memberId"] != member["id"] or item["shareId"] != params.get("shareId"):
             raise PermissionError("자신이 준비한 업로드 상태만 확인할 수 있습니다.")
         return {**self.public(item), **({"artifactId": "team-upload:" + item["id"]} if item["state"] == "ready" else {})}
+
+    def history(self, team, member, before_id=None):
+        w = self.workspace
+        where = "kind='team_upload' AND json_extract(data,'$.teamId')=? AND json_extract(data,'$.memberId')=?"
+        values = [team["id"], member["id"]]
+        if before_id is not None:
+            if not isinstance(before_id, str) or not re.fullmatch(r"[a-f0-9]{32}", before_id):
+                raise ValueError("업로드 기록 위치를 확인해주세요.")
+            boundary = w.db.execute("SELECT json_extract(data,'$.createdAt') FROM workspace_objects WHERE " + where + " AND id=?", (*values, before_id)).fetchone()
+            if not boundary:
+                raise ValueError("자신의 업로드 기록 위치만 사용할 수 있습니다.")
+            where += " AND (json_extract(data,'$.createdAt')<? OR (json_extract(data,'$.createdAt')=? AND id<?))"
+            values.extend([boundary[0], boundary[0], before_id])
+        rows = w.db.execute("SELECT data FROM workspace_objects WHERE " + where + " ORDER BY json_extract(data,'$.createdAt') DESC,id DESC LIMIT 51", values).fetchall()
+        items = []
+        for row in rows[:50]:
+            item = json.loads(row[0])
+            operation = item.get("operationId")
+            recoverable = isinstance(operation, str) and re.fullmatch(r"[a-f0-9-]{32,36}", operation) is not None and self.identity(team, member, operation) == item["id"]
+            items.append({**self.public(item), "shareId": item["shareId"], "createdAt": item["createdAt"], "recoverable": recoverable,
+                          **({"operationId": operation} if recoverable else {})})
+        return {"items": items, "beforeId": items[-1]["id"] if len(rows) > 50 else None}
 
     def maintenance(self, params):
         """Local host claims cleanup, then acknowledges verified filesystem removal."""
@@ -184,6 +206,22 @@ class WorkspaceTeamUploads:
         w = self.workspace
         return (w.db.execute("SELECT 1 FROM workspace_objects WHERE kind='artifact' AND json_extract(data,'$.attachment.id')=? LIMIT 1", (identity,)).fetchone() is not None
                 or w.db.execute("SELECT 1 FROM workspace_objects m,json_each(m.data,'$.attachments') a WHERE m.kind='message' AND json_extract(a.value,'$.id')=? LIMIT 1", (identity,)).fetchone() is not None)
+
+    def message_attachments(self, team, member, share, operations):
+        if not isinstance(operations, list) or len(operations) > 16 or any(not isinstance(value, str) for value in operations) or len(set(operations)) != len(operations):
+            raise ValueError("업로드 요청 ID는 중복 없이 최대 16개만 지정하세요.")
+        if operations and not share.get("allowUploads"):
+            raise PermissionError("현재 대화의 파일 업로드 사용이 허용되지 않았습니다.")
+        result = []
+        for operation in operations:
+            item = self.workspace.get("team_upload", self.identity(team, member, operation))
+            if item["teamId"] != team["id"] or item["memberId"] != member["id"] or item["shareId"] != share["id"] or item["conversationId"] != share["resourceId"] or item["state"] != "ready":
+                raise PermissionError("현재 공유 대화에 본인이 등록한 파일만 요청에 첨부할 수 있습니다.")
+            artifact = self.workspace.get("artifact", "team-upload:" + item["id"])
+            if artifact["conversationId"] != item["conversationId"] or artifact.get("attachment") != item.get("attachment"):
+                raise ValueError("등록 파일의 보관함 연결이 변경됐습니다.")
+            result.append(item["attachment"])
+        return result
 
     def require_registered_attachments(self, attachments):
         for source in attachments:

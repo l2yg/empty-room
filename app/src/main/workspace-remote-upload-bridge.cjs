@@ -14,6 +14,10 @@ class WorkspaceRemoteUploadBridge{
     const valid=()=>!this.closed&&active();
     return this.store.store(grant,chunks,async record=>{
       if(!valid())throw new Error('업로드 등록 전에 연결이 종료됐습니다.');
+      const current=await this.call(token,'upload.prepare',params);
+      if(!valid())throw new Error('업로드 권한 확인 중 연결이 종료됐습니다.');
+      if(current.state==='ready')return current;
+      if(current.state!=='pending'||['id','name','size','sha256','conversationId'].some(key=>current[key]!==grant[key]))throw new Error('업로드 준비 정보가 변경됐습니다.');
       const attachment=registerRemoteUpload(this.attachments,record,this.store.canonical);
       return this.call(token,'upload.finish',{shareId:params.shareId,operationId:params.operationId,attachment});
     },{active:valid});

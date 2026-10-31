@@ -109,6 +109,15 @@ test('failed catalog persistence does not publish a new in-memory attachment or 
   assert.equal(await fs.readFile(foreign,'utf8'),'keep');assert.deepEqual(await fs.readFile(payload),data);
 });
 
+test('bridge rechecks permission after receiving bytes before registering the native catalog',async t=>{
+  const {directory,store}=await setup(t),data=Buffer.from('content'),prepared=grant(data),attachments={catalog:path.join(directory,'catalog.json'),items:new Map()};let prepares=0,finishes=0;
+  const backend={async request(_method,packet){if(packet.action==='upload.prepare')return ++prepares===1?{ok:true,result:prepared}:{ok:false,status:403};finishes++;throw new Error('must not finish');}};
+  const bridge=new WorkspaceRemoteUploadBridge({backend,store,attachments});
+  await assert.rejects(bridge.receive('test-only-token',{shareId:'share',operationId:'operation'},chunks(data)));
+  assert.equal(prepares,2);assert.equal(finishes,0);assert.equal(attachments.items.size,0);
+  await assert.rejects(fs.access(attachments.catalog));
+});
+
 test('bridge recovers a lost backend commit response through the original ready receipt',async t=>{
   const {directory,store}=await setup(t),data=Buffer.from('content'),prepared=grant(data),attachments={catalog:path.join(directory,'catalog.json'),items:new Map()};
   let ready=false,commits=0;

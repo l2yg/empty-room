@@ -12,6 +12,10 @@ function allowedOrigins(values) {
     return url.origin;
   }))];
 }
+function allowedTeams(values){
+  if(!Array.isArray(values)||values.length>20||values.some(item=>!item||typeof item!=='object'||Array.isArray(item)||Object.keys(item).length!==2||!Object.hasOwn(item,'teamId')||!Object.hasOwn(item,'roles')||typeof item.teamId!=='string'||!/^[a-f0-9]{32}$/.test(item.teamId)||!Array.isArray(item.roles)||!item.roles.length||item.roles.length>2||item.roles.some(role=>!['member','admin'].includes(role))||new Set(item.roles).size!==item.roles.length)||new Set(values.map(item=>item.teamId)).size!==values.length)throw new Error('허용 팀과 멤버/관리자 역할을 중복 없이 최대 20개 지정해주세요.');
+  return values.map(item=>({teamId:item.teamId,roles:[...item.roles].sort()})).sort((a,b)=>a.teamId.localeCompare(b.teamId));
+}
 function allowedTargets(values) {
   if (!Array.isArray(values) || values.length > 20 || values.some(item => !item || Object.keys(item).some(key => !['runId','workerId','turnId','expiresAt','singleUse','messageScope'].includes(key)) || !['runId','workerId'].every(key => typeof item[key] === 'string' && item[key].length > 0 && item[key].length <= 300) || item.singleUse !== undefined && (item.singleUse !== true || !item.turnId) || (item.turnId !== undefined || item.expiresAt !== undefined) && (typeof item.turnId !== 'string' || !/^[a-f0-9]{64}$/.test(item.turnId) || !Number.isSafeInteger(item.expiresAt) || item.expiresAt <= 0))) throw new Error('사용을 허용할 작업 공간·에이전트와 임시 작업 범위를 확인해주세요.');
   for(const item of values)if(item.messageScope!==undefined&&(!item.turnId||typeof item.messageScope!=='string'||!/^[a-f0-9]{64}$/.test(item.messageScope)))throw new Error('현재 사용자 메시지의 임시 사용 범위를 확인해주세요.');
@@ -38,6 +42,7 @@ class WorkspaceVault {
   available() {
     return this.storage.isEncryptionAvailable() && (process.platform !== 'linux' || !['basic_text', 'unknown'].includes(this.storage.getSelectedStorageBackend()));
   }
+  teamPolicy(values){return allowedTeams(values);}
   async mutate(file, action) {
     return withLocalStoreLock(file,action);
   }
@@ -102,6 +107,7 @@ class WorkspaceVault {
         ids.add(item.id);
         allowedOrigins(item.allowedOrigins || []);
         allowedTargets(item.allowedTargets || []);
+        allowedTeams(item.allowedTeams || []);
         if (item.revision !== undefined && (!Number.isSafeInteger(item.revision) || item.revision < 1)) throw new Error();
       }
       return value.items;
@@ -119,7 +125,7 @@ class WorkspaceVault {
     finally { if (fs.existsSync(temporary)) fs.unlinkSync(temporary); }
   }
   list() {
-    return { available: this.available(), items: this.read().map(({ id, label, kind, updatedAt, allowedOrigins: origins = [], allowedTargets: targets = [], revision = 1 }) => ({ id, label, kind, updatedAt, allowedOrigins: origins, allowedTargets: targets, revision })).sort((a,b) => b.updatedAt-a.updatedAt) };
+    return { available: this.available(), items: this.read().map(({ id, label, kind, updatedAt, allowedOrigins: origins = [], allowedTargets: targets = [], allowedTeams: teams = [], revision = 1 }) => ({ id, label, kind, updatedAt, allowedOrigins: origins, allowedTargets: targets, allowedTeams:allowedTeams(teams), revision })).sort((a,b) => b.updatedAt-a.updatedAt) };
   }
   save(params) {
     return this.mutate(this.file, () => this.saveLocked(params));
@@ -134,13 +140,14 @@ class WorkspaceVault {
     if (!existing && items.length >= 100) throw new Error('비밀 항목은 최대 100개 저장할 수 있습니다.');
     const origins = allowedOrigins(params.allowedOrigins ?? existing?.allowedOrigins ?? []);
     const targets = allowedTargets(params.allowedTargets ?? existing?.allowedTargets ?? []);
+    const teams = allowedTeams(params.allowedTeams ?? existing?.allowedTeams ?? []);
     let encrypted;
     try { encrypted = this.storage.encryptString(JSON.stringify(payload)).toString('base64'); }
     catch { throw new Error('운영체제 암호화에 실패해 저장하지 않았습니다.'); }
     if (encrypted.length > 100000) throw new Error('암호화한 항목이 저장 한도를 넘었습니다. 비밀 값의 크기를 줄여주세요.');
-    const item = { id: existing?.id || crypto.randomUUID(), label: params.label.trim(), kind: params.kind, encrypted, allowedOrigins: origins, allowedTargets: targets, revision: existing ? (existing.revision || 1) + 1 : 1, updatedAt: Date.now() };
+    const item = { id: existing?.id || crypto.randomUUID(), label: params.label.trim(), kind: params.kind, encrypted, allowedOrigins: origins, allowedTargets: targets, allowedTeams:teams, revision: existing ? (existing.revision || 1) + 1 : 1, updatedAt: Date.now() };
     this.write(existing ? items.map(value => value.id === item.id ? item : value) : [...items,item]);
-    return { id: item.id, label: item.label, kind: item.kind, updatedAt: item.updatedAt, allowedOrigins: origins, allowedTargets: targets, revision: item.revision };
+    return { id: item.id, label: item.label, kind: item.kind, updatedAt: item.updatedAt, allowedOrigins: origins, allowedTargets: targets, allowedTeams:teams, revision: item.revision };
   }
   delete(id, expectedRevision) {
     return this.mutate(this.file, () => this.deleteLocked(id, expectedRevision));
@@ -157,13 +164,15 @@ class WorkspaceVault {
     const items = this.read(), item = items.find(item => item.id === params?.id);
     if (!item || params.expectedRevision !== (item.revision || 1)) throw new Error('비밀 항목이 변경됐습니다. 목록을 다시 확인해주세요.');
     item.allowedOrigins = allowedOrigins(params.allowedOrigins);item.allowedTargets = allowedTargets(params.allowedTargets);item.revision = (item.revision || 1) + 1;item.updatedAt = Date.now();
+    item.allowedTeams=allowedTeams(params.allowedTeams??item.allowedTeams??[]);
     this.write(items);return { updated: true };
   }
   allowsTarget(item,runId,workerId,turnId,messageScope) {
     return allowedTargets(item.allowedTargets||[]).some(target=>target.runId===runId&&target.workerId===workerId&&(!target.turnId||target.turnId===turnId&&target.expiresAt>Date.now())&&(!target.messageScope||target.messageScope===messageScope));
   }
-  useValue(id, expectedRevision, origin, field, runId, workerId, currentScope) {
-    return this.mutate(this.file, () => {
+  useValue(id, expectedRevision, origin, field, runId, workerId, currentScope,verifyAuthority=null) {
+    return this.mutate(this.file, async () => {
+      if(verifyAuthority){const active=await verifyAuthority();if(typeof active==='function'&&!active())throw new Error('비밀 복호화 직전 요청 범위가 변경됐습니다.');}
       const {turnId,messageScope}=currentScope();
       return this.useValueLocked(id, expectedRevision, origin, field, runId, workerId, turnId, messageScope);
     });

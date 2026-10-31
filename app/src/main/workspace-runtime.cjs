@@ -103,7 +103,7 @@ class WorkspaceRuntime {
     this.invalidated=new WeakSet();
     this.mcpStates=new Map();this.mcpLogins=new Map();
     this.permissionFeatureChecks=new WeakMap();
-    this.externalExecutions=new Set();
+    this.externalExecutions=new Set();this.browserRevocations=new Set();
   }
 
   async server() {
@@ -124,7 +124,7 @@ class WorkspaceRuntime {
       server.on('server-request',request=>{if(this.connection===server&&!this.invalidated.has(server))this.serverRequest(request).catch(()=>this.rejectFailedServerRequest(server,request));else this.rejectFailedServerRequest(server,request);});
       server.on('input-expired',event=>{
         if(this.connection!==server||this.invalidated.has(server))return;
-        for(const [id,pending]of this.approvals)if(pending.server===server&&pending.request.id===event.requestId&&pending.request.params.threadId===event.threadId){server.discard?.(pending.request.id);this.approvals.delete(id);this.publish({type:'workspace.approval.resolved',id});this.approvalState(pending.context);this.publish({type:'workspace.error',message:'사용자 입력의 응답 기한이 지나 요청이 만료되었습니다. 자동 승인이나 답변은 보내지 않았습니다.'});}
+        for(const [id,pending]of this.approvals)if(pending.server===server&&pending.request.id===event.requestId&&pending.request.params.threadId===event.threadId){this.revokeBrowserHandoff(pending);server.discard?.(pending.request.id);this.approvals.delete(id);this.publish({type:'workspace.approval.resolved',id});this.approvalState(pending.context);this.publish({type:'workspace.error',message:'사용자 입력의 응답 기한이 지나 요청이 만료되었습니다. 자동 승인이나 답변은 보내지 않았습니다.'});}
       });
       server.on('disconnected',()=>this.invalidate(server,'실행 서버 연결이 끊겼습니다.'));
       server.on('failure',()=>{this.invalidate(server,'실행 서버의 응답을 처리하지 못했습니다.');server.close().catch(()=>{});});
@@ -145,7 +145,7 @@ class WorkspaceRuntime {
       context.loaded=false;
       if(context.turnId||context.messages.size)this.finish(context,this.closed?'interrupted':'failed',error).catch(()=>{});
     }
-    for(const [id,pending]of this.approvals)if(pending.server===server){this.approvals.delete(id);this.publish({type:'workspace.approval.resolved',id});}
+    for(const [id,pending]of this.approvals)if(pending.server===server){this.revokeBrowserHandoff(pending);this.approvals.delete(id);this.publish({type:'workspace.approval.resolved',id});}
     if(!this.closed)this.publish({type:'workspace.provider',connected:false});
   }
 
@@ -168,6 +168,33 @@ class WorkspaceRuntime {
     const context=[...this.contexts.values()].find(item=>'workspace:'+item.conversation.id+':'+item.agent.id===runId&&item.agent.id===workerId);
     if(!context.vaultUserMessage||!context.messages.has(context.vaultUserMessage.id))return null;
     return crypto.createHash('sha256').update(JSON.stringify([turn,context.vaultUserMessage])).digest('hex');
+  }
+
+  vaultAuditScope(runId,workerId){
+    const context=[...this.contexts.values()].find(item=>'workspace:'+item.conversation.id+':'+item.agent.id===runId&&item.agent.id===workerId);
+    if(!context||!context.messages.size)return null;
+    if(!this.vaultTurn(runId,workerId))throw new Error('현재 작업의 비밀 감사 범위를 확인하지 못했습니다.');
+    const sources=[...context.messages].map(sourceMessageId=>({sourceMessageId,rootId:context.requestSources?.get(sourceMessageId)}));
+    if(sources.some(item=>!item.rootId))throw new Error('현재 작업의 출발 요청을 확인하지 못했습니다.');
+    return {conversationId:context.conversation.id,agentId:context.agent.id,sources};
+  }
+
+  async prepareVaultUse(runId,workerId,allowedTeams){
+    const authority=await this.verifyVaultRequests(runId,workerId,allowedTeams);
+    if(authority&&!authority())throw new Error('비밀 사용을 준비하는 동안 요청이 변경됐습니다.');
+    const scope=this.vaultAuditScope(runId,workerId),signature=JSON.stringify(scope);
+    return {scope,current:()=>{try{return (!authority||authority())&&JSON.stringify(this.vaultAuditScope(runId,workerId))===signature;}catch{return false;}}};
+  }
+
+  async verifyVaultRequests(runId,workerId,allowedTeams){
+    const context=[...this.contexts.values()].find(item=>'workspace:'+item.conversation.id+':'+item.agent.id===runId&&item.agent.id===workerId);
+    if(!context||!context.messages.size)return null;
+    const turn=this.vaultTurn(runId,workerId),messageScope=this.vaultMessage(runId,workerId),bindings=[...context.messages].map(id=>[id,context.requestSources?.get(id)]);
+    if(!turn||bindings.some(([,root])=>typeof root!=='string'||!root))throw new Error('현재 작업의 비밀 사용 요청 범위를 확인하지 못했습니다.');
+    const signature=JSON.stringify(bindings),active=()=>this.vaultTurn(runId,workerId)===turn&&this.vaultMessage(runId,workerId)===messageScope&&JSON.stringify([...context.messages].map(id=>[id,context.requestSources?.get(id)]))===signature;
+    for(const rootId of new Set(bindings.map(([,root])=>root))){if(!active())throw new Error('비밀 사용 권한 확인 중 현재 작업이 변경됐습니다.');const result=await this.backend.request('workspace.runtime.team.check',{rootId});if(result?.allowed!==true)throw new Error('현재 요청의 비밀 사용 전 접근 권한을 확인하지 못했습니다.');}
+    if(allowedTeams!==undefined){if(!active())throw new Error('팀 비밀 사용 확인 중 요청이 변경됐습니다.');const result=await this.backend.request('workspace.runtime.team.vault.authorize',{conversationId:context.conversation.id,agentId:context.agent.id,sources:bindings.map(([sourceMessageId,rootId])=>({sourceMessageId,rootId})),allowedTeams});if(result?.allowed!==true)throw new Error('현재 팀/역할의 비밀 사용 범위를 확인하지 못했습니다.');}
+    if(!active())throw new Error('비밀 사용 권한 확인 중 현재 작업이 변경됐습니다.');return active;
   }
 
   assertAgentIdle(agentId) {
@@ -614,7 +641,7 @@ class WorkspaceRuntime {
       const params=event.params||{};if(!params.threadId&&typeof params.name==='string'){this.mcpStates.set(params.name,{status:params.status,reauthenticationRequired:params.failureReason==='reauthenticationRequired'});this.publish({type:'workspace.mcp.status',name:params.name});}return;
     }
     if(event.method==='serverRequest/resolved'){
-      for(const [id,pending]of this.approvals)if(pending.server===this.connection&&pending.request.id===event.params?.requestId&&pending.request.params.threadId===event.params?.threadId){pending.server.discard?.(pending.request.id);this.approvals.delete(id);this.publish({type:'workspace.approval.resolved',id});this.approvalState(pending.context);}
+      for(const [id,pending]of this.approvals)if(pending.server===this.connection&&pending.request.id===event.params?.requestId&&pending.request.params.threadId===event.params?.threadId){this.revokeBrowserHandoff(pending);pending.server.discard?.(pending.request.id);this.approvals.delete(id);this.publish({type:'workspace.approval.resolved',id});this.approvalState(pending.context);}
       return;
     }
     if(event.method==='account/login/completed'||event.method==='account/updated'){
@@ -789,7 +816,7 @@ class WorkspaceRuntime {
     for(const [itemId,item]of items){this.rememberCompletedItem(context,itemId);item.terminal=true;clearTimeout(item.timer);item.timer=null;}
     try{
     for(const [id,pending]of this.approvals)if(pending.context===context&&(!pending.request.params.turnId||pending.request.params.turnId===turnId)){
-      pending.server.discard?.(pending.request.id);this.approvals.delete(id);this.publish({type:'workspace.approval.resolved',id});
+      this.revokeBrowserHandoff(pending);pending.server.discard?.(pending.request.id);this.approvals.delete(id);this.publish({type:'workspace.approval.resolved',id});
     }
     for(const [,item]of items)if(item.status==='running'){
       clearTimeout(item.timer);item.timer=null;item.status=status;await this.saveItem(context,item);
@@ -943,7 +970,7 @@ class WorkspaceRuntime {
   rejectFailedServerRequest(server,request) {
     const contexts=new Set(),resolved=[];
     for(const [id,pending]of this.approvals)if(pending.server===server&&pending.request.id===request.id){
-      this.approvals.delete(id);contexts.add(pending.context);resolved.push(id);
+      this.revokeBrowserHandoff(pending);this.approvals.delete(id);contexts.add(pending.context);resolved.push(id);
     }
     const live=server.serverRequests?.has(request.id)!==false;
     try{server.reject(request.id,'실행 요청을 처리하지 못했습니다. 현재 연결과 작업 상태를 확인한 뒤 다시 요청해주세요.');}
@@ -954,6 +981,16 @@ class WorkspaceRuntime {
     if(live&&this.connection===server&&!this.invalidated.has(server)&&!this.closed)try{this.publish({type:'workspace.error',message:'실행 서버의 도구·입력 요청을 처리하지 못해 거절 응답과 대기 정리를 시도했습니다. 자동으로 다시 실행하지 않습니다. 연결 상태를 확인해주세요.'});}catch{}
   }
 
+  revokeBrowserHandoff(pending){
+    if(!pending.browserHandoff||pending.browserHandoffCompleted||pending.browserRevocation||!this.browserWorkspace)return;
+    const context=pending.context;context.browserHandoffEpoch=(context.browserHandoffEpoch||0)+1;
+    const job=(async()=>{try{await this.browserWorkspace({conversationId:context.conversation.id,agentId:context.agent.id,name:context.agent.name,action:'pause',handoffId:pending.browserHandoffId});}catch{context.browserHandoffBlockFailed=true;this.publish({type:'workspace.error',message:'만료·종료된 사용자 인계의 브라우저 자동화 차단을 확인하지 못했습니다. 새 작업 요청은 차단하며 브라우저 작업 공간을 직접 확인해주세요.'});}})();
+    pending.browserRevocation=job;context.browserHandoffRevoking=job;this.browserRevocations.add(job);
+    job.finally(()=>{this.browserRevocations.delete(job);if(context.browserHandoffRevoking===job)context.browserHandoffRevoking=null;}).catch(()=>{});
+  }
+
+  browserHandoffPending(context){return !!context.browserHandoffStarting||!!context.browserHandoffRevoking||!!context.browserHandoffBlockFailed||[...this.approvals.values()].some(pending=>pending.context===context&&pending.browserHandoff);}
+
   async serverRequest(request) {
     if(request.method==='tool/requestUserInput')request={...request,method:'item/tool/requestUserInput'};
     const server=this.connection,context=this.threads.get(request.params?.threadId);
@@ -961,6 +998,8 @@ class WorkspaceRuntime {
     if(!context||context.threadId!==request.params.threadId||context.server!==server||context.finishing||context.cancelRequested||!context.turnId&&!context.messages.size&&!preparing){server.reject(request.id,'현재 대화에 연결되지 않았거나 중단한 실행 요청입니다.');return;}
     if(preparing&&!context.turnId&&!context.messages.size&&(request.method!=='mcpServer/elicitation/request'||request.params.turnId||!context.loaded&&context.resumingThread!==request.params.threadId)){server.reject(request.id,'실행 준비 중에는 현재 스레드의 외부 도구 입력 요청만 지원합니다.');return;}
     if(request.params.turnId&&(context.endedTurns?.has(request.params.turnId)||context.turnId&&context.turnId!==request.params.turnId)){server.reject(request.id,'이미 종료한 턴의 요청입니다.');return;}
+    const handoffRequest=request.method==='item/tool/call'&&request.params.tool==='workspace_browser'&&request.params.arguments?.action==='handoff',handoffEpoch=context.browserHandoffEpoch||0;
+    if(!handoffRequest&&this.browserHandoffPending(context)){server.reject(request.id,'브라우저 사용자 인계 중에는 새 도구·실행·권한·입력 요청을 처리하지 않습니다. 사용자 완료 또는 취소 응답을 기다리세요.');return;}
     if(request.method==='mcpServer/elicitation/request'){
       let form;try{form=normalizeElicitation(request.params);}catch(error){server.reject(request.id,error.message);this.publish({type:'workspace.error',message:'외부 도구의 입력 요청을 표시하지 못했습니다. '+error.message});return;}
       const {url,...publicForm}=form,id=crypto.randomUUID();
@@ -975,16 +1014,19 @@ class WorkspaceRuntime {
       this.publishApproval(id,{server,request:questionRequest,context,question:true},'item/tool/requestUserInput',questionRequest.params);return;
     }
     if(request.method==='item/tool/call'&&request.params.tool==='workspace_browser'&&request.params.arguments?.action==='handoff'){
-      if(context.browserHandoffStarting||[...this.approvals.values()].some(pending=>pending.context===context&&pending.browserHandoff)){server.respond(request.id,{success:false,contentItems:[{type:'inputText',text:'이미 브라우저 사용자 인계를 기다리는 중입니다. 중복 요청하지 마세요.'}]});return;}
+      if(context.browserHandoffStarting||context.browserHandoffRevoking||[...this.approvals.values()].some(pending=>pending.context===context&&pending.browserHandoff)){server.respond(request.id,{success:false,contentItems:[{type:'inputText',text:'이미 브라우저 사용자 인계 또는 차단 정리를 기다리는 중입니다. 중복 요청하지 마세요.'}]});return;}
       context.browserHandoffStarting=true;
+      context.browserHandoffEpoch=(context.browserHandoffEpoch||0)+1;
+      const id=crypto.randomUUID();let browserRequested=false;
       try{
         if(!context.agent.canCommunicate||!this.browserWorkspace)throw new Error('사용자 소통 권한과 브라우저 연결을 확인해주세요.');
         if((context.workspaceCalls||0)>=20)throw new Error('현재 턴의 작업실 도구 한도에 도달했습니다.');
         context.workspaceCalls=(context.workspaceCalls||0)+1;
-        await this.browserWorkspace({conversationId:context.conversation.id,agentId:context.agent.id,name:context.agent.name,action:'handoff'});
+        browserRequested=true;await this.browserWorkspace({conversationId:context.conversation.id,agentId:context.agent.id,name:context.agent.name,action:'handoff',handoffId:id});
+        context.browserHandoffBlockFailed=false;
         if(context.cancelRequested||context.finishing||server!==this.connection)throw new Error('브라우저 인계 중 실행이 종료됐습니다.');
-        const id=crypto.randomUUID();this.publishApproval(id,{server,request,context,browserHandoff:true},'workspace/browser/handoff',{});
-      }catch(error){server.respond(request.id,{success:false,contentItems:[{type:'inputText',text:JSON.stringify({error:error.message})}]});}
+        this.publishApproval(id,{server,request,context,browserHandoff:true,browserHandoffId:id},'workspace/browser/handoff',{});
+      }catch(error){if(browserRequested)this.revokeBrowserHandoff({context,browserHandoff:true,browserHandoffId:id});server.respond(request.id,{success:false,contentItems:[{type:'inputText',text:JSON.stringify({error:error.message})}]});}
       finally{context.browserHandoffStarting=false;}
       return;
     }
@@ -997,7 +1039,7 @@ class WorkspaceRuntime {
           const {rootId,...argumentsWithoutRoot}=args;taskScope=this.requestScope(context,rootId);
           request={...request,params:{...request.params,arguments:argumentsWithoutRoot}};
         }
-        const scopeActive=()=>!this.closed&&!context.cancelRequested&&!context.finishing&&server.ready&&!this.invalidated.has(server)&&context.server===server&&server===this.connection&&(!taskScope||context.messages.has(taskScope.sourceMessageId)&&context.requestSources?.get(taskScope.sourceMessageId)===taskScope.rootId);
+        const scopeActive=()=>!this.closed&&!context.cancelRequested&&!context.finishing&&!this.browserHandoffPending(context)&&(context.browserHandoffEpoch||0)===handoffEpoch&&server.ready&&!this.invalidated.has(server)&&context.server===server&&server===this.connection&&(!taskScope||context.messages.has(taskScope.sourceMessageId)&&context.requestSources?.get(taskScope.sourceMessageId)===taskScope.rootId);
         if(request.params.tool==='workspace_browser'){
           if(!this.browserWorkspace)throw new Error('내장 브라우저 연결을 사용할 수 없습니다.');
           if(!['open','status'].includes(request.params.arguments?.action))throw new Error('지원하지 않는 브라우저 동작입니다.');
@@ -1082,7 +1124,7 @@ class WorkspaceRuntime {
   }
 
   pendingApprovals() {
-    for(const [id,pending]of [...this.approvals])if(pending.server.inputLive?.(pending.request.id)===false&&this.approvals.get(id)===pending){pending.server.discard?.(pending.request.id);this.approvals.delete(id);this.publish({type:'workspace.approval.resolved',id});this.approvalState(pending.context);}
+    for(const [id,pending]of [...this.approvals])if(pending.server.inputLive?.(pending.request.id)===false&&this.approvals.get(id)===pending){this.revokeBrowserHandoff(pending);pending.server.discard?.(pending.request.id);this.approvals.delete(id);this.publish({type:'workspace.approval.resolved',id});this.approvalState(pending.context);}
     return [...this.approvals].map(([id,{request,context,question,browserHandoff,expiresAt}])=>({type:'workspace.approval',id,conversationId:context.conversation.id,agentId:context.agent.id,method:browserHandoff?'workspace/browser/handoff':question?'item/tool/requestUserInput':request.method,params:browserHandoff?{}:structuredClone(request.params),expiresAt:expiresAt??null}));
   }
 
@@ -1110,6 +1152,7 @@ class WorkspaceRuntime {
     if(!this.approvalCurrent(pending))throw new Error('실행 연결·스레드·작업이 변경돼 응답할 수 없는 요청입니다.');
     if(pending.context.cancelRequested)throw new Error('중단을 요청한 작업에는 승인할 수 없습니다.');
     if(pending.browserHandoff)return this.completeBrowserHandoff(id,pending,action);
+    if(this.browserHandoffPending(pending.context))throw new Error('브라우저 사용자 인계를 완료하거나 취소한 뒤 다른 승인·입력 요청을 처리하세요.');
     if(approved===true&&pending.request.params.scopedPermissionsRequired)throw new Error('읽기 전용 실행에서는 추가 권한 범위를 확인할 수 없는 명령을 허용하지 않습니다. 거절한 뒤 필요한 개별 파일·네트워크 권한을 명시해 샌드박스 안에서 다시 요청하세요.');
     if(pending.request.method==='item/commandExecution/requestApproval'&&approved===true&&pending.request.params.additionalPermissions!=null){
       const additional=pending.request.params.additionalPermissions;
@@ -1167,14 +1210,14 @@ class WorkspaceRuntime {
     if(pending.resolving)throw new Error('브라우저 인계 응답을 처리 중입니다.');
     pending.resolving=true;
     const valid=()=>this.approvals.get(id)===pending&&this.approvalCurrent(pending)&&(pending.server.inputLive?.(pending.request.id)!==false);
-    const packet={conversationId:pending.context.conversation.id,agentId:pending.context.agent.id,name:pending.context.agent.name};
+    const packet={conversationId:pending.context.conversation.id,agentId:pending.context.agent.id,name:pending.context.agent.name,handoffId:pending.browserHandoffId};
     let responded=false;
     try{
       if(!valid())throw new Error('브라우저 인계 요청이 만료됐습니다.');
       await this.browserWorkspace({...packet,action:action==='resume'?'resume':'pause'});
       if(!valid())throw new Error('브라우저 인계 요청이 만료됐습니다. 자동화 차단을 유지합니다.');
       pending.server.respond(pending.request.id,{success:action==='resume',contentItems:[{type:'inputText',text:JSON.stringify({userCompleted:action==='resume',message:action==='resume'?'사용자가 직접 조작을 마쳤습니다. 현재 화면을 다시 확인한 뒤 요청 범위에서 계속하세요. 로그인 성공이나 외부 실행 승인으로 추정하지 마세요.':'사용자가 직접 조작을 취소했습니다. 자동화는 차단된 상태입니다. 우회하지 말고 필요한 작업을 설명하세요.'})}]});
-      responded=true;
+      responded=true;pending.browserHandoffCompleted=true;
       this.approvals.delete(id);this.publish({type:'workspace.approval.resolved',id});this.approvalState(pending.context);
       await this.saveItem(pending.context,{id:'browser-handoff:'+id,kind:'tool',status:action==='resume'?'completed':'interrupted',body:action==='resume'?'브라우저 직접 조작 완료 · 사용자 재개':'브라우저 직접 조작 취소 · 자동화 차단 유지',details:{type:'browserHandoff',title:'브라우저 사용자 인계',action}});
       return {};
@@ -1186,9 +1229,9 @@ class WorkspaceRuntime {
 
   async approveOwnedPermissions(id,pending,answer,granted,files){
     if(pending.checkingOwnership)throw new Error('파일 소유권을 확인 중입니다.');
-    pending.checkingOwnership=true;
+    pending.checkingOwnership=true;const handoffEpoch=pending.context.browserHandoffEpoch||0;
     try{
-      const active=()=>this.approvals.get(id)===pending&&this.approvalCurrent(pending)&&(pending.server.inputLive?.(pending.request.id)!==false);
+      const active=()=>!this.browserHandoffPending(pending.context)&&(pending.context.browserHandoffEpoch||0)===handoffEpoch&&this.approvals.get(id)===pending&&this.approvalCurrent(pending)&&(pending.server.inputLive?.(pending.request.id)!==false);
       const scope={conversationId:pending.context.conversation.id,agentId:pending.context.agent.id,expectedProjectRoot:pending.context.agent.projectRoot,messageIds:[...pending.context.messages]};
       for(let offset=0;offset<files.length;offset+=100){
         if(!active())throw new Error('파일 소유권 확인 중 권한 요청이 만료됐습니다.');
@@ -1204,10 +1247,10 @@ class WorkspaceRuntime {
     if(pending.checkingOwnership)throw new Error('파일 소유권을 확인 중입니다.');
     const preview=pending.request.params.preview;
     if(!preview?.changes?.length||preview.truncated)throw new Error('변경 파일 전체를 확인할 수 없어 승인할 수 없습니다.');
-    pending.checkingOwnership=true;
+    pending.checkingOwnership=true;const handoffEpoch=pending.context.browserHandoffEpoch||0;
     try{
       await this.backend.request('workspace.runtime.files.check',{conversationId:pending.context.conversation.id,agentId:pending.context.agent.id,expectedProjectRoot:pending.context.agent.projectRoot,messageIds:[...pending.context.messages],files:preview.changes.map(change=>change.path)});
-      if(this.approvals.get(id)!==pending||!this.approvalCurrent(pending)||pending.server.inputLive?.(pending.request.id)===false)throw new Error('파일 소유권 확인 중 실행 요청이 만료됐습니다.');
+      if(this.browserHandoffPending(pending.context)||(pending.context.browserHandoffEpoch||0)!==handoffEpoch||this.approvals.get(id)!==pending||!this.approvalCurrent(pending)||pending.server.inputLive?.(pending.request.id)===false)throw new Error('파일 소유권 확인 중 실행 요청이 만료되거나 브라우저 사용자 인계가 시작됐습니다.');
       pending.ownershipChecked=true;
       return this.resolveApproval(id,{approved:true});
     }finally{delete pending.ownershipChecked;delete pending.checkingOwnership;}
@@ -1227,6 +1270,7 @@ class WorkspaceRuntime {
 
   clearInputRequests(context,{preparationOnly=false,messageId}={}){
     for(const [id,pending]of this.approvals)if(pending.context===context&&(!preparationOnly||pending.preparation&&(!messageId||pending.preparation===messageId))){
+      this.revokeBrowserHandoff(pending);
       this.approvals.delete(id);
       try{if(pending.server.ready)pending.server.reject(pending.request.id,'사용자가 작업을 중단했거나 실행 준비가 종료됐습니다. 입력 요청을 취소합니다.');}
       catch{this.publish({type:'workspace.error',message:'입력 요청의 취소 응답을 전달하지 못했습니다. 해당 승인 카드는 만료 처리합니다.'});}
@@ -1251,6 +1295,7 @@ class WorkspaceRuntime {
     for(const context of this.contexts.values())for(const item of context.items.values())clearTimeout(item.timer);
     await this.connection?.close();
     await Promise.allSettled([...this.externalExecutions]);
+    await Promise.allSettled([...this.browserRevocations]);
     await Promise.allSettled([...this.artifactWrites]);
   }
 }
