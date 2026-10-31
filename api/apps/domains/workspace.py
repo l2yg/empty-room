@@ -133,6 +133,8 @@ class AgentWorkspace:
         if method == "workspace.runtime.team.check":
             self.teams.require_request(self.get("message", params.get("rootId")))
             return {"allowed": True}
+        if method == "workspace.runtime.team.upload.maintenance":
+            return self.teams.uploads.maintenance(params)
         if method == "workspace.runtime.tool.files.save":
             return WorkspaceToolFiles(self).save(params)
         if method == "workspace.tool.files.read":
@@ -968,6 +970,7 @@ class AgentWorkspace:
         raw_attachments = params.get("attachments") or []
         if not isinstance(raw_attachments, list) or len(raw_attachments) > 16 or any(not isinstance(item, dict) for item in raw_attachments):
             raise ValueError("전송할 첨부 목록을 확인해주세요.")
+        self.teams.uploads.require_registered_attachments(raw_attachments)
         attachment_keys = [{key: item[key] for key in ("id", "path", "name", "kind", "size", "characters") if key in item} for item in raw_attachments]
         request = {"conversationId": conversation["id"], "body": body, "targets": params.get("targets"), "replyTo": params.get("replyTo"), "attachments": attachment_keys, "skillIds": params.get("skillIds") or [], "skillInputs": params.get("skillInputs") or {}, "demonstrationId": params.get("demonstrationId"), "retryOf": retry_of}
         if request["targets"] is not None and (not isinstance(request["targets"], list) or any(not isinstance(target, str) for target in request["targets"])):

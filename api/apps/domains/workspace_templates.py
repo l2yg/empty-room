@@ -43,6 +43,14 @@ class WorkspaceTemplates:
             "name": item["name"], "description": item["description"],
             "settings": {key: value for key, value in item["settings"].items() if key in self.PORTABLE_FIELDS}}}
 
+    def export_agent(self, identity):
+        source = self.workspace.active_agent(identity)
+        if source.get("legacy", {}).get("providerUnconfirmed"):
+            raise ValueError("원본 에이전트의 제공자를 확인하고 저장한 뒤 내보내세요.")
+        return {"format": "empty-room.agent-template", "version": 1, "template": {
+            "name": source["name"], "description": "",
+            "settings": {key: value for key, value in source.items() if key in self.PORTABLE_FIELDS}}}
+
     @staticmethod
     def builtins():
         roles = [("research", "근거 조사", "자료를 조사하고 출처와 한계를 정리합니다.", "사용자 요청에 필요한 자료를 조사하세요. 직접 확인한 사실과 추정을 구분하고 출처·확인 시각·남은 불확실성을 전달하세요. 과거 자료는 현재 상태와 대조하세요."),

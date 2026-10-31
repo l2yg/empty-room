@@ -24,6 +24,9 @@ const { exportTemplate } = require('./workspace-template-export.cjs');
 const { exportDocument,downloadAttachment,exportTable,exportSpreadsheet,exportSpreadsheetDraft,importSpreadsheetDraft,exportPresentation,exportPresentationDraft,importPresentationDraft } = require('./workspace-exports.cjs');
 const { WorkspaceWebhooks } = require('./workspace-webhooks.cjs');
 const { WorkspaceRemote } = require('./workspace-remote.cjs');
+const { readRemoteDownload } = require('./workspace-remote-files.cjs');
+const { WorkspaceRemoteUploads } = require('./workspace-remote-uploads.cjs');
+const { WorkspaceRemoteUploadBridge } = require('./workspace-remote-upload-bridge.cjs');
 const { WorkspaceWebhookSignatures } = require('./workspace-webhook-signatures.cjs');
 const { WorkspaceSpeech } = require('./workspace-speech.cjs');
 const { EmbeddedBrowsers, prepareBrowserProcess, openBrowserWindow } = require('./embedded-browser.cjs');
@@ -40,6 +43,8 @@ if (!browserProcess) protocol.registerSchemesAsPrivileged([{ scheme: 'room-media
 let window;
 let backend;
 let workspaceRemote;
+let workspaceRemoteUploads;
+let workspaceRemoteUploadBridge;
 let startupError = null;
 let closing = false;
 let preparingWindowClose=false,windowCloseApproved=false,ignoreUnload=false,closePreparation=null,pageReloading=false;
@@ -165,7 +170,9 @@ app.whenReady().then(async () => {
   });
   ipcMain.on('room:terminal-focus', (event, focused) => { if (closing) return; trusted(event); terminalFocused = focused === true; });
   backend = new Backend(app);
-  workspaceRemote=new WorkspaceRemote(backend);
+  workspaceRemoteUploads=new WorkspaceRemoteUploads(path.join(app.getPath('userData'),'remote-uploads'));
+  workspaceRemoteUploadBridge=new WorkspaceRemoteUploadBridge({backend,store:workspaceRemoteUploads,attachments:chatAttachments});
+  workspaceRemote=new WorkspaceRemote(backend,{uploadBridge:workspaceRemoteUploadBridge,readDownload:(id,options)=>readRemoteDownload(fileId=>chatAttachments.metadata(fileId),id,options),readAttachment:(id,options)=>{if(chatAttachments.metadata(id).path!==options.expectedPath)throw new Error('등록된 파일 경로가 변경됐습니다.');return chatAttachments.readForModel(id,options);}});
   workspaceWebhookSignatures=new WorkspaceWebhookSignatures(app,safeStorage,backend);
   workspaceSpeech=new WorkspaceSpeech();
   workspaceWebhooks=new WorkspaceWebhooks({backend,signatures:workspaceWebhookSignatures,publish:event=>publishRoom('room:event',event)});
@@ -202,6 +209,7 @@ app.whenReady().then(async () => {
     validateMethod(method);
     if(method==='workspace.remote.status')return workspaceRemote.status();
     if(method==='workspace.remote.stop')return workspaceRemote.stop();
+    if(method==='workspace.remote.cleanup')return workspaceRemoteUploadBridge.maintain();
     if(method==='workspace.remote.start'){
       if(!['127.0.0.1','0.0.0.0'].includes(params?.host)||!Number.isSafeInteger(params.port)||params.port<1024||params.port>65535)throw new Error('원격 수신 주소와 포트를 확인해주세요.');
       const confirmation=await nativeDialog(event,parent=>dialog.showMessageBox(parent,{type:'warning',title:'팀 원격 HTTPS 수신 시작',message:params.host==='0.0.0.0'?'이 PC의 네트워크 주소로 팀 접속을 허용할까요?':'이 PC의 로컬 HTTPS 접속을 허용할까요?',detail:'신뢰할 수 있는 TLS 인증서와 개인 키를 선택해야 합니다. 개인 키 원문/경로를 설정에 저장하지 않습니다. 방화벽·공유기·공개 DNS·인증서 신뢰 설정은 자동 변경하지 않습니다. 멤버 접속 키와 명시적 자료 공유가 별도로 필요하며 작업 요청 허용 시 이 PC의 에이전트가 실행될 수 있습니다. 앱 종료 시 수신은 중지됩니다.',buttons:['취소','인증서 선택 후 수신 시작'],defaultId:0,cancelId:0,noLink:true}));
@@ -217,7 +225,7 @@ app.whenReady().then(async () => {
       if(answer.response!==1)return {canceled:true};trusted(event);return backend.request(method,params);
     }
     if(method==='workspace.team.share'&&params?.access!=='none'){
-      const answer=await nativeDialog(event,parent=>dialog.showMessageBox(parent,{type:'warning',title:'팀 자료 공유',message:params.access==='use'?'팀 멤버의 대화 조회와 에이전트 작업 요청을 허용할까요?':'이 자료를 팀 멤버에게 공유할까요?',detail:'자료: '+String(params.kind)+' / '+String(params.resourceId)+'\n팀: '+String(params.teamId)+'\n현재와 이후의 자료가 공유됩니다. 대화 공유는 본문 이력을 노출하고, 작업 요청은 이 PC의 에이전트/프로젝트에 영향을 줄 수 있습니다. 조회자는 작업을 요청할 수 없습니다. 이미 읽은 내용과 실행된 외부 효과는 회수로 되돌릴 수 없습니다.',buttons:['취소','이 범위로 공유'],defaultId:0,cancelId:0,noLink:true}));
+      const answer=await nativeDialog(event,parent=>dialog.showMessageBox(parent,{type:'warning',title:'팀 자료 공유',message:params.allowUploads===true?'팀 멤버의 대화 작업 요청과 파일 업로드를 허용할까요?':params.access==='use'?'팀 멤버의 대화 조회와 에이전트 작업 요청을 허용할까요?':params.access==='edit'?'팀 멤버의 문서 이름과 본문 편집을 허용할까요?':params.access==='download'?'조회자를 포함한 팀 멤버의 원본 파일 내려받기를 허용할까요?':'이 자료를 팀 멤버에게 공유할까요?',detail:'자료: '+String(params.kind)+' / '+String(params.resourceId)+'\n팀: '+String(params.teamId)+'\n허용 범위: '+String(params.access)+'\n파일 업로드: '+(params.allowUploads===true?'별도 허용':'허용 안 함')+'\n현재와 이후의 자료가 공유됩니다. 작업 요청은 이 PC의 에이전트/프로젝트에 영향을 줄 수 있습니다. 업로드 파일은 앱 전용 저장소와 해당 대화의 보관함에 등록되며 파일 등록만으로 모델을 실행하지 않습니다. 문서 편집은 버전 이력에 저장되고 문서 변경 루틴을 시작할 수 있습니다. 조회자는 읽기만 가능하지만 내려받기를 허용하면 원본 사본을 보관할 수 있습니다. 이미 읽거나 내려받은 내용과 실행된 외부 효과는 회수로 되돌릴 수 없습니다.',buttons:['취소','이 범위로 공유'],defaultId:0,cancelId:0,noLink:true}));
       if(answer.response!==1)return {canceled:true};trusted(event);return backend.request(method,params);
     }
     if(method.startsWith('workspace.speech.')){
@@ -713,7 +721,7 @@ app.on('before-quit', event => {
   closing = true;
   (async () => {
     const failures = [];
-    for (const stop of [() => workspaceRemote?.stop(), () => workspaceWebhooks?.stop(), () => workspaceWebhookSignatures?.flush(), () => workspaceSpeech?.close(), () => workspaceRuntime?.close(), () => embeddedBrowsers?.close(), () => orchestrator?.close({ terminate: false }), () => terminals?.close(), () => backend?.close()]) {
+    for (const stop of [() => workspaceRemote?.stop(), () => workspaceRemoteUploadBridge?workspaceRemoteUploadBridge.close():workspaceRemoteUploads?.close(), () => workspaceWebhooks?.stop(), () => workspaceWebhookSignatures?.flush(), () => workspaceSpeech?.close(), () => workspaceRuntime?.close(), () => embeddedBrowsers?.close(), () => orchestrator?.close({ terminate: false }), () => terminals?.close(), () => backend?.close()]) {
       try { await stop(); } catch (error) { failures.push(error.message); }
     }
     if (failures.length) console.error('앱 종료 정리 실패:', failures.join('\n'));

@@ -54,7 +54,7 @@ workspaceMethods.add('workspace.external_action.get');
 workspaceMethods.add('workspace.external_action.resolve');
 workspaceMethods.add('workspace.external_action.execute');
 for(const action of ['list','save','member.save','member.issue','share','audit'])workspaceMethods.add('workspace.team.'+action);
-for(const action of ['status','start','stop'])workspaceMethods.add('workspace.remote.'+action);
+for(const action of ['status','start','stop','cleanup'])workspaceMethods.add('workspace.remote.'+action);
 for(const action of ['list','save'])workspaceMethods.add('workspace.mcp.config.'+action);
 workspaceMethods.add('workspace.routine.calendars');
 workspaceMethods.add('workspace.skill.demonstration.get');

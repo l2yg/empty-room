@@ -6,13 +6,16 @@ import secrets
 import time
 import uuid
 
+from apps.domains.workspace_team_uploads import WorkspaceTeamUploads
+
 
 class WorkspaceTeams:
     ROLES = {"admin", "member", "viewer"}
-    KINDS = {"document", "agent", "template", "conversation"}
+    KINDS = {"document", "agent", "template", "conversation", "file"}
 
     def __init__(self, workspace):
         self.workspace = workspace
+        self.uploads = WorkspaceTeamUploads(workspace)
 
     @staticmethod
     def public_member(item):
@@ -21,9 +24,15 @@ class WorkspaceTeams:
     def objects(self, kind, team_id):
         return [json.loads(row[0]) for row in self.workspace.db.execute("SELECT data FROM workspace_objects WHERE kind=? AND json_extract(data,'$.teamId')=? ORDER BY rowid DESC", (kind, team_id))]
 
-    def audit(self, team_id, actor, action, resource_id=""):
+    def audit(self, team_id, actor, action, resource_id="", *, details=None):
         w = self.workspace
         item = {"id": uuid.uuid4().hex, "teamId": team_id, "actorId": actor.get("id", "local-owner"), "actorName": actor.get("name", "로컬 소유자"), "role": actor.get("role", "owner"), "credentialVersion": actor.get("credentialVersion"), "action": action, "resourceId": resource_id, "createdAt": time.time()}
+        if details is not None:
+            # Only host-derived, explicitly named metadata belongs in audit.
+            allowed = {"documentId", "beforeRevision", "revision", "operationId", "duplicate", "shareId", "shareRevision", "kind", "access", "allowUploads"}
+            if not isinstance(details, dict) or set(details) - allowed or any(type(value) not in (str, int, bool) for value in details.values()):
+                raise ValueError("팀 처리 기록의 메타데이터를 확인해주세요.")
+            item["details"] = dict(details)
         w.put("team_audit", item)
         w.db.execute("DELETE FROM workspace_objects WHERE kind='team_audit' AND id IN (SELECT id FROM workspace_objects WHERE kind='team_audit' AND json_extract(data,'$.teamId')=? ORDER BY rowid DESC LIMIT -1 OFFSET 5000)", (team_id,))
 
@@ -100,9 +109,15 @@ class WorkspaceTeams:
             return {key: item[key] for key in ("id", "title", "body", "revision", "updatedAt")}
         if kind == "agent":
             item = w.active_agent(identity)
-            return {key: item.get(key) for key in ("id", "name", "instructions", "provider", "model", "effort", "canCommunicate")}
+            return {key: item.get(key) for key in ("id", "name", "instructions", "provider", "model", "effort", "canCommunicate", "shellTools")}
         if kind == "template":
             return {"id": identity, **w.templates.export(identity)}
+        if kind == "file":
+            item = w.file_shares.source(identity)
+            if w.get("conversation", item["conversationId"])["archived"]:
+                raise ValueError("보관된 대화의 파일은 공유할 수 없습니다.")
+            attachment = item["attachment"]
+            return {"id": identity, "attachmentId": attachment["id"], **{key: attachment.get(key) for key in ("name", "kind", "size")}}
         if kind == "conversation":
             item = w.get("conversation", identity)
             if item["archived"]:
@@ -113,9 +128,12 @@ class WorkspaceTeams:
     def share(self, params):
         w = self.workspace
         kind, access = params.get("kind"), params.get("access")
-        if kind not in self.KINDS or access not in {"read", "use", "none"} or access == "use" and kind != "conversation":
-            raise ValueError("자료의 읽기/대화 사용 범위를 확인해주세요.")
-        identity = w.text(params.get("resourceId"), "공유 자료 ID", 200)
+        if kind not in self.KINDS or access not in {"read", "use", "edit", "download", "none"} or access == "use" and kind != "conversation" or access == "edit" and kind != "document" or access == "download" and kind != "file":
+            raise ValueError("자료의 읽기/문서 편집/대화 사용 범위를 확인해주세요.")
+        allow_uploads = params.get("allowUploads", False)
+        if type(allow_uploads) is not bool or allow_uploads and (kind != "conversation" or access != "use"):
+            raise ValueError("파일 업로드는 작업 요청을 허용한 대화에서만 별도로 허용할 수 있습니다.")
+        identity = w.text(params.get("resourceId"), "공유 자료 ID", 600 if kind == "file" else 200)
         share_id = hashlib.sha256(json.dumps([params.get("teamId"), kind, identity]).encode()).hexdigest()[:32]
         with w.db:
             if not w.db.in_transaction:
@@ -126,12 +144,16 @@ class WorkspaceTeams:
             if type(params.get("expectedRevision", 0)) is not int or params.get("expectedRevision", 0) != (old or {}).get("revision", 0):
                 raise ValueError("공유 범위가 변경됐습니다. 새로고침해주세요.")
             if access != "none":
-                self.resource(kind, identity)
+                resource = self.resource(kind, identity)
             if not old and len(self.objects("team_share", team["id"])) >= 500:
                 raise ValueError("팀마다 공유 설정은 최대 500개입니다.")
             item = {"id": share_id, "teamId": team["id"], "kind": kind, "resourceId": identity, "access": access, "revision": (old or {}).get("revision", 0) + 1, "updatedAt": time.time()}
+            if kind == "conversation":
+                item["allowUploads"] = allow_uploads
+            if kind == "file" and access != "none":
+                item["fileAttachmentId"] = resource["attachmentId"]
             w.put("team_share", item)
-            self.audit(team["id"], {}, "share." + access, identity)
+            self.audit(team["id"], {}, "share." + access, identity, details={"shareId": share_id, "shareRevision": item["revision"], "kind": kind, "access": access, "allowUploads": allow_uploads})
         w.publish("team_share", item)
         return item
 
@@ -215,6 +237,9 @@ class WorkspaceTeams:
         w = self.workspace
         message = conversation = None
         created = False
+        saved_document = None
+        uploaded_artifact = None
+        audit_details = None
         with w.db:
             if not w.db.in_transaction:
                 w.db.execute("BEGIN IMMEDIATE")
@@ -222,7 +247,7 @@ class WorkspaceTeams:
             action, params = packet.get("action"), packet.get("params", {})
             if not isinstance(params, dict):
                 raise ValueError("요청 형식을 확인해주세요.")
-            fields = {"session": set(), "list": set(), "audit": set(), "read": {"shareId", "beforeId"}, "watch": {"shareId", "cursor"}, "message": {"shareId", "messageId", "revision", "offset"}, "send": {"shareId", "body", "operationId"}}
+            fields = {"session": set(), "list": set(), "audit": set(), "read": {"shareId", "beforeId"}, "watch": {"shareId", "cursor"}, "message": {"shareId", "messageId", "revision", "offset"}, "send": {"shareId", "body", "operationId"}, "document.save": {"shareId", "title", "body", "expectedRevision", "operationId"}, "template.export": {"shareId"}, "file.source": {"shareId", "purpose"}, "upload.prepare": {"shareId", "operationId", "name", "size", "sha256"}, "upload.finish": {"shareId", "operationId", "attachment"}, "upload.cancel": {"shareId", "operationId"}, "upload.status": {"shareId", "operationId"}}
             if action not in fields or set(params) - fields[action]:
                 raise ValueError("팀 요청 항목을 확인해주세요.")
             if action == "watch" and params.get("cursor") is not None and (not isinstance(params["cursor"], str) or not re.fullmatch(r"[a-f0-9]{64}", params["cursor"])):
@@ -236,6 +261,8 @@ class WorkspaceTeams:
                         continue
                     try:
                         resource = self.resource(share["kind"], share["resourceId"])
+                        if share["kind"] == "file" and share.get("fileAttachmentId") != resource["attachmentId"]:
+                            continue
                     except ValueError:
                         continue
                     result.append({"id": share["id"], "kind": share["kind"], "resourceId": share["resourceId"], "access": share["access"], "name": resource.get("title") or resource.get("name") or resource.get("template", {}).get("name", "자료")})
@@ -243,25 +270,76 @@ class WorkspaceTeams:
                 if member["role"] != "admin":
                     raise PermissionError("관리자만 팀 기록을 조회할 수 있습니다.")
                 result = self.history(team["id"])
-            elif action in {"read", "watch", "message", "send"}:
+            elif action == "upload.cancel":
+                result = self.uploads.cancel(team, member, params)
+            elif action == "upload.status":
+                result = self.uploads.status(team, member, params)
+            elif action in {"read", "watch", "message", "send", "document.save", "template.export", "file.source", "upload.prepare", "upload.finish"}:
                 share = w.get("team_share", params.get("shareId"))
                 if share["teamId"] != team["id"] or share["access"] == "none":
                     raise PermissionError("이 팀에 공유되지 않은 자료입니다.")
                 resource = self.resource(share["kind"], share["resourceId"])
-                if action == "message":
+                if share["kind"] == "file" and share.get("fileAttachmentId") != resource["attachmentId"]:
+                    raise PermissionError("파일 등록 정보가 변경됐습니다. 소유자가 다시 공유해야 합니다.")
+                if action in {"upload.prepare", "upload.finish"}:
+                    if share["kind"] != "conversation" or share["access"] != "use" or not share.get("allowUploads") or member["role"] not in {"member", "admin"}:
+                        raise PermissionError("업로드를 별도로 허용한 대화의 멤버만 파일을 준비·등록할 수 있습니다.")
+                    if action == "upload.prepare":
+                        result = self.uploads.prepare(team, member, share, params)
+                    else:
+                        result, uploaded_artifact = self.uploads.finish(team, member, share, params)
+                elif action == "file.source":
+                    if share["kind"] != "file":
+                        raise PermissionError("별도로 공유한 파일만 읽을 수 있습니다.")
+                    if params.get("purpose") not in {"preview", "download"}:
+                        raise ValueError("파일 읽기 목적을 확인해주세요.")
+                    if params["purpose"] == "download" and share["access"] != "download":
+                        raise PermissionError("소유자가 원본 파일 내려받기를 허용하지 않았습니다.")
+                    result = {"attachment": w.file_shares.source(share["resourceId"])["attachment"], "shareRevision": share["revision"]}
+                elif action == "template.export":
+                    if share["kind"] not in {"template", "agent"}:
+                        raise ValueError("템플릿이나 에이전트 설정만 이동 파일로 저장할 수 있습니다.")
+                    result = w.templates.export(share["resourceId"]) if share["kind"] == "template" else w.templates.export_agent(share["resourceId"])
+                    # Verify the exact portable contract without creating a local template.
+                    w.templates.import_template({"content": json.dumps(result, ensure_ascii=False, indent=2), "preview": True})
+                elif action == "document.save":
+                    if share["kind"] != "document" or share["access"] != "edit" or member["role"] not in {"admin", "member"}:
+                        raise PermissionError("이 문서를 편집할 수 없습니다.")
+                    operation = params.get("operationId")
+                    if not isinstance(operation, str) or not re.fullmatch(r"[a-f0-9-]{32,36}", operation):
+                        raise ValueError("저장 ID를 확인해주세요.")
+                    receipt_id = hashlib.sha256((member["id"] + ":" + operation).encode()).hexdigest()
+                    fingerprint = hashlib.sha256(json.dumps(params, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+                    receipt = w.db.execute("SELECT data FROM workspace_objects WHERE kind='team_document_save' AND id=?", (receipt_id,)).fetchone()
+                    if receipt:
+                        previous = json.loads(receipt[0])
+                        if previous["fingerprint"] != fingerprint:
+                            raise ValueError("같은 저장 ID의 내용은 변경할 수 없습니다.")
+                        result = {**previous["result"], "duplicate": True}
+                    else:
+                        saved_document = w.documents.save({"id": resource["id"], "title": params.get("title"), "body": params.get("body"), "expectedRevision": params.get("expectedRevision")}, defer_events=True)
+                        result = {"id": saved_document["id"], "revision": saved_document["revision"], "duplicate": False}
+                        w.put("team_document_save", {"id": receipt_id, "teamId": team["id"], "fingerprint": fingerprint, "result": result})
+                        w.db.execute("DELETE FROM workspace_objects WHERE kind='team_document_save' AND id IN (SELECT id FROM workspace_objects WHERE kind='team_document_save' AND json_extract(data,'$.teamId')=? ORDER BY rowid DESC LIMIT -1 OFFSET 1000)", (team["id"],))
+                    audit_details = {"documentId": result["id"], "beforeRevision": params["expectedRevision"], "revision": result["revision"], "operationId": operation, "duplicate": result["duplicate"], "shareId": share["id"], "shareRevision": share["revision"]}
+                elif action == "message":
                     if share["kind"] != "conversation":
                         raise ValueError("대화 본문만 구간 조회할 수 있습니다.")
                     result = self.message_part(resource["id"], params)
                 elif action in {"read", "watch"}:
                     result = resource
                     if share["kind"] == "conversation":
-                        result = {**resource, **self.conversation_page(resource["id"], params.get("beforeId")), "canSend": share["access"] == "use" and member["role"] in {"member", "admin"}}
+                        result = {**resource, **self.conversation_page(resource["id"], params.get("beforeId")), "canSend": share["access"] == "use" and member["role"] in {"member", "admin"}, "canUpload": share["access"] == "use" and member["role"] in {"member", "admin"} and share.get("allowUploads", False)}
                         cursor = hashlib.sha256(json.dumps(result, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
                         result["cursor"] = cursor
                         if action == "watch" and params.get("cursor") == cursor:
-                            result = {"unchanged": True, "cursor": cursor, "canSend": result["canSend"]}
+                            result = {"id": resource["id"], "unchanged": True, "cursor": cursor, "canSend": result["canSend"], "canUpload": result["canUpload"]}
                     elif action == "watch" or params.get("beforeId") is not None:
                         raise ValueError("대화에만 이전 페이지와 응답 갱신을 사용할 수 있습니다.")
+                    elif share["kind"] == "document":
+                        result = {**resource, "canEdit": share["access"] == "edit" and member["role"] in {"admin", "member"}}
+                    elif share["kind"] == "file":
+                        result = {**resource, "canDownload": share["access"] == "download"}
                 else:
                     if share["kind"] != "conversation" or share["access"] != "use" or member["role"] not in {"admin", "member"} or set(params) - {"shareId", "body", "operationId"}:
                         raise PermissionError("이 대화에 작업을 요청할 수 없습니다.")
@@ -276,7 +354,12 @@ class WorkspaceTeams:
             else:
                 raise ValueError("지원하지 않는 팀 요청입니다.")
             if action != "watch" or not result.get("unchanged"):
-                self.audit(team["id"], member, "remote." + action, params.get("shareId", "")[:200] if isinstance(params.get("shareId", ""), str) else "")
+                audit_action = "remote." + action + ("." + params["purpose"] if action == "file.source" else "")
+                self.audit(team["id"], member, audit_action, params.get("shareId", "")[:200] if isinstance(params.get("shareId", ""), str) else "", details=audit_details)
+        if saved_document:
+            w.documents.saved_events(saved_document)
+        if uploaded_artifact:
+            w.publish("artifact", uploaded_artifact)
         if message:
             if created:
                 w.publish("message", message)

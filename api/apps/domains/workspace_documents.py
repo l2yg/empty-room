@@ -1,6 +1,7 @@
 import json
 import time
 import uuid
+from contextlib import nullcontext
 
 from apps.domains.workspace_document_proposals import WorkspaceDocumentProposals
 
@@ -156,8 +157,10 @@ class WorkspaceDocuments:
         rows = self.workspace.db.execute("SELECT data FROM workspace_objects WHERE kind='document_revision' AND id LIKE ? ORDER BY rowid DESC", (identity + ":%",))
         return [{key: item[key] for key in ("title", "revision", "updatedAt")} for item in (json.loads(row[0]) for row in rows)]
 
-    def save(self, params, *, proposal=None, legacy_source=None):
+    def save(self, params, *, proposal=None, legacy_source=None, defer_events=False):
         w = self.workspace
+        if defer_events and not w.db.in_transaction:
+            raise ValueError("문서 저장 트랜잭션이 필요합니다.")
         if set(params) - {"id", "conversationId", "title", "body", "expectedRevision"}:
             raise ValueError("문서 이름·본문·대화와 현재 버전만 지정해주세요.")
         existing = w.get("document", params["id"]) if params.get("id") else None
@@ -183,7 +186,7 @@ class WorkspaceDocuments:
         revision_id = item["id"] + ":" + str(item["revision"])
         if legacy_source is not None:
             item["legacySource"] = legacy_source
-        with w.db:
+        with nullcontext() if defer_events else w.db:
             w.put("document", item)
             w.put("document_revision", {**item, "id": revision_id, "documentId": item["id"]})
             old = w.db.execute("SELECT id FROM workspace_objects WHERE kind='document_revision' AND id LIKE ? ORDER BY rowid DESC LIMIT -1 OFFSET 20", (item["id"] + ":%",)).fetchall()
@@ -192,11 +195,18 @@ class WorkspaceDocuments:
             if proposal is not None:
                 proposal.update(status="accepted", resultId=item["id"], resolvedAt=now, appliedRevision=item["revision"])
                 w.put("document_proposal", proposal)
-        w.publish("document", {key: value for key, value in item.items() if key != "body"})
+        if not defer_events:
+            w.publish("document", {key: value for key, value in item.items() if key != "body"})
         if proposal is not None:
             w.publish("document_proposal", self.proposals.summary(proposal))
-        w.routines.events.document_saved(item)
+        if not defer_events:
+            w.routines.events.document_saved(item)
         return item
+
+    def saved_events(self, item):
+        w = self.workspace
+        w.publish("document", {key: value for key, value in item.items() if key != "body"})
+        w.routines.events.document_saved(item)
 
     def delete(self, identity, expected_revision):
         w = self.workspace
