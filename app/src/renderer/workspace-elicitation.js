@@ -26,6 +26,7 @@
         if(field.type==='union'||field.type==='choice'){
           const group=node('fieldset','elicitation-group'),label=node('label','',title+' · 전송 타입'),select=node('select'),branches=[];group.dataset.elicitationField='';select.required=field.required;label.append(select);group.append(label);parent.append(group);
           const empty=node('option','',field.required?'타입을 선택하세요':'전송하지 않음');empty.value='';select.append(empty);
+          if(field.description)group.append(node('p','field-help',field.description));
           if(field.type==='choice')group.append(node('p','field-help',field.operation==='oneOf'?'전송 값은 정확히 한 분기의 조건을 만족해야 합니다.':'전송 값은 하나 이상의 분기 조건을 만족해야 합니다.'));
           const names={string:'문자열',number:'숫자',integer:'정수',boolean:'예/아니요',object:'객체',array:'목록',null:'값 없음 (null)'};
           for(const [index,variant]of field.variants.entries()){

@@ -25,6 +25,21 @@ test('legacy named string choices retain their input contract',()=>{
   const source={type:'string',oneOf:[{const:'one',title:'하나'},{const:'two',title:'둘'}]};
   for(const mode of ['form','openai/form']){const schema=form(source,{},mode);assert.equal(schema.fields[0].type,'string');assert.deepEqual(elicitationContent(schema,{value:'one'}),{value:'one'});assert.throws(()=>elicitationContent(schema,{value:'other'}));}
 });
+test('general array items use composition validation instead of string multi-selection',()=>{
+  const item={anyOf:[{type:'integer',minimum:1},{type:'string',minLength:2}]},schema=form({type:'array',items:item,minItems:1,maxItems:3});
+  assert.equal(schema.fields[0].item.type,'choice');
+  for(const value of [[1,'ok'],['ok','ok'],[2]])assert.deepEqual(elicitationContent(schema,{value}),{value});
+  for(const value of [[],[0],['x'],[false],[1,2,3,4]])assert.throws(()=>elicitationContent(schema,{value}));
+  const one=form({type:'array',items:{oneOf:[{type:'number'},{type:'integer'}]}});
+  assert.deepEqual(elicitationContent(one,{value:[1.5]}),{value:[1.5]});assert.throws(()=>elicitationContent(one,{value:[1]}));
+});
+test('legacy string multi-selection preserves its distinct metadata and uniqueness',()=>{
+  for(const items of [{type:'string',enum:['one','two']},{anyOf:[{const:'one',title:'하나'},{const:'two',title:'둘'}]}]){
+    const schema=form({type:'array',items,maxItems:2});assert.equal(schema.fields[0].item,undefined);assert.equal(schema.fields[0].choices.length,2);
+    assert.deepEqual(elicitationContent(schema,{value:['one']}),{value:['one']});assert.throws(()=>elicitationContent(schema,{value:['one','one']}));
+  }
+  assert.throws(()=>form({type:'array',items:{type:'integer',anyOf:[{const:'one',title:'하나'}]}}));
+});
 test('root object alternatives preserve original content and enforce overlap across branches',()=>{
   const branch=kind=>({type:'object',title:kind,properties:{kind:{type:'string',const:kind},value:{type:'boolean'}},required:['kind','value']});
   const normalize=requestedSchema=>normalizeElicitation({serverName:'fixture',message:'root composition',mode:'openai/form',requestedSchema});

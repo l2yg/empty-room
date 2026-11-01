@@ -172,11 +172,13 @@ class WorkspaceRuntime {
       if(context.turnId||context.messages.size)this.finish(context,this.closed?'interrupted':'failed',error).catch(()=>{});
     }
     for(const [id,pending]of this.approvals)if(pending.server===server){this.revokeBrowserHandoff(pending);this.approvals.delete(id);this.publish({type:'workspace.approval.resolved',id});}
+    for(const context of this.contexts.values())if(context.server===server)context.preparationWake?.();
     if(!this.closed)this.publish({type:'workspace.provider',connected:false});
   }
 
   execution(context,status,error) {
     context.phase=status;
+    context.preparationWake?.();
     this.publish({type:'workspace.execution',conversationId:context.conversation.id,agentId:context.agent.id,status,error});
   }
 
@@ -522,12 +524,16 @@ class WorkspaceRuntime {
       if(saved||conversation.legacy){const history=await this.backend.request('workspace.runtime.history.context',{conversationId:conversation.id,excludeId:context.preparingMessage});context.historyContext=(history.truncated?'이전 기록 일부가 생략되었습니다. workspace_history로 필요한 원문을 확인하세요.\n':'')+history.text.slice(-32000);}
       const result=await server.request('thread/start',{...settings,dynamicTools:workspaceTools});
       if(permissionRequests)this.assertReadOnlyThread(result);
+      if(typeof result.thread?.id!=='string'||!result.thread.id||result.thread.id.length>240)throw new Error('새 실행 스레드의 식별자를 확인하지 못했습니다.');
+      const existing=this.threads.get(result.thread.id);if(existing&&existing!==context)throw new Error('새 실행 스레드가 다른 대화에 연결되어 있습니다.');
+      if(context.threadId!==result.thread.id&&this.threads.get(context.threadId)===context)this.threads.delete(context.threadId);
       context.threadId=result.thread.id;context.model=result.model;
+      context.server=server;context.startingThread=context.threadId;this.threads.set(context.threadId,context);
       context.conversation=await this.backend.request('workspace.runtime.session',{conversationId:context.conversation.id,agentId:context.agent.id,threadId:context.threadId,toolVersion,toolSignature:profileToolSignature});
     }
     if(agent.effort){const models=await this.models(),model=models.find(item=>item.id===(agent.model||context.model));if(!model)throw new Error('저장된 모델을 현재 구독 목록에서 확인할 수 없습니다. 에이전트 설정에서 모델을 확인해주세요.');if(!model.efforts.some(option=>option.value===agent.effort))throw new Error('선택한 모델에서 지원하지 않는 추론 강도입니다. 에이전트 설정을 확인해주세요.');}
     context.instructions=settings.developerInstructions;
-    this.threads.set(context.threadId,context);context.server=server;context.loaded=true;context.resumingThread=null;context.signature=signature;context.accountSignature=accountSignature;
+    this.threads.set(context.threadId,context);context.server=server;context.loaded=true;context.resumingThread=null;context.startingThread=null;context.signature=signature;context.accountSignature=accountSignature;
   }
 
   async execute(message) {
@@ -579,6 +585,7 @@ class WorkspaceRuntime {
         const server=await this.server(),input=[{type:'text',text:profile+history+(message.senderId==='user'?'사용자 메시지':'동료 '+message.senderId+'의 인계')+'\n'+(message.body||(skills.length?'선택한 스킬을 실행해주세요.':'첨부한 자료를 확인해주세요.'))+manifest+skillContext+memoryContext},...attachments.filter(item=>item.kind==='image').map(item=>({type:'localImage',path:item.path}))];
         ensureCurrent();
         if(packet.root.teamActor){await this.backend.request('workspace.runtime.team.check',{rootId:packet.root.id});ensureCurrent();}
+        do{await this.waitPreparationInputs(context,message.id,ensureCurrent);}while([...this.approvals.values()].some(item=>item.context===context&&item.preparation===message.id));
         if(server!==context.server||!context.loaded||!server.ready)throw new Error('실행 연결이 변경됐습니다. 메시지를 다시 보내면 저장된 대화에서 재개합니다.');
         context.messages.add(message.id);
         if(!context.turnId){context.requestSources=new Map();context.sentToOwnerRoots=new Set();}
@@ -1022,7 +1029,7 @@ class WorkspaceRuntime {
     const server=this.connection,context=this.threads.get(request.params?.threadId);
     const preparing=!!context?.preparingMessage&&context.preparingEpoch===(this.stopEpochs.get(context.conversation.id)||0);
     if(!context||context.threadId!==request.params.threadId||context.server!==server||context.finishing||context.cancelRequested||!context.turnId&&!context.messages.size&&!preparing){server.reject(request.id,'현재 대화에 연결되지 않았거나 중단한 실행 요청입니다.');return;}
-    if(preparing&&!context.turnId&&!context.messages.size&&(request.method!=='mcpServer/elicitation/request'||request.params.turnId||!context.loaded&&context.resumingThread!==request.params.threadId)){server.reject(request.id,'실행 준비 중에는 현재 스레드의 외부 도구 입력 요청만 지원합니다.');return;}
+    if(preparing&&!context.turnId&&!context.messages.size&&(request.method!=='mcpServer/elicitation/request'||request.params.turnId||!context.loaded&&context.resumingThread!==request.params.threadId&&context.startingThread!==request.params.threadId)){server.reject(request.id,'실행 준비 중에는 현재 스레드의 외부 도구 입력 요청만 지원합니다.');return;}
     if(request.params.turnId&&(context.endedTurns?.has(request.params.turnId)||context.turnId&&context.turnId!==request.params.turnId)){server.reject(request.id,'이미 종료한 턴의 요청입니다.');return;}
     const handoffRequest=request.method==='item/tool/call'&&request.params.tool==='workspace_browser'&&request.params.arguments?.action==='handoff',handoffEpoch=context.browserHandoffEpoch||0;
     if(!handoffRequest&&this.browserHandoffPending(context)){server.reject(request.id,'브라우저 사용자 인계 중에는 새 도구·실행·권한·입력 요청을 처리하지 않습니다. 사용자 완료 또는 취소 응답을 기다리세요.');return;}
@@ -1292,6 +1299,21 @@ class WorkspaceRuntime {
 
   clearPreparationRequests(context,messageId){
     this.clearInputRequests(context,{preparationOnly:true,messageId});
+    if(context.startingThread&&(!context.preparingMessage||context.preparingMessage===messageId)){
+      if(!context.loaded&&this.threads.get(context.startingThread)===context)this.threads.delete(context.startingThread);
+      context.startingThread=null;
+    }
+  }
+
+  waitPreparationInputs(context,messageId,ensureCurrent){
+    const pending=()=>[...this.approvals.values()].some(item=>item.context===context&&item.preparation===messageId);
+    if(!pending())return Promise.resolve();
+    return new Promise((resolve,reject)=>{
+      let timer;
+      const done=error=>{clearTimeout(timer);if(context.preparationWake===check)context.preparationWake=null;if(error)reject(error);else resolve();};
+      const check=()=>{try{ensureCurrent();if(!context.loaded||context.server!==this.connection||!context.server.ready||context.cancelRequested)throw new Error('입력 대기 중 실행 연결이 변경되거나 중단됐습니다.');if(!pending())done();}catch(error){done(error);}};
+      context.preparationWake=check;timer=setTimeout(()=>done(new Error('실행 준비 입력의 응답 기한이 지났습니다. 자동 승인하지 않았습니다.')),10*60*1000);timer.unref?.();check();
+    });
   }
 
   clearInputRequests(context,{preparationOnly=false,messageId}={}){
@@ -1302,6 +1324,7 @@ class WorkspaceRuntime {
       catch{this.publish({type:'workspace.error',message:'입력 요청의 취소 응답을 전달하지 못했습니다. 해당 승인 카드는 만료 처리합니다.'});}
       finally{pending.server.discard?.(pending.request.id);this.publish({type:'workspace.approval.resolved',id});}
     }
+    context.preparationWake?.();
   }
 
   async stop(conversationId) {
@@ -1317,6 +1340,7 @@ class WorkspaceRuntime {
 
   async close() {
     this.closed=true;
+    for(const context of this.contexts.values())context.preparationWake?.();
     await Promise.all([...this.contexts.values()].filter(context=>context.turnId).map(context=>this.finish(context,'interrupted','앱 종료로 작업을 중단했습니다.').catch(()=>{})));
     for(const context of this.contexts.values())for(const item of context.items.values())clearTimeout(item.timer);
     await this.connection?.close();

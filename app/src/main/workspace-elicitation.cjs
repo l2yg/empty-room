@@ -3,6 +3,7 @@ const text=(value,limit)=>typeof value==='string'&&value.length<=limit;
 const allowed=(value,keys)=>object(value)&&Object.keys(value).every(key=>keys.includes(key));
 const keyName=value=>text(value,200)&&!!value&&!/[\u0000-\u001f\uD800-\uDFFF\uFFFE\uFFFF]/u.test(value);
 const fail=()=>{throw new Error('지원하지 않거나 잘못된 외부 도구 입력 형식입니다.');};
+const selectionItems=source=>allowed(source,['type','enum'])&&source.type==='string'&&Array.isArray(source.enum)&&source.enum.every(value=>text(value,10000))||allowed(source,['type','anyOf'])&&[undefined,'string'].includes(source.type)&&Array.isArray(source.anyOf)&&source.anyOf.every(item=>allowed(item,['const','title'])&&text(item.const,10000)&&text(item.title,1000));
 
 function options(schema,multiple){
   const source=multiple?schema.items:schema,variants=multiple?source?.anyOf:source?.oneOf;
@@ -140,7 +141,7 @@ function normalizeFields(schema,extended,depth=0,budget={remaining:100}){
       const normalize=item=>normalizeFields({type:'object',properties:{item},required:['item']},true,depth+1,budget)[0];
       field.prefix=source.prefixItems.map(normalize);if(source.items!==false)field.item=normalize(source.items);return field;
     }
-    if(source.type==='array'&&extended&&object(source.items)&&source.items.enum===undefined&&source.items.anyOf===undefined){
+    if(source.type==='array'&&extended&&object(source.items)&&!selectionItems(source.items)){
       for(const name of ['minItems','maxItems'])if(source[name]!==undefined&&(!Number.isSafeInteger(source[name])||source[name]<0||source[name]>20))fail();
       if((source.minItems??0)>(source.maxItems??20)||source.uniqueItems!==undefined&&typeof source.uniqueItems!=='boolean')fail();
       field.minItems=source.minItems??0;field.maxItems=source.maxItems??20;field.uniqueItems=source.uniqueItems===true;

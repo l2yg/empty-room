@@ -28,6 +28,7 @@ function fixture() {
     writes.push({method,params:structuredClone(params)});
     if(method==='workspace.conversation.get')return structuredClone(conversation);
     if(method==='workspace.runtime.agent')return structuredClone(agents[params.id]);
+    if(method==='workspace.runtime.delivery.claim')return {claimed:true};
     if(method==='workspace.memory.search')return [];
     if(method==='workspace.runtime.session'){conversation.threadIds[params.agentId]=params.threadId;(conversation.threadToolVersions||={})[params.agentId]=params.toolVersion;(conversation.threadToolSignatures||={})[params.agentId]=params.toolSignature;return structuredClone(conversation);}
     return {};
@@ -37,6 +38,54 @@ function fixture() {
 }
 const message=(id,targets=['research'])=>({id,conversationId:'chat',senderId:'user',body:'자료 조사',targets});
 const settle=()=>new Promise(resolve=>setImmediate(resolve));
+
+test('identified new thread accepts only preparation elicitation while session persistence is pending',async()=>{
+  const f=fixture(),request=f.runtime.backend.request.bind(f.runtime.backend);let enter,release;
+  const entered=new Promise(resolve=>{enter=resolve;}),gate=new Promise(resolve=>{release=resolve;});
+  f.runtime.backend.request=async(method,params)=>{if(method==='workspace.runtime.session'){enter();await gate;}return request(method,params);};
+  const execution=f.runtime.execute(message('new-thread-input'));
+  try{
+    await entered;assert.equal(f.runtime.threads.get('thread-1').startingThread,'thread-1');
+    await f.runtime.serverRequest({id:'initial-form',method:'mcpServer/elicitation/request',params:{threadId:'thread-1',serverName:'fixture',mode:'form',message:'설정 확인',requestedSchema:{type:'object',properties:{}}}});
+    const approval=f.runtime.pendingApprovals()[0];assert.ok(approval);await f.runtime.resolveApproval(approval.id,{action:'accept',content:{}});
+    assert.deepEqual(f.responses.find(item=>item.id==='initial-form').result,{action:'accept',content:{}});
+    await f.runtime.serverRequest({id:'initial-command',method:'item/commandExecution/requestApproval',params:{threadId:'thread-1',command:'example'}});
+    assert.ok(f.responses.find(item=>item.id==='initial-command').error);
+    await f.runtime.serverRequest({id:'unidentified-form',method:'mcpServer/elicitation/request',params:{threadId:'other-thread',serverName:'fixture',mode:'form',message:'설정 확인',requestedSchema:{type:'object',properties:{}}}});
+    assert.ok(f.responses.find(item=>item.id==='unidentified-form').error);
+  }finally{release();await execution;await f.runtime.close();}
+});
+
+test('failed new-thread persistence expires preparation inputs and removes the provisional binding',async()=>{
+  const f=fixture(),request=f.runtime.backend.request.bind(f.runtime.backend);
+  f.runtime.backend.request=async(method,params)=>{
+    if(method==='workspace.runtime.session'){
+      await f.runtime.serverRequest({id:'failed-initial-form',method:'mcpServer/elicitation/request',params:{threadId:params.threadId,serverName:'fixture',mode:'form',message:'설정 확인',requestedSchema:{type:'object',properties:{}}}});
+      throw new Error('fixture persistence failure');
+    }
+    return request(method,params);
+  };
+  try{await f.runtime.execute(message('new-thread-failure'));assert.equal(f.runtime.pendingApprovals().length,0);assert.equal(f.runtime.threads.has('thread-1'),false);assert.ok(f.responses.find(item=>item.id==='failed-initial-form').error);}finally{await f.runtime.close();}
+});
+
+test('new-thread preparation waits for the user even after session persistence has completed',async()=>{
+  const f=fixture(),request=f.runtime.backend.request.bind(f.runtime.backend);let entered;
+  const ready=new Promise(resolve=>{entered=resolve;});
+  f.runtime.backend.request=async(method,params)=>{
+    if(method==='workspace.runtime.session'){
+      await f.runtime.serverRequest({id:'waiting-initial-form',method:'mcpServer/elicitation/request',params:{threadId:params.threadId,serverName:'fixture',mode:'form',message:'설정 확인',requestedSchema:{type:'object',properties:{}}}});
+      entered();
+    }
+    return request(method,params);
+  };
+  const execution=f.runtime.execute(message('new-thread-user-wait'));
+  try{
+    await ready;await settle();await settle();assert.equal(f.calls.some(call=>call.method==='turn/start'),false);
+    const approval=f.runtime.pendingApprovals()[0];assert.ok(approval);assert.equal(f.runtime.threads.get('thread-1').loaded,true);
+    await f.runtime.resolveApproval(approval.id,{action:'accept',content:{}});await execution;
+    assert.ok(f.responses.find(item=>item.id==='waiting-initial-form').result);assert.equal(f.runtime.threads.get('thread-1').preparationWake,null);
+  }finally{await f.runtime.close();await execution;}
+});
 
 test('browser handoff blocks new parallel tools and approvals until explicit user completion',async()=>{
   const f=fixture(),browser=[];f.runtime.browserWorkspace=async params=>{browser.push(params.action);return {};};await f.runtime.execute(message('browser-wait'));
