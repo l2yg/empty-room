@@ -31,6 +31,27 @@ class WorkspaceRoutineEvents:
     def __init__(self, routines):
         self.routines = routines
         self.workspace = routines.workspace
+        self.dispatch_owner = secrets.token_hex(16)
+
+    @staticmethod
+    def document_operation(document):
+        return "event:" + hashlib.sha256((document["id"] + ":" + str(document["revision"])).encode()).hexdigest()[:40]
+
+    def prepare_document(self, document):
+        w = self.workspace
+        if not w.db.in_transaction:
+            raise ValueError("문서 이벤트 준비에는 저장 트랜잭션이 필요합니다.")
+        rows = w.db.execute("SELECT data FROM workspace_objects WHERE kind='routine' AND json_extract(data,'$.enabled')=1 AND json_extract(data,'$.conversationId')=? AND json_extract(data,'$.trigger.type')='document.saved' AND json_extract(data,'$.trigger.documentId')=?", (document["conversationId"], document["id"])).fetchall()
+        operation = self.document_operation(document)
+        for row in rows:
+            routine = json.loads(row[0])
+            run_id = routine["id"] + ":" + operation
+            if w.db.execute("SELECT 1 FROM workspace_objects WHERE kind='routine_run' AND id=?", (run_id,)).fetchone():
+                continue
+            w.put("routine_run", {"id": run_id, "routineId": routine["id"], "createdAt": document["updatedAt"], "scheduled": True, "status": "interrupted", "error": "문서는 저장됐지만 이벤트 전달이 아직 확인되지 않았습니다. 자동 재실행하지 않습니다.", "event": {"type": "document.saved", "documentId": document["id"], "revision": document["revision"]}, "preparedForDispatch": True, "preparedOwner": self.dispatch_owner, "preparedRoutineRevision": routine["updatedAt"]})
+            old = w.db.execute("SELECT id FROM workspace_objects WHERE kind='routine_run' AND json_extract(data,'$.routineId')=? ORDER BY json_extract(data,'$.createdAt') DESC,rowid DESC LIMIT -1 OFFSET 20", (routine["id"],)).fetchall()
+            for (identity,) in old:
+                w.db.execute("DELETE FROM workspace_objects WHERE kind='routine_run' AND id=?", (identity,))
 
     def rotate_webhook_key(self, identity):
         w = self.workspace
@@ -72,8 +93,15 @@ class WorkspaceRoutineEvents:
         try:
             run = self.routines.run(identity, "webhook:" + reserved["digest"][:40], now, scheduled=True, event=event, skip_reason=reserved["skipReason"])
             status = run["status"]
+            if reserved["skipReason"] or run.get("preparedForDispatch"):
+                w.publish("routine_run", run)
         except Exception:
             status = "failed"
+            try:
+                recovered = self.recover_dispatch(w.get("routine", identity), event, receipt["runId"], now)
+                status = recovered["status"]
+            except Exception:
+                w.emit({"type": "workspace.error", "message": "웹훅 전달과 복구 기록 저장을 확인하지 못했습니다. 자동 재실행하지 않습니다."})
         with w.db:
             if not w.db.in_transaction:
                 w.db.execute("BEGIN IMMEDIATE")
@@ -89,6 +117,8 @@ class WorkspaceRoutineEvents:
 
     def reserve_webhook(self, params, now):
         w = self.workspace
+        if not w.db.in_transaction:
+            raise ValueError("웹훅 수신 예약에는 저장 트랜잭션이 필요합니다.")
         identity, token = params.get("routineId"), params.get("token")
         if not isinstance(identity, str) or not identity or len(identity) > 100 or not isinstance(token, str) or not 1 <= len(token) <= 128:
             raise ValueError("웹훅 인증 정보를 확인해주세요.")
@@ -119,17 +149,29 @@ class WorkspaceRoutineEvents:
             if previous["status"] in {"received", "failed"}:
                 run_row = w.db.execute("SELECT data FROM workspace_objects WHERE kind='routine_run' AND id=?", (run_id,)).fetchone()
                 run = json.loads(run_row[0]) if run_row else None
+                event = {"type": "webhook", "eventId": event_id, "text": text}
+                if run and (run.get("routineId") != identity or run.get("event") != event):
+                    raise ValueError("웹훅 수신 기록과 실행의 원래 이벤트가 다릅니다.")
                 operation = w.db.execute("SELECT message_id FROM workspace_operations WHERE id=?", ("routine:" + run_id,)).fetchone()
                 if operation:
                     candidate = w.get("message", operation[0])
-                    if candidate.get("conversationId") == routine["conversationId"] and candidate.get("senderId") == "user":
+                    if candidate.get("conversationId") == routine["conversationId"] and candidate.get("senderId") == "user" and candidate.get("targets") == [routine["agentId"]]:
                         message = candidate
+                    else:
+                        raise ValueError("웹훅 전송 영수증의 대화와 담당자를 확인할 수 없습니다.")
+                if run and message and run.get("messageId") is not None and run["messageId"] != message["id"]:
+                    raise ValueError("웹훅 실행과 전송 영수증의 메시지가 다릅니다.")
                 if not run and message and previous.get("payloadDigest") == payload_digest:
                     run = {"id": run_id, "routineId": identity, "createdAt": previous["createdAt"], "status": message["status"], "scheduled": True, "messageId": message["id"], "event": {"type": "webhook", "eventId": event_id, "text": text}, "recoveredAt": now}
                     w.put("routine_run", run)
                     old = w.db.execute("SELECT id FROM workspace_objects WHERE kind='routine_run' AND json_extract(data,'$.routineId')=? ORDER BY json_extract(data,'$.createdAt') DESC,rowid LIMIT -1 OFFSET 20", (identity,)).fetchall()
                     for (old_id,) in old:
                         w.db.execute("DELETE FROM workspace_objects WHERE kind='routine_run' AND id=?", (old_id,))
+                    recovered = run
+                elif run and message and run.get("status") == "dispatching" and not run.get("messageId"):
+                    run.update(status=message["status"], messageId=message["id"], recoveredAt=now)
+                    run.pop("error", None)
+                    w.put("routine_run", run)
                     recovered = run
                 if run and run.get("routineId") == identity:
                     previous["status"] = message["status"] if message else run["status"]
@@ -155,6 +197,15 @@ class WorkspaceRoutineEvents:
         w.put("routine_event_state", state)
         w.put("webhook_receipt", receipt)
         event = {"type": "webhook", "eventId": event_id, "text": text}
+        run = {"id": receipt["runId"], "routineId": identity, "createdAt": now, "scheduled": True, "event": event, "status": "skipped" if reason else "interrupted", "error": reason or "웹훅은 수신됐지만 이벤트 전달이 아직 확인되지 않았습니다. 자동 재실행하지 않습니다."}
+        if not reason:
+            run.update(preparedForDispatch=True, preparedOwner=self.dispatch_owner, preparedRoutineRevision=routine["updatedAt"])
+        if w.db.execute("SELECT 1 FROM workspace_objects WHERE kind='routine_run' AND id=?", (run["id"],)).fetchone():
+            raise ValueError("수신 영수증 없이 같은 웹훅 실행 기록이 있습니다. 기존 실행은 유지합니다.")
+        w.put("routine_run", run)
+        old = w.db.execute("SELECT id FROM workspace_objects WHERE kind='routine_run' AND json_extract(data,'$.routineId')=? ORDER BY json_extract(data,'$.createdAt') DESC,rowid DESC LIMIT -1 OFFSET 20", (identity,)).fetchall()
+        for (old_id,) in old:
+            w.db.execute("DELETE FROM workspace_objects WHERE kind='routine_run' AND id=?", (old_id,))
         return {"routineId": identity, "receipt": receipt, "digest": digest, "event": event, "skipReason": reason}
 
     def receipts(self, identity):
@@ -185,10 +236,28 @@ class WorkspaceRoutineEvents:
         return self.retry_event(params, now)
 
     def retry_event(self, params, now=None):
+        now = time.time() if now is None else now
+        with self.workspace.db:
+            if not self.workspace.db.in_transaction:
+                self.workspace.db.execute("BEGIN IMMEDIATE")
+            reserved = self.reserve_retry(params, now)
+        if "existing" in reserved:
+            return reserved["existing"]
+        try:
+            return self.routines.run(reserved["routine"]["id"], reserved["operation"], now, event=reserved["event"], retry_of=reserved["retryOf"])
+        except Exception:
+            try:
+                self.recover_dispatch(reserved["routine"], reserved["event"], reserved["id"], now, scheduled=False, retry_of=reserved["retryOf"])
+            except Exception:
+                self.workspace.emit({"type": "workspace.error", "message": "이벤트 재시도 전달과 복구 기록 저장을 확인하지 못했습니다. 자동 재실행하지 않습니다."})
+            raise
+
+    def reserve_retry(self, params, now):
         w = self.workspace
+        if not w.db.in_transaction:
+            raise ValueError("이벤트 재시도 예약에는 저장 트랜잭션이 필요합니다.")
         if set(params) != {"id", "runId", "operationId"}:
             raise ValueError("재시도할 루틴·실행·요청 ID만 지정해주세요.")
-        now = time.time() if now is None else now
         routine = w.get("routine", params.get("id"))
         trigger = routine.get("trigger") or {}
         kind = trigger.get("type")
@@ -196,11 +265,12 @@ class WorkspaceRoutineEvents:
             raise ValueError("사용 중인 이벤트 루틴을 선택해주세요.")
         operation = w.text(params.get("operationId"), "재시도 ID", 64)
         retry_id = routine["id"] + ":retry:" + operation
-        previous = next((item for item in w.all("routine_run") if item["id"] == retry_id), None)
+        row = w.db.execute("SELECT data FROM workspace_objects WHERE kind='routine_run' AND id=?", (retry_id,)).fetchone()
+        previous = json.loads(row[0]) if row else None
         if previous:
             if previous.get("retryOf") != params.get("runId"):
                 raise ValueError("다른 실행에 사용한 재시도 ID입니다.")
-            return previous
+            return {"existing": previous}
         source = w.get("routine_run", params.get("runId"))
         event = source.get("event") or {}
         if source["routineId"] != routine["id"] or event.get("type") != kind:
@@ -218,7 +288,7 @@ class WorkspaceRoutineEvents:
                 w.documents.get(event["documentId"], event["revision"])
             except ValueError:
                 raise ValueError("기록된 문서 버전이 없어 재시도할 수 없습니다. 최신 버전으로 자동 대체하지 않습니다.") from None
-        if any(routine["agentId"] in item.get("targets", []) and item["status"] in {"queued", "accepted", "running", "waiting"} for item in w.all("message")):
+        if w.db.execute("SELECT 1 FROM workspace_objects WHERE kind='message' AND json_extract(data,'$.status') IN ('queued','accepted','running','waiting') AND EXISTS (SELECT 1 FROM json_each(data,'$.targets') WHERE value=?) LIMIT 1", (routine["agentId"],)).fetchone():
             raise ValueError("담당 에이전트가 작업 중입니다. 완료 후 다시 시도해주세요.")
         row = w.db.execute("SELECT data FROM workspace_objects WHERE kind='routine_event_state' AND id=?", (routine["id"],)).fetchone()
         state = json.loads(row[0]) if row else {}
@@ -234,9 +304,12 @@ class WorkspaceRoutineEvents:
         if state["count"] >= trigger["maxDailyRuns"]:
             raise ValueError("UTC 기준 하루 이벤트 실행 시도 한도에 도달했습니다.")
         state.update(lastAt=now, count=state["count"] + 1)
-        with w.db:
-            w.put("routine_event_state", state)
-        return self.routines.run(routine["id"], "retry:" + operation, now, event=source["event"], retry_of=source["id"])
+        w.put("routine_event_state", state)
+        w.put("routine_run", {"id": retry_id, "routineId": routine["id"], "createdAt": now, "status": "interrupted", "scheduled": False, "event": source["event"], "retryOf": source["id"], "error": "이벤트 재시도는 예약됐지만 전달이 확인되지 않았습니다. 자동 재실행하지 않습니다.", "preparedForDispatch": True, "preparedOwner": self.dispatch_owner, "preparedRoutineRevision": routine["updatedAt"]})
+        old = w.db.execute("SELECT id FROM workspace_objects WHERE kind='routine_run' AND json_extract(data,'$.routineId')=? ORDER BY json_extract(data,'$.createdAt') DESC,rowid DESC LIMIT -1 OFFSET 20", (routine["id"],)).fetchall()
+        for (identity,) in old:
+            w.db.execute("DELETE FROM workspace_objects WHERE kind='routine_run' AND id=?", (identity,))
+        return {"routine": routine, "operation": "retry:" + operation, "id": retry_id, "event": source["event"], "retryOf": source["id"]}
 
     def document_saved(self, document, now=None):
         now = time.time() if now is None else now
@@ -247,7 +320,46 @@ class WorkspaceRoutineEvents:
             try:
                 self.dispatch(routine, document, now)
             except Exception:
-                self.workspace.emit({"type": "workspace.error", "message": "문서는 저장됐지만 이벤트 루틴을 전달하지 못했습니다. 루틴 실행 이력을 확인해주세요."})
+                try:
+                    self.record_document_failure(routine, document, now)
+                    message = "문서는 저장됐지만 이벤트 전달을 완료하지 못했습니다. 루틴 실행 이력에 실패 또는 확인된 메시지 연결을 보관했습니다. 자동 재실행하지 않습니다."
+                except Exception:
+                    message = "문서는 저장됐지만 이벤트 전달과 복구 기록 저장을 확인하지 못했습니다. 현재 문서와 루틴 실행 이력을 확인해주세요. 자동 재실행하지 않습니다."
+                self.workspace.emit({"type": "workspace.error", "message": message})
+
+    def record_document_failure(self, routine, document, now):
+        event = {"type": "document.saved", "documentId": document["id"], "revision": document["revision"]}
+        return self.recover_dispatch(routine, event, routine["id"] + ":" + self.document_operation(document), now)
+
+    def recover_dispatch(self, routine, event, run_id, now, *, scheduled=True, retry_of=None):
+        w = self.workspace
+        with w.db:
+            if not w.db.in_transaction:
+                w.db.execute("BEGIN IMMEDIATE")
+            row = w.db.execute("SELECT data FROM workspace_objects WHERE kind='routine_run' AND id=?", (run_id,)).fetchone()
+            run = json.loads(row[0]) if row else {"id": run_id, "routineId": routine["id"], "createdAt": now, "scheduled": scheduled, "event": event, **({"retryOf": retry_of} if retry_of is not None else {})}
+            if row and run.get("status") != "dispatching":
+                return run
+            if run.get("routineId") != routine["id"] or run.get("event") != event or run.get("retryOf") != retry_of:
+                raise ValueError("이벤트의 기존 실행 연결을 확인할 수 없습니다.")
+            receipt = w.db.execute("SELECT message_id FROM workspace_operations WHERE id=?", ("routine:" + run_id,)).fetchone()
+            if receipt and run.get("messageId") is not None and run["messageId"] != receipt[0]:
+                raise ValueError("이벤트의 실행과 전송 영수증이 다릅니다.")
+            message_id = receipt[0] if receipt else run.get("messageId")
+            if message_id:
+                source = w.get("message", message_id)
+                if source["conversationId"] != routine["conversationId"] or source["senderId"] != "user" or source.get("targets") != [routine["agentId"]]:
+                    raise ValueError("이벤트의 전송 영수증 연결을 확인할 수 없습니다.")
+                run.update(status=source["status"], messageId=source["id"], recoveredAt=time.time())
+                run.pop("error", None)
+            else:
+                run.update(status="failed", error="이벤트 전달 기록을 완료하지 못했습니다. 메시지 전송 영수증이 없어 명시적 재시도가 필요합니다.")
+            w.put("routine_run", run)
+            old = w.db.execute("SELECT id FROM workspace_objects WHERE kind='routine_run' AND json_extract(data,'$.routineId')=? ORDER BY json_extract(data,'$.createdAt') DESC,rowid DESC LIMIT -1 OFFSET 20", (routine["id"],)).fetchall()
+            for (identity,) in old:
+                w.db.execute("DELETE FROM workspace_objects WHERE kind='routine_run' AND id=?", (identity,))
+        w.publish("routine_run", run)
+        return run
 
     def dispatch(self, routine, document, now):
         w = self.workspace
@@ -272,5 +384,5 @@ class WorkspaceRoutineEvents:
         with w.db:
             w.put("routine_event_state", state)
         event = {"type": "document.saved", "documentId": document["id"], "revision": document["revision"]}
-        operation = "event:" + hashlib.sha256((document["id"] + ":" + str(document["revision"])).encode()).hexdigest()[:40]
+        operation = self.document_operation(document)
         return self.routines.run(routine["id"], operation, now, scheduled=True, event=event, skip_reason=reason)

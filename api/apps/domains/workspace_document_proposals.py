@@ -10,7 +10,7 @@ class WorkspaceDocumentProposals:
 
     @staticmethod
     def summary(item):
-        return {key: value for key, value in item.items() if key not in {"body", "before", "fingerprint"}}
+        return {key: value for key, value in item.items() if key not in {"body", "before", "fingerprint", "resolveDigest"}}
 
     def list(self, conversation_id=None):
         if conversation_id:
@@ -76,32 +76,55 @@ class WorkspaceDocumentProposals:
 
     def resolve(self, params):
         w = self.workspace
+        with w.db:
+            if not w.db.in_transaction:
+                w.db.execute("BEGIN IMMEDIATE")
+            item, document, changed = self.resolve_locked(params)
+        if changed:
+            if document is not None:
+                self.documents.saved_events(document, proposal=item)
+            else:
+                w.publish("document_proposal", self.summary(item))
+        return self.summary(item)
+
+    def resolve_locked(self, params):
+        w = self.workspace
         item = w.get("document_proposal", params.get("id"))
         approved = params.get("approved")
         if type(approved) is not bool:
             raise ValueError("초안 저장 여부를 확인해주세요.")
-        if item["status"] != "pending":
-            if (item["status"] == "accepted") == approved:
-                return self.summary(item)
-            raise ValueError("이미 처리한 문서 초안입니다.")
+        resolution = {"approved": approved}
         if approved:
             as_new = params.get("saveAsNew", False)
+            changes = params.get("changes", {})
             if type(as_new) is not bool:
                 raise ValueError("새 문서로 저장할지 확인해주세요.")
-            conversation = w.get("conversation", item["conversationId"])
-            agent = w.get("agent", item["agentId"])
-            if conversation["archived"] or agent["id"] not in conversation["members"] or not agent["canCommunicate"]:
-                raise ValueError("현재 대화와 제안한 에이전트의 권한을 확인해주세요.")
-            changes = params.get("changes", {})
             if not isinstance(changes, dict) or set(changes) - {"title", "body"}:
                 raise ValueError("검토에서는 문서 이름과 본문만 수정할 수 있습니다.")
-            values = {"conversationId": item["conversationId"], "title": item["title"], "body": item["body"], **changes}
+            title = w.text(changes.get("title", item["title"]), "문서 이름", 200)
+            body = changes.get("body", item["body"])
+            if not isinstance(body, str) or len(body) > 200000:
+                raise ValueError("문서 본문은 최대 200,000자입니다.")
+            resolution.update(saveAsNew=as_new, title=title, body=body)
+        digest = hashlib.sha256(json.dumps(resolution, sort_keys=True, ensure_ascii=False, allow_nan=False).encode("utf-8")).hexdigest()
+        if item["status"] != "pending":
+            if (item["status"] == "accepted") == approved:
+                if item.get("resolveDigest") is not None and item["resolveDigest"] != digest:
+                    raise ValueError("처리한 문서 초안의 검토 내용이나 사본 저장 선택을 변경할 수 없습니다. 현재 결과는 유지합니다.")
+                return item, None, False
+            raise ValueError("이미 처리한 문서 초안입니다.")
+        item["resolveDigest"] = digest
+        if approved:
+            conversation = w.get("conversation", item["conversationId"])
+            agent = w.active_agent(item["agentId"])
+            if conversation["archived"] or agent["id"] not in conversation["members"] or not agent["canCommunicate"]:
+                raise ValueError("현재 대화와 제안한 에이전트의 권한을 확인해주세요.")
+            values = {"conversationId": item["conversationId"], "title": title, "body": body}
             if item.get("targetId") and not as_new:
                 values.update(id=item["targetId"], expectedRevision=item["expectedRevision"])
-            self.documents.save(values, proposal=item)
+            document = self.documents.save(values, proposal=item, defer_events=True)
         else:
+            document = None
             item.update(status="rejected", resolvedAt=time.time())
-            with w.db:
-                w.put("document_proposal", item)
-            w.publish("document_proposal", self.summary(item))
-        return self.summary(item)
+            w.put("document_proposal", item)
+        return item, document, True

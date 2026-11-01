@@ -208,7 +208,10 @@ class WorkspaceRoutines:
         run_id = routine["id"] + ":" + operation
         previous = next((item for item in w.all("routine_run") if item["id"] == run_id), None)
         if previous:
-            return previous
+            trigger = routine.get("trigger") or {}
+            prepared = previous.get("preparedForDispatch") is True and previous.get("preparedOwner") == self.events.dispatch_owner and previous.get("preparedRoutineRevision") == routine.get("updatedAt") and previous.get("status") == "interrupted" and previous.get("event") == event and previous.get("scheduled") is scheduled and previous.get("retryOf") == retry_of and isinstance(event, dict) and event.get("type") in {"document.saved", "webhook"} and trigger.get("type") == event["type"] and routine.get("enabled") is True and (event["type"] != "document.saved" or trigger.get("documentId") == event.get("documentId"))
+            if not prepared:
+                return previous
         if routine.get("trigger") and event is None:
             if routine["trigger"]["type"] == "webhook":
                 raise ValueError("웹훅은 이벤트를 수신해 실행합니다. 실패한 요청은 대화에서 명시적으로 다시 시도해주세요.")

@@ -21,17 +21,19 @@
   function parseJson(text){
     const source=text.replace(/^\uFEFF/,''),value=JSON.parse(source);
     if(!Array.isArray(value)||!value.length||value.length>200)throw new Error('JSON 표는 비어 있지 않은 행 배열이며 최대 200행입니다.');
-    const objectRows=value[0]!==null&&typeof value[0]==='object'&&!Array.isArray(value[0]),keys=objectRows?Object.keys(value[0]):null,width=keys?.length||value[0]?.length;
-    if(!Number.isInteger(width)||width<1||width>50||value.length*width>5000||keys?.some(key=>!key||key.length>200)||value.some(row=>objectRows?row===null||typeof row!=='object'||Array.isArray(row)||Object.keys(row).length!==width||keys.some(key=>!Object.hasOwn(row,key))||Object.values(row).some(cell=>cell!==null&&!['string','number','boolean'].includes(typeof cell)):!Array.isArray(row)||row.length!==width||row.some(cell=>cell!==null&&!['string','number','boolean'].includes(typeof cell))))throw new Error('JSON 표는 같은 열 수의 행 배열 또는 같은 키의 객체 배열을 지원합니다. 최대 50열·5,000셀이며 중첩 객체/배열은 지원하지 않습니다.');
+    const objectRows=value[0]!==null&&typeof value[0]==='object'&&!Array.isArray(value[0]);
+    if(objectRows&&value.some(row=>row===null||typeof row!=='object'||Array.isArray(row)))throw new Error('JSON 객체 행과 다른 종류의 행을 함께 표로 편집할 수 없습니다.');
+    const rowKeys=objectRows?value.map(row=>Object.keys(row)):null,keys=objectRows?[...new Set(rowKeys.flat())]:null,width=keys?.length??value[0]?.length;
+    if(!Number.isInteger(width)||width<(objectRows?0:1)||width>50||value.length*width>5000||keys?.some(key=>!key||key.length>200)||value.some(row=>objectRows?Object.values(row).some(cell=>cell!==null&&!['string','number','boolean'].includes(typeof cell)):!Array.isArray(row)||row.length!==width||row.some(cell=>cell!==null&&!['string','number','boolean'].includes(typeof cell))))throw new Error('JSON 표는 같은 열 수의 행 배열 또는 스칼라 값의 객체 배열을 지원합니다. 최대 50열·5,000셀이며 중첩 객체/배열은 지원하지 않습니다.');
     const tokens=source.match(/"(?:\\[\s\S]|[^"\\])*"|true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/g)||[];let index=0;
-    if(tokens.length!==value.length*width*(objectRows?2:1))throw new Error('중복 키가 있는 JSON 객체는 표로 편집할 수 없습니다.');
+    if(tokens.length!==(objectRows?rowKeys.reduce((sum,keys)=>sum+keys.length,0)*2:value.length*width))throw new Error('중복 키가 있는 JSON 객체는 표로 편집할 수 없습니다.');
     if(!objectRows)return {rows:value.map(row=>row.map(()=>tokens[index++])),keys:null};
-    const maps=value.map(()=>{const entries=new Map();for(let c=0;c<width;c++){const key=JSON.parse(tokens[index++]);if(entries.has(key))throw new Error('중복 JSON 키를 확인해주세요.');entries.set(key,tokens[index++]);}return entries;});
-    const ordered=[...maps[0].keys()];return {rows:maps.map(row=>ordered.map(key=>row.get(key))),keys:ordered};
+    const maps=value.map((row,r)=>{const entries=new Map();for(let c=0;c<rowKeys[r].length;c++){const key=JSON.parse(tokens[index++]);if(entries.has(key))throw new Error('중복 JSON 키를 확인해주세요.');entries.set(key,tokens[index++]);}return entries;});
+    const ordered=[...new Set(maps.flatMap(row=>[...row.keys()]))];return {rows:maps.map(row=>ordered.map(key=>row.has(key)?row.get(key):'')),keys:ordered};
   }
   function encodeJson(rows,eol,keys,rowStart=1,columnStart=1){
-    const values=rows.map((row,r)=>row.map((cell,c)=>{let value;try{value=JSON.parse(cell);}catch{throw new Error((r+rowStart)+'행 '+columnName(c+columnStart-1)+'열의 JSON 값을 확인해주세요. 문자열은 큰따옴표로 감싸세요.');}if(value!==null&&!['string','number','boolean'].includes(typeof value))throw new Error('JSON 셀에는 중첩 객체나 배열을 저장할 수 없습니다.');return cell.trim();}));
-    return '['+eol+values.map(row=>keys?'  {'+row.map((cell,c)=>JSON.stringify(keys[c])+': '+cell).join(', ')+'}':'  ['+row.join(', ')+']').join(','+eol)+eol+']'+eol;
+    const values=rows.map((row,r)=>row.map((cell,c)=>{if(keys&&!cell.trim())return '';let value;try{value=JSON.parse(cell);}catch{throw new Error((r+rowStart)+'행 '+columnName(c+columnStart-1)+'열의 JSON 값을 확인해주세요. 문자열은 큰따옴표로 감싸세요.');}if(value!==null&&!['string','number','boolean'].includes(typeof value))throw new Error('JSON 셀에는 중첩 객체나 배열을 저장할 수 없습니다.');return cell.trim();}));
+    return '['+eol+values.map(row=>keys?'  {'+row.flatMap((cell,c)=>cell===''?[]:[JSON.stringify(keys[c])+': '+cell]).join(', ')+'}':'  ['+row.join(', ')+']').join(','+eol)+eol+']'+eol;
   }
   window.WorkspaceTableEditor=({text,name,truncated,onExport,readOnlyReason='',exportLabel='편집본 사본 저장',fixedShape=false,rowStart=1,columnStart=1})=>{
     const json=/\.json$/i.test(name),emptyCell=json?'null':'';
@@ -47,7 +49,7 @@
     const toggle=button('텍스트 보기',()=>{textMode=!textMode;sync();}),save=button(exportLabel,exportCopy),reset=button('처음 내용으로',()=>{if((touched||keyInput.value)&&!confirm('현재 표를 처음 내용으로 되돌릴까요?'))return;read();});
     toolbar.append(addRow,addColumn,removeRow,removeColumn,toggle,reset,save);wrap.append(table);
     root.append(node('p','field-help',readOnlyReason?'읽기 전용 표입니다. 문자열은 큰따옴표로 구분하며 원본 파일은 바꾸지 않습니다.':'셀을 편집하고 사본으로 저장합니다. 원본 파일은 바꾸지 않으며 수식은 계산하지 않습니다.'),separatorLabel,bomLabel,keyLabel,toolbar,status,error,wrap,raw);
-    if(json){separatorLabel.hidden=bomLabel.hidden=true;bom.checked=false;if(!readOnlyReason)root.prepend(node('p','field-help','JSON 리터럴로 편집합니다. 문자열은 "문자열", 숫자는 123, 참/거짓은 true/false, 빈 값은 null로 입력하세요. 숫자를 계산하거나 문자열로 바꾸지 않고 리터럴 원문을 저장합니다.'));}
+    if(json){separatorLabel.hidden=bomLabel.hidden=true;bom.checked=false;if(!readOnlyReason)root.prepend(node('p','field-help','JSON 리터럴로 편집합니다. 문자열은 "문자열", 숫자는 123, 참/거짓은 true/false로 입력하세요. 객체 표의 빈 칸은 키 없음이며 null이나 빈 문자열 ""와 다릅니다. 셀을 비우면 해당 행의 키를 제외합니다. 배열 표의 빈 값은 null로 입력하세요. 숫자는 계산하지 않고 리터럴 원문을 저장합니다.'));}
     function change(){modified=touched=true;chars=rows.reduce((sum,row)=>sum+row.reduce((n,cell)=>n+cell.length,0),0);}
     bom.onchange=()=>{if(!truncated&&rows){modified=true;sync();}};
     function serialized(){return json?encodeJson(rows,eol,keys,rowStart,columnStart):(bom.checked?'\uFEFF':'')+encode(rows,delimiter,eol);}
@@ -65,8 +67,9 @@
       selected=null;lastDisabled=null;table.replaceChildren();if(!rows){sync();return;}
       const caption=node('caption','','표 편집 · '+name),head=node('thead'),header=node('tr');header.append(node('th','','행'));
       for(let c=0;c<rows[0].length;c++){const th=node('th','',keys?keys[c]:columnName(c+columnStart-1));th.scope='col';header.append(th);}head.append(header);const body=node('tbody');
-      rows.forEach((row,r)=>{const tr=node('tr'),th=node('th','',String(r+rowStart));th.scope='row';tr.append(th);row.forEach((value,c)=>{const td=node('td'),input=node('textarea');input.rows=1;input.maxLength=10000;input.value=value;input.dataset.row=String(r);input.dataset.column=String(c);input.setAttribute('aria-label',(r+rowStart)+'행 '+(keys?keys[c]:columnName(c+columnStart-1))+'열');input.onfocus=()=>{selected=[r,c];sync();};input.oninput=()=>{const next=chars-row[c].length+input.value.length;if(next>200000){input.value=row[c];error.textContent='표 내용은 최대 200,000자입니다.';return;}row[c]=input.value;change();error.textContent='';sync();};td.append(input);tr.append(td);});body.append(tr);});
-      table.append(caption,head,body);sync();if(focus)table.querySelector('textarea[data-row="'+focus[0]+'"][data-column="'+focus[1]+'"]').focus();
+      rows.forEach((row,r)=>{const tr=node('tr'),th=node('th','',String(r+rowStart));th.scope='row';tr.append(th);row.forEach((value,c)=>{const td=node('td'),input=node('textarea');input.rows=1;input.maxLength=10000;input.value=value;if(keys)input.placeholder='키 없음';input.dataset.row=String(r);input.dataset.column=String(c);input.setAttribute('aria-label',(r+rowStart)+'행 '+(keys?keys[c]:columnName(c+columnStart-1))+'열');input.onfocus=()=>{selected=[r,c];sync();};input.oninput=()=>{const next=chars-row[c].length+input.value.length;if(next>200000){input.value=row[c];error.textContent='표 내용은 최대 200,000자입니다.';return;}row[c]=input.value;change();error.textContent='';sync();};td.append(input);tr.append(td);});body.append(tr);});
+      if(keys&&!keys.length)for(const [r,tr]of [...body.rows].entries()){const heading=tr.querySelector('th');heading.tabIndex=0;heading.setAttribute('aria-label',(r+rowStart)+'행 선택');heading.onfocus=()=>{selected=[r,0];sync();};heading.onclick=()=>heading.focus();}
+      table.append(caption,head,body);sync();if(focus)(table.querySelector('textarea[data-row="'+focus[0]+'"][data-column="'+focus[1]+'"]')||body.rows[focus[0]]?.querySelector('th'))?.focus();
     }
     function read(){error.textContent='';modified=touched=false;selected=null;keys=null;keyInput.value='';try{if(json){const parsed=parseJson(text);rows=parsed.rows;keys=parsed.keys;}else rows=parse(text,delimiter);change();modified=touched=false;}catch(reason){rows=null;error.textContent=reason.message;}render();}
     separator.onchange=()=>{if(touched&&!confirm('구분 기호를 바꾸면 현재 표를 처음 내용에서 다시 만듭니다. 계속할까요?')){separator.value=delimiter;return;}delimiter=separator.value;read();};

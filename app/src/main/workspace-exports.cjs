@@ -37,10 +37,12 @@ async function exportTable({attachments,showSaveDialog,writeFile},params){
   if(json){
     let rows;try{rows=JSON.parse(params.text);}catch{throw new Error('저장할 JSON 문법을 확인해주세요.');}
     if(!Array.isArray(rows)||!rows.length||rows.length>200)throw new Error('JSON 표는 비어 있지 않은 행 배열이며 최대 200행입니다.');
-    const objectRows=rows[0]!==null&&typeof rows[0]==='object'&&!Array.isArray(rows[0]),keys=objectRows?Object.keys(rows[0]):null,width=keys?.length||rows[0]?.length;
-    if(!Number.isInteger(width)||width<1||width>50||rows.length*width>5000||keys?.some(key=>!key||key.length>200)||rows.some(row=>objectRows?row===null||typeof row!=='object'||Array.isArray(row)||Object.keys(row).length!==width||keys.some(key=>!Object.hasOwn(row,key))||Object.values(row).some(cell=>cell!==null&&!['string','number','boolean'].includes(typeof cell)):!Array.isArray(row)||row.length!==width||row.some(cell=>cell!==null&&!['string','number','boolean'].includes(typeof cell))))throw new Error('JSON 표의 행·열·셀 형식을 확인해주세요. 같은 키/열 수와 스칼라 셀만 지원합니다.');
+    const objectRows=rows[0]!==null&&typeof rows[0]==='object'&&!Array.isArray(rows[0]);
+    if(objectRows&&rows.some(row=>row===null||typeof row!=='object'||Array.isArray(row)))throw new Error('객체 행과 다른 종류의 행을 함께 저장할 수 없습니다.');
+    const rowKeys=objectRows?rows.map(row=>Object.keys(row)):null,keys=objectRows?[...new Set(rowKeys.flat())]:null,width=keys?.length??rows[0]?.length;
+    if(!Number.isInteger(width)||width<(objectRows?0:1)||width>50||rows.length*width>5000||keys?.some(key=>!key||key.length>200)||rows.some(row=>objectRows?Object.values(row).some(cell=>cell!==null&&!['string','number','boolean'].includes(typeof cell)):!Array.isArray(row)||row.length!==width||row.some(cell=>cell!==null&&!['string','number','boolean'].includes(typeof cell))))throw new Error('JSON 표의 행·열·셀 형식을 확인해주세요. 행 배열은 같은 열 수, 객체 배열은 스칼라 셀만 지원합니다.');
     const tokens=params.text.match(/"(?:\\[\s\S]|[^"\\])*"|true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/g)||[];
-    if(tokens.length!==rows.length*width*(objectRows?2:1))throw new Error('중복 JSON 키를 저장할 수 없습니다.');
+    if(tokens.length!==(objectRows?rowKeys.reduce((sum,keys)=>sum+keys.length,0)*2:rows.length*width))throw new Error('중복 JSON 키를 저장할 수 없습니다.');
   }
   const extension=json?'json':params.separator==='\t'?'tsv':'csv',name=path.parse(path.basename(source.name)).name.replace(/[<>:"/\\|?*\x00-\x1f]/g,'_').slice(0,100)||'table';
   const result=await showSaveDialog({title:'편집한 표 사본 저장',defaultPath:name+'-편집본.'+extension,filters:[{name:'표 파일',extensions:[extension]}]});

@@ -159,6 +159,13 @@ class WorkspaceDocuments:
 
     def save(self, params, *, proposal=None, legacy_source=None, defer_events=False):
         w = self.workspace
+        if not defer_events:
+            with w.db:
+                if not w.db.in_transaction:
+                    w.db.execute("BEGIN IMMEDIATE")
+                item = self.save(params, proposal=proposal, legacy_source=legacy_source, defer_events=True)
+            self.saved_events(item, proposal=proposal)
+            return item
         if defer_events and not w.db.in_transaction:
             raise ValueError("문서 저장 트랜잭션이 필요합니다.")
         if set(params) - {"id", "conversationId", "title", "body", "expectedRevision"}:
@@ -174,7 +181,7 @@ class WorkspaceDocuments:
                 raise ValueError("문서가 다른 곳에서 변경됐습니다. 최신 버전을 확인하고 다시 저장해주세요.")
         elif "expectedRevision" in params:
             raise ValueError("새 문서에는 기존 버전을 지정하지 마세요.")
-        elif sum(item["conversationId"] == conversation["id"] for item in w.all("document")) >= 100:
+        elif w.db.execute("SELECT COUNT(*) FROM workspace_objects WHERE kind='document' AND json_extract(data,'$.conversationId')=?", (conversation["id"],)).fetchone()[0] >= 100:
             raise ValueError("대화마다 문서는 최대 100개입니다.")
         body = params.get("body", (existing or {}).get("body", ""))
         if not isinstance(body, str) or len(body) > 200000:
@@ -186,6 +193,8 @@ class WorkspaceDocuments:
         revision_id = item["id"] + ":" + str(item["revision"])
         if legacy_source is not None:
             item["legacySource"] = legacy_source
+        if not existing and w.db.execute("SELECT 1 FROM workspace_objects WHERE kind='document' AND id=?", (item["id"],)).fetchone():
+            raise ValueError("새 문서 ID가 이미 사용 중입니다. 기존 문서는 유지합니다.")
         with nullcontext() if defer_events else w.db:
             w.put("document", item)
             w.put("document_revision", {**item, "id": revision_id, "documentId": item["id"]})
@@ -195,28 +204,27 @@ class WorkspaceDocuments:
             if proposal is not None:
                 proposal.update(status="accepted", resultId=item["id"], resolvedAt=now, appliedRevision=item["revision"])
                 w.put("document_proposal", proposal)
-        if not defer_events:
-            w.publish("document", {key: value for key, value in item.items() if key != "body"})
-        if proposal is not None:
-            w.publish("document_proposal", self.proposals.summary(proposal))
-        if not defer_events:
-            w.routines.events.document_saved(item)
+            w.routines.events.prepare_document(item)
         return item
 
-    def saved_events(self, item):
+    def saved_events(self, item, *, proposal=None):
         w = self.workspace
         w.publish("document", {key: value for key, value in item.items() if key != "body"})
+        if proposal is not None:
+            w.publish("document_proposal", self.proposals.summary(proposal))
         w.routines.events.document_saved(item)
 
     def delete(self, identity, expected_revision):
         w = self.workspace
-        item = w.get("document", identity)
-        if w.get("conversation", item["conversationId"])["archived"]:
-            raise ValueError("보관된 대화의 문서는 삭제할 수 없습니다.")
-        if type(expected_revision) is not int or expected_revision != item["revision"]:
-            raise ValueError("문서가 변경됐습니다. 최신 버전을 확인한 뒤 삭제해주세요.")
         paused = []
         with w.db:
+            if not w.db.in_transaction:
+                w.db.execute("BEGIN IMMEDIATE")
+            item = w.get("document", identity)
+            if w.get("conversation", item["conversationId"])["archived"]:
+                raise ValueError("보관된 대화의 문서는 삭제할 수 없습니다.")
+            if type(expected_revision) is not int or expected_revision != item["revision"]:
+                raise ValueError("문서가 변경됐습니다. 최신 버전을 확인한 뒤 삭제해주세요.")
             w.db.execute("DELETE FROM workspace_objects WHERE kind='document' AND id=?", (identity,))
             w.db.execute("DELETE FROM workspace_objects WHERE kind='document_pin' AND id=?", (identity,))
             w.db.execute("DELETE FROM workspace_objects WHERE kind='document_revision' AND id LIKE ?", (identity + ":%",))
