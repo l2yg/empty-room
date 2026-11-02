@@ -15,7 +15,7 @@ class Element{
 
 async function fixture(){
   const revision='a'.repeat(64),calls=[],microtasks=[];
-  const page={revision,offset:0,nextOffset:null,totalFields:1,fields:[{index:0,text:'원문',editable:true,styleEditable:true,style:{bold:null,italic:null},runFirstIndex:0,runTextCount:1,paragraphStyleEditable:true,paragraphStyle:{alignment:null},paragraphFirstIndex:0,paragraphTextCount:1}]};
+  const page={revision,offset:0,nextOffset:null,totalFields:1,fields:[{index:0,text:'원문',editable:true,styleEditable:true,style:{bold:null,italic:null},runFirstIndex:0,runTextCount:1,paragraphStyleEditable:true,paragraphStyle:{alignment:null},paragraphFirstIndex:0,paragraphTextCount:1,paragraphSpacingEditable:true,lineSpacingEditable:true,paragraphSpacing:{spaceBefore:null,spaceAfter:6,lineSpacing:null,attributes:{after:'120'}},paragraphIndentationEditable:true,paragraphIndentation:{indentLeft:null,indentRight:null,indentStart:null,indentEnd:null,indentFirstLine:null,indentHanging:null,attributes:{}}}]};
   let stored=null,reviewError=null,changedDuringReview=false,options;
   const context={document:{createElement:tag=>new Element(tag)},confirm:()=>true,crypto:{randomUUID:()=> '1'.repeat(32)},queueMicrotask:fn=>microtasks.push(fn),window:{room:{request:async(method,params)=>{
     calls.push({method,params:structuredClone(params)});
@@ -30,7 +30,7 @@ async function fixture(){
   vm.runInNewContext(fs.readFileSync(path.join(__dirname,'../app/src/renderer/workspace-office-editor.js'),'utf8'),context);
   const editor=context.window.WorkspaceOfficeEditor({id:'attachment'});await microtasks.shift()();
   const button=text=>editor.element.querySelectorAll('button').find(element=>element.textContent===text);
-  return {editor,calls,page,button,snapshot:()=>JSON.parse(JSON.stringify(options.snapshot())),setStored:edits=>{stored={baseRevision:revision,draftRevision:1,offset:0,unsaved:true,edits};},failReview:()=>{reviewError=new Error('다른 페이지의 서식 충돌');},changeDuringReview:()=>{changedDuringReview=true;}};
+  return {editor,calls,page,button,select:(title,index=0)=>editor.element.querySelectorAll('label').find(element=>element.textContent===title).querySelectorAll('select')[index],snapshot:()=>JSON.parse(JSON.stringify(options.snapshot())),setStored:edits=>{stored={baseRevision:revision,draftRevision:1,offset:0,unsaved:true,edits};},failReview:()=>{reviewError=new Error('다른 페이지의 서식 충돌');},changeDuringReview:()=>{changedDuringReview=true;}};
 }
 
 test('style-only changes survive typing and returning text to the original',async()=>{
@@ -89,7 +89,7 @@ test('font controls preserve names while typing text and distinguish inheritance
 });
 
 test('paragraph alignment persists through typing and distinguishes inheritance from original',async()=>{
-  const f=await fixture(),alignment=f.editor.element.querySelectorAll('select')[6],text=f.editor.element.querySelectorAll('textarea')[0];
+  const f=await fixture(),alignment=f.select('문단 정렬'),text=f.editor.element.querySelectorAll('textarea')[0];
   alignment.value='center';alignment.onchange();assert.equal(f.snapshot().edits[0].alignment,'center');
   text.value='수정';text.oninput();assert.equal(f.snapshot().edits[0].alignment,'center');
   text.value='원문';text.oninput();alignment.value='inherit';alignment.onchange();assert.equal(f.snapshot().edits[0].alignment,null);
@@ -109,4 +109,68 @@ test('empty drafts restore without sending an invalid empty review request',asyn
   await f.button('보관 초안 불러오기').onclick();
   assert.equal(f.calls.some(call=>call.method.endsWith('.review')),false);
   assert.equal(f.editor.element.querySelectorAll('textarea')[0].value,'원문');assert.equal(f.editor.dirty(),false);
+});
+
+test('paragraph spacing distinguishes zero inheritance and original while preserving text edits',async()=>{
+  const f=await fixture(),mode=f.select('문단 앞 간격'),amount=f.editor.element.querySelectorAll('input').filter(element=>element.type==='number')[1],text=f.editor.element.querySelectorAll('textarea')[0];
+  assert.equal(amount.disabled,true);mode.value='custom';mode.onchange();assert.equal(amount.disabled,false);assert.equal(f.snapshot().edits[0].spaceBefore,0);
+  amount.value='12.35';amount.onchange();assert.equal(f.snapshot().edits[0].spaceBefore,12.35);
+  amount.value='0.01';amount.onchange();assert.equal(amount.value,'12.35');assert.equal(f.snapshot().edits[0].spaceBefore,12.35);
+  text.value='수정';text.oninput();assert.equal(f.snapshot().edits[0].spaceBefore,12.35);
+  mode.value='inherit';mode.onchange();assert.equal(f.snapshot().edits[0].spaceBefore,null);assert.equal(amount.disabled,true);
+  mode.value='original';mode.onchange();assert.equal(Object.hasOwn(f.snapshot().edits[0],'spaceBefore'),false);assert.equal(f.snapshot().edits[0].text,'수정');
+});
+
+test('line spacing converts displayed units and preserves inheritance and text edits',async()=>{
+  const f=await fixture(),mode=f.select('줄간격'),rule=f.select('줄간격',1),amount=f.editor.element.querySelectorAll('input').filter(element=>element.type==='number')[3],text=f.editor.element.querySelectorAll('textarea')[0];
+  mode.value='custom';mode.onchange();assert.equal(amount.disabled,false);assert.deepEqual(f.snapshot().edits[0].lineSpacing,{rule:'auto',value:240});
+  amount.value='1.15';amount.onchange();assert.deepEqual(f.snapshot().edits[0].lineSpacing,{rule:'auto',value:276});
+  amount.value='1.001';amount.onchange();assert.equal(f.snapshot(),null);assert.equal(amount.value,'1.001');assert.equal(f.editor.dirty(),true);
+  rule.value='exact';rule.onchange();assert.equal(amount.value,'12');assert.deepEqual(f.snapshot().edits[0].lineSpacing,{rule:'exact',value:240});
+  amount.value='12.25';amount.onchange();assert.deepEqual(f.snapshot().edits[0].lineSpacing,{rule:'exact',value:245});
+  text.value='수정';text.oninput();assert.equal(f.snapshot().edits[0].lineSpacing.value,245);
+  mode.value='inherit';mode.onchange();assert.equal(f.snapshot().edits[0].lineSpacing,null);assert.equal(amount.disabled,true);assert.equal(rule.disabled,true);
+  mode.value='original';mode.onchange();assert.equal(Object.hasOwn(f.snapshot().edits[0],'lineSpacing'),false);assert.equal(f.snapshot().edits[0].text,'수정');
+});
+
+test('invalid line spacing blocks save draft restore and paging until corrected or explicitly discarded',async()=>{
+  const f=await fixture(),mode=f.select('줄간격'),amount=f.editor.element.querySelectorAll('input').filter(element=>element.type==='number')[3];
+  mode.value='custom';mode.onchange();amount.value='1.001';amount.oninput();const before=f.calls.length;
+  for(const title of ['DOCX 편집 사본 저장','초안 보관','보관 초안 불러오기','다음 50구간']){
+    assert.equal(f.button(title).disabled,true);await f.button(title).onclick();
+  }
+  assert.equal(f.calls.length,before);assert.equal(f.snapshot(),null);assert.equal(amount.value,'1.001');
+  amount.value='1.5';amount.oninput();assert.deepEqual(f.snapshot().edits[0].lineSpacing,{rule:'auto',value:360});assert.equal(f.button('DOCX 편집 사본 저장').disabled,false);
+  amount.value='';amount.oninput();assert.equal(f.snapshot(),null);mode.value='original';mode.onchange();assert.equal(f.editor.dirty(),false);
+});
+
+test('indentation controls retain signed points explicit zero inheritance and text',async()=>{
+  const f=await fixture(),mode=f.select('왼쪽 들여쓰기'),amount=f.editor.element.querySelectorAll('input').filter(element=>element.type==='number')[4],text=f.editor.element.querySelectorAll('textarea')[0];
+  mode.value='custom';mode.onchange();assert.equal(f.snapshot().edits[0].indentLeft,0);
+  amount.value='-12.35';amount.onchange();assert.equal(f.snapshot().edits[0].indentLeft,-12.35);
+  amount.value='0.01';amount.onchange();assert.equal(amount.value,'-12.35');assert.equal(f.snapshot().edits[0].indentLeft,-12.35);
+  text.value='수정';text.oninput();assert.equal(f.snapshot().edits[0].indentLeft,-12.35);
+  mode.value='inherit';mode.onchange();assert.equal(f.snapshot().edits[0].indentLeft,null);assert.equal(amount.disabled,true);
+  mode.value='original';mode.onchange();assert.equal(Object.hasOwn(f.snapshot().edits[0],'indentLeft'),false);assert.equal(f.snapshot().edits[0].text,'수정');
+});
+
+test('highlight keeps explicit none distinct from inheritance original and text edits',async()=>{
+  const f=await fixture(),highlight=f.editor.element.querySelectorAll('select')[6],text=f.editor.element.querySelectorAll('textarea')[0];
+  highlight.value='none';highlight.onchange();assert.equal(f.snapshot().edits[0].highlight,'none');assert.equal(f.editor.dirty(),true);
+  text.value='수정';text.oninput();assert.equal(f.snapshot().edits[0].highlight,'none');highlight.value='yellow';highlight.onchange();assert.equal(f.snapshot().edits[0].highlight,'yellow');
+  highlight.value='inherit';highlight.onchange();assert.equal(f.snapshot().edits[0].highlight,null);highlight.value='original';highlight.onchange();assert.equal(Object.hasOwn(f.snapshot().edits[0],'highlight'),false);assert.equal(f.snapshot().edits[0].text,'수정');
+});
+
+test('strike controls switch mutually exclusive direct settings and restore both original flags',async()=>{
+  const f=await fixture(),single=f.select('단일 취소선'),double=f.select('이중 취소선');
+  single.value='true';single.onchange();assert.equal(f.snapshot().edits[0].strike,true);assert.equal(f.snapshot().edits[0].doubleStrike,null);assert.equal(double.value,'inherit');
+  double.value='false';double.onchange();assert.equal(f.snapshot().edits[0].doubleStrike,false);assert.equal(f.snapshot().edits[0].strike,null);assert.equal(single.value,'inherit');
+  double.value='original';double.onchange();assert.equal(f.snapshot(),null);assert.equal(single.value,'original');assert.equal(f.editor.dirty(),false);
+});
+
+test('baseline is distinct from inherited position and survives text edits',async()=>{
+  const f=await fixture(),position=f.select('첨자 위치'),text=f.editor.element.querySelectorAll('textarea')[0];
+  position.value='baseline';position.onchange();assert.equal(f.snapshot().edits[0].verticalAlignment,'baseline');text.value='수정';text.oninput();
+  position.value='superscript';position.onchange();assert.equal(f.snapshot().edits[0].verticalAlignment,'superscript');position.value='inherit';position.onchange();assert.equal(f.snapshot().edits[0].verticalAlignment,null);
+  position.value='original';position.onchange();assert.equal(Object.hasOwn(f.snapshot().edits[0],'verticalAlignment'),false);assert.equal(f.snapshot().edits[0].text,'수정');
 });

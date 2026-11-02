@@ -4,6 +4,7 @@ import json
 import math
 import time
 import uuid
+from contextlib import nullcontext
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from apps.domains.workspace_routine_events import WorkspaceRoutineEvents, event_trigger
@@ -145,7 +146,7 @@ class WorkspaceRoutines:
         if cursor is not None and (not isinstance(cursor, dict) or set(cursor) != {"id", "at", "row"} or not isinstance(cursor["id"], str) or not 1 <= len(cursor["id"]) <= 320 or type(cursor["at"]) not in {int, float} or not math.isfinite(cursor["at"]) or cursor["at"] < 0 or type(cursor["row"]) is not int or not 0 < cursor["row"] <= 2**63 - 1):
             raise ValueError("실행 이력의 조회 위치를 확인해주세요.")
         w = self.workspace
-        with w.db:
+        with nullcontext() if w.db.in_transaction else w.db:
             if not w.db.in_transaction:
                 w.db.execute("BEGIN")
             routine = w.get("routine", params.get("id"))

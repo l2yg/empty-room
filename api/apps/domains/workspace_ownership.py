@@ -66,8 +66,11 @@ class WorkspaceOwnership:
             rows.close()
 
     def check_legacy(self, root, plan, run_id=None):
-        assigned = {self.physical_path(root, value) for worker in plan["workers"] for value in worker.get("ownedFiles", [])}
-        identities = {identity for worker in plan["workers"] for value in worker.get("ownedFiles", []) if (identity := file_identity(root, value)) is not None}
+        resolved_root = str(Path(root).resolve())
+        requested = tuple(tuple(worker.get("ownedFiles", [])) for worker in plan["workers"])
+        states = {value: (self.physical_path(root, value), file_identity(root, value)) for files in requested for value in files}
+        assigned = {location for location, _ in states.values()}
+        identities = {identity for _, identity in states.values() if identity is not None}
         if not assigned:
             return
         for item in self.workspace.all("file_owner"):
@@ -81,6 +84,11 @@ class WorkspaceOwnership:
             existing_ids = {identity for worker in other.get("workers", []) for value in worker.get("ownedFiles", []) if (identity := file_identity(other["projectRoot"], value)) is not None}
             if assigned & existing or identities & existing_ids:
                 raise ValueError("다른 CLI 실행이 소유한 파일입니다. 해당 실행을 먼저 완료하거나 중단해주세요.")
+        if str(Path(root).resolve()) != resolved_root or tuple(tuple(worker.get("ownedFiles", [])) for worker in plan["workers"]) != requested:
+            raise ValueError("CLI 배정 확인 중 프로젝트 경로나 소유 파일 계획이 변경됐습니다. 다시 배정해주세요.")
+        for value, state in states.items():
+            if (self.physical_path(root, value), file_identity(root, value)) != state:
+                raise ValueError("CLI 배정 확인 중 파일 경로나 실제 파일이 변경됐습니다. 다시 배정해주세요.")
 
     def active_message(self, conversation, agent, identity):
         w = self.workspace

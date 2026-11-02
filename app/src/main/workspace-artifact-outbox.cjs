@@ -18,7 +18,7 @@ class WorkspaceArtifactOutbox {
     if(typeof attachment?.path!=='string'||!path.isAbsolute(attachment.path))throw new Error('등록 파일 경로를 확인할 수 없습니다.');
     const before=await fs.promises.lstat(attachment.path);
     if(!before.isFile()||before.isSymbolicLink()||before.size>64*1024*1024||before.size>budget.remaining||before.size!==attachment.size)throw new Error('파일 해시의 크기/수집 한도 또는 등록 크기를 확인해주세요.');
-    const handle=await fs.promises.open(attachment.path,'r');
+    const handle=await fs.promises.open(attachment.path,'r');let fingerprint;
     try{
       const opened=await handle.stat();
       if(opened.dev!==before.dev||opened.ino!==before.ino||opened.size!==before.size||opened.mtimeMs!==before.mtimeMs||opened.ctimeMs!==before.ctimeMs)throw new Error('파일 해시를 준비하는 동안 원본이 교체됐습니다.');
@@ -32,8 +32,13 @@ class WorkspaceArtifactOutbox {
       }
       const after=await handle.stat();
       if(size!==opened.size||after.size!==opened.size||after.mtimeMs!==opened.mtimeMs||after.ctimeMs!==opened.ctimeMs)throw new Error('해시를 읽는 동안 파일이 변경됐습니다.');
-      return {sha256:hash.digest('hex'),size};
+      fingerprint={sha256:hash.digest('hex'),size};
     }finally{await handle.close();}
+    if(performance.now()>budget.deadline)throw new Error('파일 해시 수집의 대기 한도를 넘었습니다.');
+    const current=await fs.promises.lstat(attachment.path);
+    if(performance.now()>budget.deadline)throw new Error('파일 해시 수집의 대기 한도를 넘었습니다.');
+    if(!current.isFile()||current.isSymbolicLink()||['dev','ino','size','mtimeMs','ctimeMs'].some(key=>current[key]!==before[key]))throw new Error('해시 수집을 마치는 동안 원본 파일 경로가 변경됐습니다.');
+    return fingerprint;
   }
   async verify(file,fingerprint,allowUnverified=false){
     if(fingerprint===undefined||fingerprint?.unverified===true&&!Object.hasOwn(fingerprint,'sha256')){if(allowUnverified)return;throw new Error('캡처 당시 해시가 없어 최초 파일과 대조할 수 없습니다.');}

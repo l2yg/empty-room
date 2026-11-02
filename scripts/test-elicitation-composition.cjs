@@ -58,7 +58,7 @@ test('root composition resolves object references and rejects nonobject branches
   for(const source of [{oneOf:[{type:'string'}]},{type:'array',oneOf:[branch]},{oneOf:[branch],maxProperties:0},{oneOf:[branch],properties:{name:{type:'string'}}}])assert.throws(()=>normalize(source));
 });
 test('unsupported siblings malformed variants and expansion limits fail closed',()=>{
-  for(const source of [{anyOf:[]},{anyOf:{}},{oneOf:[1]},{oneOf:[{type:'unknown'}]},{anyOf:[{type:'string'}],oneOf:[{type:'string'}]},{type:'string',unsupported:true,anyOf:[{type:'string'}]},{oneOf:Array.from({length:11},()=>({type:'string'}))}])assert.throws(()=>form(source));
+  for(const source of [{anyOf:[]},{anyOf:{}},{oneOf:[1]},{oneOf:[{type:'unknown'}]},{anyOf:[{type:'string'}],oneOf:[]},{type:'string',unsupported:true,anyOf:[{type:'string'}]},{oneOf:Array.from({length:11},()=>({type:'string'}))}])assert.throws(()=>form(source));
   assert.throws(()=>form({anyOf:[{type:'string'}]},{},'form'));
   assert.throws(()=>form({oneOf:[{$ref:'#/$defs/cycle'}]},{$defs:{cycle:{$ref:'#/$defs/cycle'}}}));
 });

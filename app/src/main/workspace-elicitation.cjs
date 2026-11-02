@@ -133,10 +133,9 @@ function normalizeFields(schema,extended,depth=0,budget={remaining:100}){
     if(extended&&operations.length>1){
       if(--budget.remaining<0||!keyName(key))fail();
       let base=Object.fromEntries(Object.entries(source).filter(([name])=>!operations.includes(name)));
-      if(!Object.hasOwn(base,'type')){
-        if(Object.keys(base).some(name=>!['title','description','default'].includes(name)))fail();
+      if(!Object.hasOwn(base,'type')&&Object.keys(base).every(name=>['title','description','default'].includes(name))){
         const input=Array.isArray(source.allOf)?source.allOf.find(variant=>object(variant)&&Object.hasOwn(variant,'type')):null;
-        if(!input)fail();base={...input,...base};
+        if(input)base={...input,...base};
       }
       if(base.type==='object'&&!object(base.properties)&&!object(base.patternProperties)&&base.additionalProperties!==true&&!object(base.additionalProperties))fail();
       const common=normalizeFields({type:'object',properties:{[key]:base},required:[key]},true,depth+1,budget)[0];

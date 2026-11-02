@@ -4,12 +4,17 @@
     const root=node('section'),help=node('p','본문·각주·미주·머리말·꼬리말·댓글의 기존 텍스트를 수정합니다. 노트/댓글 ID는 내부 연결 번호이며 댓글 작성자·시각은 유지합니다. 머리말/꼬리말 수정은 같은 파트를 공유·상속한 구역에도 반영되며, 표시한 구역은 명시적 연결만 포함합니다. 줄바꿈·탭과 직접 지정한 굵기·기울임·글자 크기·밑줄·글자 색·글꼴·문단 정렬을 편집해 사본으로 저장합니다. 항목/문단 추가와 다른 서식 변경은 지원하지 않습니다.'),tools=node('div'),rows=node('div'),status=node('p','문서 편집을 불러오는 중…'),error=node('p');
     root.className='document-editor';tools.className='detail-actions';help.className=status.className='field-help';status.setAttribute('role','status');error.className='form-error';error.setAttribute('role','alert');
     let revision=null,page=null,pending=false,closed=false,savedKey=null,draftRevision=0,storedDraft=null,saveAttempt=null,draftReady=false,reviewState=null,autosave=null,autoReady=false,autoStamp=null;
-    const edits=new Map(),inputs=[];
+    const edits=new Map(),inputs=[],invalidInputs=new Set();
     const key=()=>JSON.stringify([...edits.values()].sort((first,last)=>first.index-last.index));
-    const dirty=()=>edits.size>0&&key()!==savedKey;
+    const dirty=()=>invalidInputs.size>0||edits.size>0&&key()!==savedKey;
     const underlineOptions=[['none','없음'],['single','한 줄'],['words','단어만'],['double','두 줄'],['thick','굵은 줄'],['dotted','점선'],['dottedHeavy','굵은 점선'],['dash','파선'],['dashedHeavy','굵은 파선'],['dashLong','긴 파선'],['dashLongHeavy','굵은 긴 파선'],['dotDash','일점 쇄선'],['dashDotHeavy','굵은 일점 쇄선'],['dotDotDash','이점 쇄선'],['dashDotDotHeavy','굵은 이점 쇄선'],['wave','물결'],['wavyHeavy','굵은 물결'],['wavyDouble','두 줄 물결']];
     const alignmentOptions=[['left','왼쪽'],['start','시작 방향 (Office 2010+)'],['center','가운데'],['right','오른쪽'],['end','끝 방향 (Office 2010+)'],['both','양쪽'],['distribute','균등 배분'],['numTab','목록 탭'],['mediumKashida','중간 카시다'],['highKashida','긴 카시다'],['lowKashida','짧은 카시다'],['thaiDistribute','태국어 배분']];
-    const styleSummary=edit=>['bold','italic','fontSize','underline','color','fontFamily','alignment'].filter(name=>Object.hasOwn(edit||{},name)).map(name=>({bold:'굵기',italic:'기울임',fontSize:'글자 크기',underline:'밑줄',color:'글자 색',fontFamily:'글꼴',alignment:'문단 정렬'}[name])+': '+(edit[name]===null?'상속':name==='alignment'?alignmentOptions.find(([value])=>value===edit[name])?.[1]??edit[name]:name==='fontFamily'?edit[name]:name==='fontSize'?edit[name]+'pt':name==='color'?edit[name]==='auto'?'자동':'#'+edit[name]:name==='underline'?underlineOptions.find(([value])=>value===edit[name])?.[1]??edit[name]:edit[name]?'켬':'끔')).join(' · ')||'서식 원본 유지';
+    const lineSummary=value=>value===null?'상속':value.rule==='auto'?'자동 '+value.value/240+'배':value.rule==='exact'?'고정 '+value.value/20+'pt':value.rule==='atLeast'?'최소 '+value.value/20+'pt':'규칙 상속 · 원본 값 '+value.value;
+    const indentOptions=[['indentLeft','왼쪽 들여쓰기'],['indentRight','오른쪽 들여쓰기'],['indentStart','시작 방향 들여쓰기 (Office 2010+)'],['indentEnd','끝 방향 들여쓰기 (Office 2010+)'],['indentFirstLine','첫 줄 들여쓰기'],['indentHanging','내어쓰기']];
+    const highlightOptions=[['none','강조 없음'],['yellow','노랑'],['green','초록'],['cyan','청록'],['magenta','자홍'],['blue','파랑'],['red','빨강'],['white','흰색'],['black','검정'],['darkBlue','진한 파랑'],['darkCyan','진한 청록'],['darkGreen','진한 초록'],['darkMagenta','진한 자홍'],['darkRed','진한 빨강'],['darkYellow','진한 노랑'],['darkGray','진한 회색'],['lightGray','밝은 회색']];
+    const positionOptions=[['baseline','기준선'],['superscript','위 첨자'],['subscript','아래 첨자']];
+    const styleNames=['bold','italic','strike','doubleStrike','verticalAlignment','fontSize','underline','color','fontFamily','highlight','alignment','spaceBefore','spaceAfter','lineSpacing',...indentOptions.map(([name])=>name)];
+    const styleSummary=edit=>styleNames.filter(name=>Object.hasOwn(edit||{},name)).map(name=>({bold:'굵기',italic:'기울임',strike:'단일 취소선',doubleStrike:'이중 취소선',verticalAlignment:'첨자 위치',fontSize:'글자 크기',underline:'밑줄',color:'글자 색',fontFamily:'글꼴',highlight:'텍스트 강조색',alignment:'문단 정렬',spaceBefore:'문단 앞 간격',spaceAfter:'문단 뒤 간격',lineSpacing:'줄간격',...Object.fromEntries(indentOptions)}[name])+': '+(edit[name]===null?'상속':name==='verticalAlignment'?positionOptions.find(([value])=>value===edit[name])?.[1]??edit[name]:name==='highlight'?highlightOptions.find(([value])=>value===edit[name])?.[1]??edit[name]:name==='lineSpacing'?lineSummary(edit[name]):name==='alignment'?alignmentOptions.find(([value])=>value===edit[name])?.[1]??edit[name]:name==='fontFamily'?edit[name]:['fontSize','spaceBefore','spaceAfter'].includes(name)||name.startsWith('indent')?edit[name]+'pt':name==='color'?edit[name]==='auto'?'자동':'#'+edit[name]:name==='underline'?underlineOptions.find(([value])=>value===edit[name])?.[1]??edit[name]:edit[name]?'켬':'끔')).join(' · ')||'서식 원본 유지';
     const button=(text,action)=>{const element=node('button',text);element.type='button';element.className='secondary-button';element.onclick=action;return element;};
     const previous=button('이전 50구간',()=>load(Math.max(0,page.offset-50))),next=button('다음 50구간',()=>load(page.nextOffset)),refresh=button('원본 다시 확인',()=>{if(pending||dirty()&&!confirm('현재 편집을 버리고 원본을 다시 확인할까요?'))return;load(0,true);}),save=button('DOCX 편집 사본 저장',download);
     const keep=button('초안 보관',keepDraft),restore=button('보관 초안 불러오기',restoreDraft),autoRetry=button('자동 보관 재시도',()=>autosave?.retry()),draftStatus=node('p','본문 편집은 잠시 입력을 멈추면 자동 보관합니다. DOCX 사본 저장은 별도입니다.');draftStatus.className='field-help';draftStatus.setAttribute('role','status');
@@ -19,13 +24,13 @@
     tools.append(previous,next,refresh,save,keep,restore,autoRetry,proposals,history);root.append(help,tools,status,error,draftStatus,proposalPanel,historyPanel,rows);
     function stamp(data){return JSON.stringify([data.revision??data.baseRevision,data.edits,data.offset,data.unsaved]);}
     function trackStored(data){autoStamp=stamp(data);autoReady=true;autosave?.reset();}
-    function sync(){const locked=pending||!!autosave?.busy;root.setAttribute('aria-busy',String(locked));previous.disabled=locked||!page||!page.offset;next.disabled=locked||!page||page.nextOffset===null;refresh.disabled=locked;save.disabled=locked||!edits.size;keep.disabled=locked||!revision||!draftReady;restore.disabled=proposals.disabled=history.disabled=locked||!revision;autoRetry.hidden=!autosave?.failed;autoRetry.disabled=locked||!revision||!draftReady;for(const input of inputs)input.disabled=pending||input.dataset.locked==='true';for(const panel of [proposalPanel,historyPanel])for(const control of panel.querySelectorAll('button,input,select'))control.disabled=locked||control.dataset.locked==='true';historyMore.disabled=locked||!historyCursor;if(!pending)autosave?.kick();}
+    function sync(){const locked=pending||!!autosave?.busy,invalid=invalidInputs.size>0;root.setAttribute('aria-busy',String(locked));previous.disabled=locked||invalid||!page||!page.offset;next.disabled=locked||invalid||!page||page.nextOffset===null;refresh.disabled=locked;save.disabled=locked||invalid||!edits.size;keep.disabled=locked||invalid||!revision||!draftReady;restore.disabled=proposals.disabled=history.disabled=locked||invalid||!revision;autoRetry.hidden=!autosave?.failed;autoRetry.disabled=locked||invalid||!revision||!draftReady;for(const input of inputs)input.disabled=pending||input.dataset.locked==='true';for(const panel of [proposalPanel,historyPanel])for(const control of panel.querySelectorAll('button,input,select'))control.disabled=locked||invalid||control.dataset.locked==='true';historyMore.disabled=locked||invalid||!historyCursor;if(invalid){error.textContent='줄간격의 범위와 단위를 수정하거나 원본 유지·상속을 선택해주세요. 오류 입력은 보관하지 않았으며 저장과 페이지 전환을 막았습니다.';draftStatus.textContent='줄간격 입력 오류 · 자동 보관을 멈췄습니다.';}if(!pending&&!invalid)autosave?.kick();}
     function render(){
-      rows.replaceChildren();inputs.length=0;
+      rows.replaceChildren();inputs.length=0;invalidInputs.clear();
       for(const field of page.fields){
         const kind=field.part==='footnotes'?'각주 ID '+field.noteId:field.part==='endnotes'?'미주 ID '+field.noteId:field.part==='comments'?'댓글 ID '+field.commentId:field.part==='headers'||field.part==='footers'?(field.sectionLabel||(field.part==='headers'?'머리말':'꼬리말'))+(field.referenceCount>1?' · 공유 '+field.referenceCount+'개 연결':''):'본문';
         const label=node('label',kind+' · 구간 '+(field.index+1)+(field.noteType&&field.noteType!=='normal'?' · 구분선/안내':'')+(field.editable?'':' · 읽기 전용')),input=node('textarea');input.rows=2;input.maxLength=10000;input.readOnly=!field.editable;input.value=edits.get(field.index)?.text??field.text;
-        const update=change=>{const edit={index:field.index,original:field.text,text:input.value,...edits.get(field.index),...change};if(edit.text===field.text&&!['bold','italic','fontSize','underline','color','fontFamily','alignment'].some(name=>Object.hasOwn(edit,name)))edits.delete(field.index);else edits.set(field.index,edit);error.textContent='';autosave?.request();sync();};
+        const update=change=>{const edit={index:field.index,original:field.text,text:input.value,...edits.get(field.index),...change};if(edit.text===field.text&&!styleNames.some(name=>Object.hasOwn(edit,name)))edits.delete(field.index);else edits.set(field.index,edit);error.textContent='';autosave?.request();sync();};
         input.oninput=()=>update({text:input.value});
         label.append(input);rows.append(label);inputs.push(input);
         if(field.styleEditable){
@@ -70,6 +75,23 @@
           fontLabel.append(fontMode,font,node('span',' · 원본 '+(fontDetails||'상속')));controls.append(fontLabel);inputs.push(fontMode,font);lockFont();
           rows.append(node('p','글꼴 직접 지정은 네 문자권에 같은 이름을 적용하고 글꼴 테마 연결을 제거합니다. 설치 여부와 글리프 지원은 확인하지 않습니다. 입력 후 다른 곳으로 이동하거나 Enter를 눌러 적용하세요.'));
           rows.append(node('p','글자 색의 직접 지정/자동 색은 기존 색 테마 속성을 제거합니다. 원본 유지는 테마를 보존하고 상속은 직접 색 요소를 제거합니다.'));
+          const highlightWrapper=node('label','텍스트 강조색'),highlight=node('select');
+          for(const [value,text]of [['original','원본 유지'],['inherit','상속'],...highlightOptions]){const option=node('option',text);option.value=value;highlight.append(option);}
+          const highlightEdit=edits.get(field.index);highlight.value=Object.hasOwn(highlightEdit||{},'highlight')?highlightEdit.highlight===null?'inherit':highlightEdit.highlight:'original';
+          highlight.onchange=()=>{if(highlight.value==='original'){const current=edits.get(field.index);if(current)delete current.highlight;update({});}else update({highlight:highlight.value==='inherit'?null:highlight.value});};
+          highlightWrapper.append(highlight,node('span',' · 원본 '+(field.style.highlight==null?'상속':highlightOptions.find(([value])=>value===field.style.highlight)?.[1]??field.style.highlight)));controls.append(highlightWrapper);inputs.push(highlight);
+          const strikeControls=new Map();
+          for(const [name,title]of [['strike','단일 취소선'],['doubleStrike','이중 취소선']]){
+            const wrapper=node('label',title),select=node('select'),other=name==='strike'?'doubleStrike':'strike';
+            for(const [value,text]of [['original','원본 유지'],['true','직접 켬'],['false','직접 끔'],['inherit','상속']]){const option=node('option',text);option.value=value;select.append(option);}
+            const edit=edits.get(field.index);select.value=Object.hasOwn(edit||{},name)?edit[name]===null?'inherit':String(edit[name]):'original';strikeControls.set(name,select);
+            select.onchange=()=>{if(select.value==='original'){const current=edits.get(field.index);if(current){delete current.strike;delete current.doubleStrike;}for(const control of strikeControls.values())control.value='original';update({});}else if(select.value==='inherit')update({[name]:null});else{strikeControls.get(other).value='inherit';update({[name]:select.value==='true',[other]:null});}};
+            wrapper.append(select,node('span',' · 원본 '+(field.style[name]==null?'상속':field.style[name]?'켬':'끔')));controls.append(wrapper);inputs.push(select);
+          }
+          const positionWrapper=node('label','첨자 위치'),position=node('select'),positionEdit=edits.get(field.index);
+          for(const [value,text]of [['original','원본 유지'],['inherit','상속'],...positionOptions]){const option=node('option',text);option.value=value;position.append(option);}
+          position.value=Object.hasOwn(positionEdit||{},'verticalAlignment')?positionEdit.verticalAlignment===null?'inherit':positionEdit.verticalAlignment:'original';position.onchange=()=>{if(position.value==='original'){const current=edits.get(field.index);if(current)delete current.verticalAlignment;update({});}else update({verticalAlignment:position.value==='inherit'?null:position.value});};positionWrapper.append(position,node('span',' · 원본 '+(field.style.verticalAlignment==null?'상속':positionOptions.find(([value])=>value===field.style.verticalAlignment)?.[1]??field.style.verticalAlignment)));controls.append(positionWrapper);inputs.push(position);
+          rows.append(node('p','취소선을 직접 켜거나 끄면 반대 종류의 직접 설정은 상속으로 바꿉니다. 원본 유지 선택은 두 취소선 편집을 함께 되돌립니다. 직접 끔은 해당 종류의 설정이며 계산된 전체 상속 결과를 뜻하지 않습니다. 첨자는 위치 속성만 바꾸며 글자 크기/이동량은 유지합니다.'));
           rows.append(controls,node('p','직접 지정한 문자 서식만 바꿉니다. 크기는 입력 후 다른 곳으로 이동하거나 Enter를 눌러 적용합니다. 스타일·테마의 실제 표시와 복합 문자용 서식은 계산하지 않습니다.'+(field.runTextCount>1?' 같은 run의 '+field.runTextCount+'개 텍스트 구간에 함께 적용됩니다. 서로 다른 서식 요청은 저장할 수 없습니다.':'')));
           size.onkeydown=event=>{if(event.key==='Enter'){event.preventDefault();size.onchange();}};
         }
@@ -80,12 +102,52 @@
           alignment.onchange=()=>{if(alignment.value==='original'){const current=edits.get(field.index);if(current)delete current.alignment;update({});}else update({alignment:alignment.value==='inherit'?null:alignment.value});};
           wrapper.append(alignment,node('span',' · 원본 '+(field.paragraphStyle.alignment===null?'상속':alignmentOptions.find(([value])=>value===field.paragraphStyle.alignment)?.[1]??field.paragraphStyle.alignment)));rows.append(wrapper,node('p','구간 '+(field.paragraphFirstIndex+1)+'부터 같은 문단의 '+field.paragraphTextCount+'개 텍스트 구간에 함께 적용합니다. 서로 다른 정렬 요청은 저장할 수 없습니다.'));inputs.push(alignment);
         }
+        if(field.paragraphSpacingEditable){
+          const controls=node('div');controls.className='detail-actions';
+          for(const [name,title]of [['spaceBefore','문단 앞 간격'],['spaceAfter','문단 뒤 간격']]){
+            const wrapper=node('label',title),mode=node('select'),amount=node('input');
+            for(const [value,text]of [['original','원본 유지'],['custom','직접 지정'],['inherit','상속']]){const option=node('option',text);option.value=value;mode.append(option);}
+            const edit=edits.get(field.index);mode.value=Object.hasOwn(edit||{},name)?edit[name]===null?'inherit':'custom':'original';
+            amount.type='number';amount.min='0';amount.max='1584';amount.step='0.05';amount.setAttribute('aria-label',title+' (pt)');amount.value=String(edit?.[name]??field.paragraphSpacing[name]??0);amount.dataset.locked=String(mode.value!=='custom');
+            mode.onchange=()=>{amount.dataset.locked=String(mode.value!=='custom');if(mode.value==='original'){const current=edits.get(field.index);if(current)delete current[name];update({});}else if(mode.value==='inherit')update({[name]:null});else amount.onchange();sync();};
+            amount.onchange=()=>{const value=Number(amount.value);if(mode.value!=='custom')return;if(amount.value===''||!Number.isFinite(value)||value<0||value>1584||Math.abs(value*20-Math.round(value*20))>=0.0000001){error.textContent=title+'은 0~1584pt의 0.05pt 단위로 입력해주세요.';amount.value=String(edits.get(field.index)?.[name]??field.paragraphSpacing[name]??0);return;}update({[name]:value});};
+            amount.onkeydown=event=>{if(event.key==='Enter'){event.preventDefault();amount.onchange();}};
+            wrapper.append(mode,amount,node('span','pt · 원본 '+(field.paragraphSpacing[name]===null?'상속':field.paragraphSpacing[name]+'pt')));controls.append(wrapper);inputs.push(mode,amount);
+          }
+          rows.append(controls,node('p','문단 앞뒤 간격은 같은 문단 전체에 적용합니다. 직접 지정하면 해당 방향의 자동·줄 단위 간격을 대체하며, 상속은 해당 방향의 직접 설정을 제거합니다. 줄간격은 유지합니다.'));
+          if(Object.keys(field.paragraphSpacing.attributes||{}).some(name=>name.endsWith('Lines')||name.endsWith('Autospacing')))rows.append(node('p','원본에 자동 또는 줄 단위 문단 간격 설정이 있습니다. 표시한 pt 값은 직접 속성이며 실제 배치 간격과 다를 수 있습니다.'));
+        }
+        if(field.lineSpacingEditable){
+          const wrapper=node('label','줄간격'),mode=node('select'),rule=node('select'),amount=node('input'),unit=node('span'),source=field.paragraphSpacing.lineSpacing,edit=edits.get(field.index),current=edit?.lineSpacing??source;
+          for(const [value,text]of [['original','원본 유지'],['custom','직접 지정'],['inherit','상속']]){const option=node('option',text);option.value=value;mode.append(option);}
+          for(const [value,text]of [['auto','자동 배수'],['exact','고정 높이'],['atLeast','최소 높이']]){const option=node('option',text);option.value=value;rule.append(option);}
+          mode.value=Object.hasOwn(edit||{},'lineSpacing')?edit.lineSpacing===null?'inherit':'custom':'original';rule.value=current?.rule||'auto';
+          amount.type='number';amount.min='0';amount.step='any';amount.value=String(current?.value!==undefined?current.value/(rule.value==='auto'?240:20):1);
+          const lock=()=>{const disabled=mode.value!=='custom';rule.dataset.locked=amount.dataset.locked=String(disabled);unit.textContent=rule.value==='auto'?'배 (1/240배 단위)':'pt (0.05pt 단위)';amount.max=rule.value==='auto'?'132':'1584';amount.setAttribute('aria-label',rule.value==='auto'?'줄간격 배수':'줄간격 높이 (pt)');};
+          const commit=()=>{if(mode.value!=='custom')return;const raw=Number(amount.value)*(rule.value==='auto'?240:20);if(amount.value===''||!Number.isFinite(raw)||raw<0||raw>31680||Math.abs(raw-Math.round(raw))>=0.0000001){invalidInputs.add(amount);amount.setAttribute('aria-invalid','true');sync();return;}invalidInputs.delete(amount);amount.setAttribute('aria-invalid','false');update({lineSpacing:{rule:rule.value,value:Math.round(raw)}});};
+          mode.onchange=()=>{lock();if(mode.value!=='custom'){invalidInputs.delete(amount);amount.setAttribute('aria-invalid','false');}if(mode.value==='original'){const stored=edits.get(field.index);if(stored)delete stored.lineSpacing;update({});}else if(mode.value==='inherit')update({lineSpacing:null});else commit();sync();};
+          rule.onchange=()=>{const saved=edits.get(field.index)?.lineSpacing;amount.value=String(saved?.rule===rule.value?saved.value/(rule.value==='auto'?240:20):rule.value==='auto'?1:12);lock();commit();sync();};amount.oninput=amount.onchange=commit;amount.onkeydown=event=>{if(event.key==='Enter'){event.preventDefault();commit();}};
+          lock();wrapper.append(mode,rule,amount,unit,node('span',' · 원본 '+lineSummary(source)));rows.append(wrapper,node('p','같은 문단 전체의 줄간격을 바꿉니다. 고정 높이가 작으면 글자가 잘릴 수 있습니다. 원본 규칙이 상속이면 실제 배수를 추정하지 않습니다. 문단 앞뒤 간격은 유지합니다.'));inputs.push(mode,rule,amount);
+        }
+        if(field.paragraphIndentationEditable){
+          const controls=node('div');controls.className='detail-actions';
+          for(const [name,title]of indentOptions){
+            const wrapper=node('label',title),mode=node('select'),amount=node('input'),minimum=['indentFirstLine','indentHanging'].includes(name)?0:-1584;
+            for(const [value,text]of [['original','원본 유지'],['custom','직접 지정'],['inherit','상속']]){const option=node('option',text);option.value=value;mode.append(option);}
+            const edit=edits.get(field.index);mode.value=Object.hasOwn(edit||{},name)?edit[name]===null?'inherit':'custom':'original';amount.type='number';amount.min=String(minimum);amount.max='1584';amount.step='0.05';amount.setAttribute('aria-label',title+' (pt)');amount.value=String(edit?.[name]??field.paragraphIndentation[name]??0);amount.dataset.locked=String(mode.value!=='custom');
+            amount.onchange=()=>{if(mode.value!=='custom')return;const value=Number(amount.value);if(amount.value===''||!Number.isFinite(value)||value<minimum||value>1584||Math.abs(value*20-Math.round(value*20))>=0.0000001){error.textContent=title+'은 '+minimum+'~1584pt의 0.05pt 단위로 입력해주세요. 직전 값으로 되돌렸습니다.';amount.value=String(edits.get(field.index)?.[name]??field.paragraphIndentation[name]??0);return;}update({[name]:value});};
+            mode.onchange=()=>{amount.dataset.locked=String(mode.value!=='custom');if(mode.value==='original'){const current=edits.get(field.index);if(current)delete current[name];update({});}else if(mode.value==='inherit')update({[name]:null});else amount.onchange();sync();};amount.onkeydown=event=>{if(event.key==='Enter'){event.preventDefault();amount.onchange();}};
+            wrapper.append(mode,amount,node('span','pt · 원본 '+(field.paragraphIndentation[name]===null?'상속':field.paragraphIndentation[name]+'pt')));controls.append(wrapper);inputs.push(mode,amount);
+          }
+          rows.append(controls,node('p','같은 문단 전체에 적용합니다. 첫 줄 들여쓰기와 내어쓰기는 하나만 직접 지정하세요. 직접 지정은 해당 문자 단위 설정을 대체하며 첫 줄/내어쓰기는 반대쪽 직접 설정도 제거합니다. 좌우와 시작/끝 방향은 별개이며 실제 위치는 문자 방향과 상속에 따라 달라질 수 있습니다.'));
+          if(Object.keys(field.paragraphIndentation.attributes||{}).some(name=>name.endsWith('Chars')))rows.append(node('p','원본에 문자 단위 들여쓰기가 있습니다. pt 표시는 직접 속성이며 실제 들여쓰기를 계산한 값이 아닙니다.'));
+        }
         if(field.truncated)rows.append(node('p','긴 구간은 앞 10,000자만 표시하며 수정할 수 없습니다.'));
       }
       if(!page.fields.length)rows.append(node('p','이 본문에는 표시할 텍스트 구간이 없습니다.'));
     }
     async function load(offset=0,fresh=false){
-      if(pending||closed)return;const first=revision===null;pending=true;error.textContent='';status.textContent='본문 편집 구간 확인 중…';sync();
+      if(pending||closed||invalidInputs.size&&!fresh)return;const first=revision===null;pending=true;error.textContent='';status.textContent='본문 편집 구간 확인 중…';sync();
       try{
         let result=await window.room.request('workspace.officeEdit.read',{id,offset,...(!fresh&&revision?{revision}:{})});if(closed||!root.isConnected)return;
         let stored,draftError=null;
@@ -251,7 +313,7 @@
       finally{pending=false;if(!closed)sync();}
     }
     async function keepDraft(){
-      if(pending||closed||!revision||!draftReady)return;
+      if(pending||closed||invalidInputs.size||!revision||!draftReady)return;
       if(autosave?.failed)autosave.reset();
       const data={id,revision,expectedRevision:draftRevision,edits:[...edits.values()].sort((first,last)=>first.index-last.index),offset:page.offset,unsaved:dirty()},signature=JSON.stringify(data);
       if(saveAttempt?.signature!==signature)saveAttempt={signature,params:{...data,requestId:crypto.randomUUID().replaceAll('-','')}};
@@ -261,7 +323,7 @@
       finally{pending=false;if(!closed)sync();}
     }
     async function restoreDraft(){
-      if(pending||closed||!revision||dirty()&&!confirm('현재 편집을 보관 초안으로 바꿀까요?'))return;
+      if(pending||closed||invalidInputs.size||!revision||dirty()&&!confirm('현재 편집을 보관 초안으로 바꿀까요?'))return;
       pending=true;error.textContent='';draftStatus.textContent='보관 초안과 원본 확인 중…';sync();
       try{
         const result=await window.room.request('workspace.officeEdit.draft.get',{id,revision});if(closed||!root.isConnected)return;
@@ -279,7 +341,7 @@
       finally{pending=false;if(!closed)sync();}
     }
     async function download(){
-      if(pending||closed||!edits.size)return;
+      if(pending||closed||invalidInputs.size||!edits.size)return;
       const changes=[...edits.values()];if(changes.length>1000||changes.reduce((sum,item)=>sum+Array.from(item.text).length,0)>200000||changes.some(item=>/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(item.text))){error.textContent='줄바꿈·탭 외 제어 문자 없이 최대 1,000구간·변경 200,000자로 편집하세요.';return;}
       pending=true;error.textContent='';status.textContent='DOCX 편집 사본 준비·저장 중…';sync();
       try{
@@ -290,15 +352,16 @@
       finally{pending=false;if(!closed)sync();}
     }
     autosave=new window.WorkspaceOfficeAutosave({
-      enabled:()=>!pending&&!closed&&draftReady&&autoReady&&!!revision,
-      snapshot:()=>{if(!draftReady||!autoReady||!revision||!page)return null;const data={id,revision,expectedRevision:draftRevision,edits:[...edits.values()].sort((first,last)=>first.index-last.index),offset:page.offset,unsaved:dirty()};return stamp(data)===autoStamp?null:data;},
+      enabled:()=>!pending&&!closed&&!invalidInputs.size&&draftReady&&autoReady&&!!revision,
+      snapshot:()=>{if(invalidInputs.size||!draftReady||!autoReady||!revision||!page)return null;const data={id,revision,expectedRevision:draftRevision,edits:[...edits.values()].sort((first,last)=>first.index-last.index),offset:page.offset,unsaved:dirty()};return stamp(data)===autoStamp?null:data;},
       save:packet=>window.room.request('workspace.officeEdit.draft.save',packet),
-      onSaved:(result,packet)=>{draftRevision=result.draftRevision;storedDraft={...packet,draftRevision};autoStamp=stamp(packet);if(!closed&&root.isConnected)draftStatus.textContent='본문 편집을 자동 보관했습니다. DOCX 사본 저장은 별도입니다.';},
+      onSaved:(result,packet)=>{draftRevision=result.draftRevision;storedDraft={...packet,draftRevision};autoStamp=stamp(packet);if(!closed&&root.isConnected)draftStatus.textContent=invalidInputs.size?'이전 유효 입력만 보관했습니다. 현재 줄간격 오류 입력은 보관하지 않았습니다.':'본문 편집을 자동 보관했습니다. DOCX 사본 저장은 별도입니다.';},
       onError:reason=>{if(!closed&&root.isConnected){error.textContent=reason.message;draftStatus.textContent='자동 보관을 멈췄습니다. 현재 입력은 유지합니다. 같은 저장 재시도 또는 수정한 입력의 초안 보관을 이용하세요. 다른 창과 충돌하면 보관 초안을 확인하세요.';}},
       onBusy:()=>{if(!closed&&root.isConnected)sync();}
     });
     sync();queueMicrotask(()=>load());
     return {element:root,dirty,busy:()=>pending,beforeClose:async()=>{
+      if(invalidInputs.size){if(pending||autosave.busy||!confirm('줄간격 오류 입력과 미보관 편집은 복구할 수 없습니다. 현재 입력을 별도로 보관했거나 버리고 닫을까요?'))return false;if(!autosave.close())return false;closed=true;return true;}
       if(pending)return false;let preserved;pending=true;sync();try{preserved=await autosave.drain();}finally{pending=false;sync();}
       const warning=!preserved&&autosave.failed?'자동 보관 완료를 확인하지 못했습니다. 최신 입력이나 변경 취소 상태가 복구되지 않을 수 있습니다. 현재 입력을 별도로 보관한 뒤 닫을까요?':dirty()?'DOCX 사본은 저장하지 않았습니다. 초안 보관 상태를 확인하고 닫을까요?':'';
       if(warning&&!confirm(warning))return false;

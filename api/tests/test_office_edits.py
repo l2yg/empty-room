@@ -17,7 +17,7 @@ from apps.domains.workspace_office_edits import WorkspaceOfficeEdits, run_style
 from apps.domains.workspace_office_text import W
 from apps.domains.workspace_office_text import WorkspaceOfficeText, header_footer_parts
 from apps.domains.workspace_office_drafts import WorkspaceOfficeDrafts
-from apps.domains.workspace_office_styles import UNDERLINES, FONT_SCRIPTS, FONT_THEMES, ALIGNMENTS
+from apps.domains.workspace_office_styles import UNDERLINES, FONT_SCRIPTS, FONT_THEMES, ALIGNMENTS, HIGHLIGHTS
 
 
 class OfficeEditsTests(unittest.TestCase):
@@ -48,10 +48,191 @@ class OfficeEditsTests(unittest.TestCase):
     def export(self, revision, edits):
         return WorkspaceOfficeEdits.process('export', {'path': str(self.path), 'revision': revision, 'edits': edits})
 
+    def test_paragraph_spacing_changes_preserve_line_spacing_and_other_paragraphs(self):
+        self.make('<w:p><w:pPr><w:spacing w:before="240" w:beforeLines="100" w:beforeAutospacing="1" w:after="120" w:line="276" w:lineRule="auto"/><w:ind w:left="240"/><w:jc w:val="right"/></w:pPr><w:r><w:t>원문</w:t></w:r><w:r><w:t>다음</w:t></w:r></w:p><w:p><w:r><w:t>다른 문단</w:t></w:r></w:p>')
+        page = self.read()
+        field = page['fields'][0]
+        self.assertTrue(field['paragraphSpacingEditable'])
+        self.assertEqual(field['paragraphSpacing']['spaceBefore'], 12)
+        self.assertEqual(field['paragraphSpacing']['spaceAfter'], 6)
+        for value in (0, 0.05, 12.35, 1584, None):
+            result = self.export(page['revision'], [{'index': 1, 'original': '다음', 'text': '다음', 'spaceBefore': value, 'alignment': 'center'}])
+            with zipfile.ZipFile(io.BytesIO(base64.b64decode(result['data']))) as archive:
+                root = ET.fromstring(archive.read('word/document.xml'))
+                props = root.find('.//{' + W + '}pPr')
+                spacing = props.find('{' + W + '}spacing')
+                self.assertEqual(spacing.get('{' + W + '}after'), '120')
+                self.assertEqual(spacing.get('{' + W + '}line'), '276')
+                self.assertEqual(spacing.get('{' + W + '}lineRule'), 'auto')
+                self.assertIsNone(spacing.get('{' + W + '}beforeLines'))
+                self.assertEqual(spacing.get('{' + W + '}before'), None if value is None else str(round(value * 20)))
+                self.assertEqual(spacing.get('{' + W + '}beforeAutospacing'), None if value is None else '0')
+                self.assertEqual(props.find('{' + W + '}jc').get('{' + W + '}val'), 'center')
+                self.assertEqual(props.find('{' + W + '}ind').get('{' + W + '}left'), '240')
+                self.assertIsNone(root.findall('.//{' + W + '}p')[1].find('{' + W + '}pPr'))
+                self.assertEqual(archive.read('word/styles.xml'), b'<fixture-preserved/>')
+
+    def test_indentation_units_inheritance_and_first_line_hanging_replacement(self):
+        self.make('<w:p><w:pPr><w:spacing w:after="120"/><w:ind w:left="240" w:leftChars="100" w:right="120" w:start="300" w:hanging="100" w:hangingChars="50"/><w:jc w:val="right"/></w:pPr><w:r><w:t>원문</w:t></w:r><w:r><w:t>다음</w:t></w:r></w:p>')
+        page = self.read()
+        self.assertTrue(page['fields'][0]['paragraphIndentationEditable'])
+        self.assertEqual(page['fields'][0]['paragraphIndentation']['indentLeft'], 12)
+        self.assertEqual(page['fields'][0]['paragraphIndentation']['indentStart'], 15)
+        for value in (-1584, -0.05, 0, 12.35, 1584, None):
+            result = self.export(page['revision'], [{'index': 1, 'original': '다음', 'text': '다음', 'indentLeft': value, 'indentFirstLine': 6}])
+            with zipfile.ZipFile(io.BytesIO(base64.b64decode(result['data']))) as archive:
+                props = ET.fromstring(archive.read('word/document.xml')).find('.//{' + W + '}pPr')
+                indent = props.find('{' + W + '}ind')
+                self.assertEqual(indent.get('{' + W + '}left'), None if value is None else str(round(value * 20)))
+                self.assertIsNone(indent.get('{' + W + '}leftChars'))
+                self.assertEqual(indent.get('{' + W + '}right'), '120')
+                self.assertEqual(indent.get('{' + W + '}start'), '300')
+                self.assertEqual(indent.get('{' + W + '}firstLine'), '120')
+                self.assertIsNone(indent.get('{' + W + '}hanging'))
+                self.assertIsNone(indent.get('{' + W + '}hangingChars'))
+                self.assertEqual(props.find('{' + W + '}spacing').get('{' + W + '}after'), '120')
+                self.assertEqual(props.find('{' + W + '}jc').get('{' + W + '}val'), 'right')
+
+    def test_indentation_conflicts_and_unsupported_shapes_are_isolated(self):
+        page = self.read()
+        edit = {'index': 0, 'original': '원문', 'text': '원문', 'indentFirstLine': 6}
+        for change in ({'indentFirstLine': -0.05}, {'indentLeft': -1584.05}, {'indentRight': 0.01}, {'indentHanging': True}, {'indentFirstLine': 6, 'indentHanging': 3}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.export(page['revision'], [{**edit, **change}])
+        with self.assertRaisesRegex(ValueError, '같은 DOCX 문단'):
+            self.export(page['revision'], [edit, {'index': 1, 'original': '다음', 'text': '다음', 'indentFirstLine': 12}])
+        for indentation in ('<w:ind/><w:ind/>', '<w:ind w:left="bad"/>', '<w:ind w:unknown="1"/>'):
+            self.make('<w:p><w:pPr>' + indentation + '</w:pPr><w:r><w:t>원문</w:t></w:r></w:p>')
+            page = self.read()
+            self.assertFalse(page['fields'][0]['paragraphIndentationEditable'])
+            self.assertTrue(page['fields'][0]['paragraphSpacingEditable'])
+            with self.assertRaises(ValueError):
+                self.export(page['revision'], [edit])
+            self.export(page['revision'], [{'index': 0, 'original': '원문', 'text': '수정', 'spaceAfter': 6}])
+
+    def test_line_spacing_rules_and_inheritance_preserve_paragraph_spacing(self):
+        self.make('<w:p><w:pPr><w:spacing w:before="120" w:after="240" w:line="276" w:lineRule="auto"/></w:pPr><w:r><w:t>원문</w:t></w:r><w:r><w:t>다음</w:t></w:r></w:p>')
+        page = self.read()
+        self.assertTrue(page['fields'][0]['lineSpacingEditable'])
+        self.assertEqual(page['fields'][0]['paragraphSpacing']['lineSpacing'], {'rule': 'auto', 'value': 276})
+        for value in ({'rule': 'auto', 'value': 360}, {'rule': 'exact', 'value': 245}, {'rule': 'atLeast', 'value': 240}, {'rule': 'auto', 'value': 0}, {'rule': 'exact', 'value': 31680}, None):
+            result = self.export(page['revision'], [{'index': 1, 'original': '다음', 'text': '다음', 'lineSpacing': value}])
+            with zipfile.ZipFile(io.BytesIO(base64.b64decode(result['data']))) as archive:
+                spacing = ET.fromstring(archive.read('word/document.xml')).find('.//{' + W + '}spacing')
+                self.assertEqual(spacing.get('{' + W + '}before'), '120')
+                self.assertEqual(spacing.get('{' + W + '}after'), '240')
+                self.assertEqual(spacing.get('{' + W + '}line'), None if value is None else str(value['value']))
+                self.assertEqual(spacing.get('{' + W + '}lineRule'), None if value is None else value['rule'])
+
+    def test_line_spacing_conflicts_and_malformed_values_do_not_block_independent_edits(self):
+        page = self.read()
+        edit = {'index': 0, 'original': '원문', 'text': '원문', 'lineSpacing': {'rule': 'auto', 'value': 240}}
+        for value in ({}, {'rule': 'unknown', 'value': 240}, {'rule': 'auto', 'value': True}, {'rule': 'exact', 'value': 1.5}, {'rule': 'auto', 'value': -1}, {'rule': 'auto', 'value': 31681}, {'rule': 'auto', 'value': 240, 'extra': True}, 240):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.export(page['revision'], [{**edit, 'lineSpacing': value}])
+        with self.assertRaisesRegex(ValueError, '같은 DOCX 문단'):
+            self.export(page['revision'], [edit, {'index': 1, 'original': '다음', 'text': '다음', 'lineSpacing': None}])
+        for attributes in ('w:line="bad"', 'w:line="-1"', 'w:line="240" w:lineRule="unknown"'):
+            self.make('<w:p><w:pPr><w:spacing ' + attributes + ' w:before="120"/></w:pPr><w:r><w:t>원문</w:t></w:r></w:p>')
+            page = self.read()
+            self.assertFalse(page['fields'][0]['lineSpacingEditable'])
+            self.assertTrue(page['fields'][0]['paragraphSpacingEditable'])
+            self.export(page['revision'], [{key: value for key, value in edit.items() if key != 'lineSpacing'} | {'spaceBefore': 6}])
+            with self.assertRaises(ValueError):
+                self.export(page['revision'], [edit])
+        self.make('<w:p><w:pPr><w:spacing w:line="276"/></w:pPr><w:r><w:t>원문</w:t></w:r></w:p>')
+        self.assertEqual(self.read()['fields'][0]['paragraphSpacing']['lineSpacing'], {'rule': None, 'value': 276})
+
+    def test_paragraph_spacing_conflicts_validation_and_unsupported_shape(self):
+        page = self.read()
+        edit = {'index': 0, 'original': '원문', 'text': '원문', 'spaceAfter': 6}
+        for value in (-1, 1584.05, 0.01, True, '6'):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.export(page['revision'], [{**edit, 'spaceAfter': value}])
+        with self.assertRaisesRegex(ValueError, '같은 DOCX 문단'):
+            self.export(page['revision'], [edit, {'index': 1, 'original': '다음', 'text': '다음', 'spaceAfter': 12}])
+        for spacing in ('<w:spacing/><w:spacing/>', '<w:spacing w:before="invalid"/>', '<w:spacing w:unknown="1"/>'):
+            self.make('<w:p><w:pPr>' + spacing + '</w:pPr><w:r><w:t>원문</w:t></w:r></w:p>')
+            page = self.read()
+            self.assertFalse(page['fields'][0]['paragraphSpacingEditable'])
+            self.assertTrue(page['fields'][0]['paragraphStyleEditable'])
+            with self.assertRaises(ValueError):
+                self.export(page['revision'], [edit])
+            self.export(page['revision'], [{'index': 0, 'original': '원문', 'text': '수정', 'alignment': 'left'}])
+
+    def test_strike_and_vertical_position_direct_flags_and_inheritance_preserve_size(self):
+        self.make('<w:p><w:r><w:rPr><w:strike/><w:sz w:val="24"/><w:vertAlign w:val="superscript"/></w:rPr><w:t>원문</w:t></w:r></w:p>')
+        page = self.read()
+        self.assertTrue(page['fields'][0]['style']['strike'])
+        self.assertEqual(page['fields'][0]['style']['verticalAlignment'], 'superscript')
+        for flags in ({'strike': False, 'doubleStrike': None}, {'strike': None, 'doubleStrike': True}, {'strike': None, 'doubleStrike': None}):
+            for position in ('baseline', 'superscript', 'subscript', None):
+                result = self.export(page['revision'], [{'index': 0, 'original': '원문', 'text': '원문', **flags, 'verticalAlignment': position}])
+                with zipfile.ZipFile(io.BytesIO(base64.b64decode(result['data']))) as archive:
+                    props = ET.fromstring(archive.read('word/document.xml')).find('.//{' + W + '}rPr')
+                    for name, tag in (('strike', 'strike'), ('doubleStrike', 'dstrike')):
+                        node = props.find('{' + W + '}' + tag)
+                        if flags[name] is None:
+                            self.assertIsNone(node)
+                        else:
+                            self.assertEqual(node.get('{' + W + '}val'), '1' if flags[name] else '0')
+                    self.assertEqual(props.find('{' + W + '}sz').get('{' + W + '}val'), '24')
+                    vertical = props.find('{' + W + '}vertAlign')
+                    if position is None:
+                        self.assertIsNone(vertical)
+                    else:
+                        self.assertEqual(vertical.get('{' + W + '}val'), position)
+
+    def test_strike_mutual_exclusion_and_unsupported_position_are_protected(self):
+        page = self.read()
+        edit = {'index': 0, 'original': '원문', 'text': '원문'}
+        for changes in ({'strike': False, 'doubleStrike': False}, {'strike': True, 'doubleStrike': True}, {'strike': 'true'}, {'verticalAlignment': 'invalid'}, {'verticalAlignment': True}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.export(page['revision'], [{**edit, **changes}])
+        for source in ('<w:strike/><w:dstrike w:val="0"/>', '<w:vertAlign/>', '<w:vertAlign w:val="unknown"/>'):
+            self.make('<w:p><w:r><w:rPr>' + source + '</w:rPr><w:t>원문</w:t></w:r></w:p>')
+            page = self.read()
+            self.assertFalse(page['fields'][0]['styleEditable'])
+            self.export(page['revision'], [{**edit, 'text': '수정'}])
+
+    def test_highlight_colors_and_inheritance_preserve_shading_foreground_and_run_order(self):
+        self.make('<w:p><w:r><w:rPr><w:color w:val="112233"/><w:sz w:val="22"/><w:szCs w:val="24"/><w:highlight w:val="yellow"/><w:u w:val="single"/><w:shd w:fill="ABCDEF"/></w:rPr><w:t>원문</w:t></w:r></w:p>')
+        page = self.read()
+        self.assertEqual(page['fields'][0]['style']['highlight'], 'yellow')
+        for value in (*HIGHLIGHTS, None):
+            result = self.export(page['revision'], [{'index': 0, 'original': '원문', 'text': '원문', 'highlight': value}])
+            with zipfile.ZipFile(io.BytesIO(base64.b64decode(result['data']))) as archive:
+                props = ET.fromstring(archive.read('word/document.xml')).find('.//{' + W + '}rPr')
+                highlight = props.find('{' + W + '}highlight')
+                if value is None:
+                    self.assertIsNone(highlight)
+                else:
+                    self.assertEqual(highlight.get('{' + W + '}val'), value)
+                    self.assertLess(list(props).index(props.find('{' + W + '}szCs')), list(props).index(highlight))
+                    self.assertLess(list(props).index(highlight), list(props).index(props.find('{' + W + '}u')))
+                self.assertEqual(props.find('{' + W + '}shd').get('{' + W + '}fill'), 'ABCDEF')
+                self.assertEqual(props.find('{' + W + '}color').get('{' + W + '}val'), '112233')
+
+    def test_highlight_shared_run_conflicts_and_unsupported_source_remain_protected(self):
+        self.make('<w:p><w:r><w:t>원문</w:t><w:t>다음</w:t></w:r></w:p>')
+        page = self.read()
+        edit = {'index': 0, 'original': '원문', 'text': '원문', 'highlight': 'none'}
+        with self.assertRaisesRegex(ValueError, '같은 DOCX run'):
+            self.export(page['revision'], [edit, {'index': 1, 'original': '다음', 'text': '다음', 'highlight': 'yellow'}])
+        for value in ('#FFFF00', 'unknown', True, 0):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.export(page['revision'], [{**edit, 'highlight': value}])
+        for source in ('<w:highlight w:val="invalid"/>', '<w:highlight/>', '<w:highlight w:val="yellow"/><w:highlight w:val="red"/>'):
+            self.make('<w:p><w:r><w:rPr>' + source + '</w:rPr><w:t>원문</w:t></w:r></w:p>')
+            page = self.read()
+            self.assertFalse(page['fields'][0]['styleEditable'])
+            self.assertTrue(page['fields'][0]['editable'])
+            self.export(page['revision'], [{'index': 0, 'original': '원문', 'text': '수정'}])
+
     def test_direct_style_changes_preserve_fonts_and_complex_script_properties(self):
         self.make('<w:p><w:r><w:rPr><w:rFonts w:ascii="Fixture"/><w:b/><w:bCs/><w:iCs/></w:rPr><w:t>원문</w:t></w:r></w:p>')
         page = self.read()
-        self.assertEqual(page['fields'][0]['style'], {'bold': True, 'italic': None, 'fontSize': None, 'underline': None, 'color': None, 'colorTheme': {}, 'fontFamily': None, 'fonts': {}})
+        self.assertEqual(page['fields'][0]['style'], {'bold': True, 'italic': None, 'fontSize': None, 'underline': None, 'color': None, 'colorTheme': {}, 'fontFamily': None, 'fonts': {'ascii': 'Fixture'}, 'highlight': None, 'strike': None, 'doubleStrike': None, 'verticalAlignment': None})
         before = self.path.read_bytes()
         for changes in ({'bold': False, 'italic': True}, {'bold': None}, {}):
             result = self.export(page['revision'], [{'index': 0, 'original': '원문', 'text': '원문', **changes}])

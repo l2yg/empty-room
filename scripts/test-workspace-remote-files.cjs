@@ -56,6 +56,21 @@ test('a final symbolic link is not a downloadable registered regular file',async
   await assert.rejects(readRemoteDownload(()=>({path:link}),'registered',{expectedPath:link}));
 });
 
+test('download completion rejects cancellation replacement and catalog changes during handle close',async t=>{
+  const directory=await temporary(t),file=path.join(directory,'close.bin'),replacement=path.join(directory,'replacement.bin'),open=fs.open;
+  for(const change of ['cancel','replace','catalog']){
+    await fs.writeFile(file,'original');await fs.writeFile(replacement,'replacement');let active=true,registered=file,closed=0;
+    fs.open=async(...args)=>{const handle=await open(...args),close=handle.close.bind(handle);handle.close=async()=>{closed++;await close();if(change==='cancel')active=false;if(change==='replace')await fs.rename(replacement,file);if(change==='catalog')registered=replacement;};return handle;};
+    try{await assert.rejects(readRemoteDownload(()=>({path:registered}),'registered',{expectedPath:file,active:()=>active}));assert.equal(closed,1);}finally{fs.open=open;}
+  }
+});
+
+test('download completion rejects a catalog lookup failure after closing without leaking bytes',async t=>{
+  const directory=await temporary(t),file=path.join(directory,'catalog.bin'),open=fs.open;await fs.writeFile(file,'original');let closed=false;
+  fs.open=async(...args)=>{const handle=await open(...args),close=handle.close.bind(handle);handle.close=async()=>{await close();closed=true;};return handle;};
+  try{await assert.rejects(readRemoteDownload(()=>{if(closed)throw new Error('fixture catalog missing');return {path:file};},'registered',{expectedPath:file}),/fixture catalog missing/);assert.equal(closed,true);}finally{fs.open=open;}
+});
+
 class Response extends EventEmitter{
   constructor(){super();this.headers=new Map();this.headersSent=false;this.destroyed=false;this.body=Buffer.alloc(0);}
   setHeader(name,value){this.headers.set(name.toLowerCase(),value);}

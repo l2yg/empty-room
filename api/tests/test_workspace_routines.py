@@ -284,6 +284,41 @@ class WorkspaceRoutineTests(unittest.TestCase):
             self.workspace.put("routine_run", orphan)
         self.assertEqual(self.workspace.routines.list()[0]["history"][0]["status"], "interrupted")
 
+    def test_history_page_keeps_the_callers_pending_changes_and_rollback(self):
+        routine = self.routine()
+        with self.db:
+            self.workspace.put('routine_run', {'id': 'pending-history', 'routineId': routine['id'], 'status': 'failed', 'createdAt': 1001})
+        self.db.execute('CREATE TABLE routine_pending (value TEXT)')
+        self.db.execute('INSERT INTO routine_pending VALUES (?)', ('keep pending',))
+        self.workspace.put('routine_run', {'id': 'pending-history', 'routineId': routine['id'], 'status': 'interrupted', 'createdAt': 1001})
+        self.events.clear()
+        result = self.workspace.routines.history_page({'id': routine['id']})
+        self.assertEqual(result['items'][0]['status'], 'interrupted')
+        self.assertTrue(self.db.in_transaction)
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM routine_pending').fetchone()[0], 1)
+        self.assertEqual(self.events, [])
+        self.db.rollback()
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM routine_pending').fetchone()[0], 0)
+        self.assertEqual(self.workspace.get('routine_run', 'pending-history')['status'], 'failed')
+
+    def test_failed_history_page_does_not_rollback_the_callers_changes(self):
+        routine = self.routine()
+        self.db.execute('CREATE TABLE routine_pending (value TEXT)')
+        self.db.execute('INSERT INTO routine_pending VALUES (?)', ('keep pending',))
+        with self.assertRaisesRegex(ValueError, '이력이 변경'):
+            self.workspace.routines.history_page({'id': routine['id'], 'cursor': {'id': 'missing', 'at': 1000, 'row': 1}})
+        self.assertTrue(self.db.in_transaction)
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM routine_pending').fetchone()[0], 1)
+        self.db.rollback()
+
+    def test_independent_history_page_closes_its_read_transaction_on_success_and_error(self):
+        routine = self.routine()
+        self.assertEqual(self.workspace.routines.history_page({'id': routine['id']}), {'items': [], 'nextCursor': None})
+        self.assertFalse(self.db.in_transaction)
+        with self.assertRaisesRegex(ValueError, '이력이 변경'):
+            self.workspace.routines.history_page({'id': routine['id'], 'cursor': {'id': 'missing', 'at': 1000, 'row': 1}})
+        self.assertFalse(self.db.in_transaction)
+
 
 class WorkspaceRoutineLoopTests(unittest.IsolatedAsyncioTestCase):
     async def test_scheduler_wakes_on_a_saved_deadline_and_cancels_cleanly(self):

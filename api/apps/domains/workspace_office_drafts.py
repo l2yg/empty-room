@@ -27,6 +27,10 @@ class WorkspaceOfficeDrafts:
                 raise ValueError('DOCX 초안의 편집 번호·원문·텍스트를 확인해주세요.')
             if any(name in item and not valid_style(name, item[name]) for name in STYLE_NAMES):
                 raise ValueError('DOCX 초안의 문자 서식·문단 정렬 값을 확인해주세요. null은 상속입니다.')
+            if item.get('indentFirstLine') is not None and item.get('indentHanging') is not None:
+                raise ValueError('첫 줄 들여쓰기와 내어쓰기는 하나만 직접 지정해주세요.')
+            if item.get('strike') is not None and item.get('doubleStrike') is not None:
+                raise ValueError('단일·이중 취소선의 직접 속성은 하나만 지정해주세요. 다른 쪽은 null로 상속합니다.')
             if any(ord(char) < 32 and char not in '\t\r\n' or 0xD800 <= ord(char) <= 0xDFFF or ord(char) in (0xFFFE, 0xFFFF) for char in item['text']) or any(0xD800 <= ord(char) <= 0xDFFF for char in item['original']):
                 raise ValueError('DOCX 초안에 지원하지 않는 문자가 있습니다.')
             seen.add(item['index'])

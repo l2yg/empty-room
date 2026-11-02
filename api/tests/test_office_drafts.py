@@ -71,6 +71,52 @@ class OfficeDraftsTests(unittest.TestCase):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 self.drafts.validate([{**edit, 'fontFamily': name}], 0, True)
 
+    def test_paragraph_spacing_drafts_validate_explicit_zero_and_inheritance(self):
+        for name in ('spaceBefore', 'spaceAfter'):
+            for value in (None, 0, 0.05, 12.35, 1584):
+                self.drafts.validate([{**self.params['edits'][0], name: value}], 0, True)
+            for value in (-1, 1584.05, 0.01, True, '6'):
+                with self.subTest(name=name, value=value), self.assertRaises(ValueError):
+                    self.drafts.validate([{**self.params['edits'][0], name: value}], 0, True)
+
+    def test_strike_and_vertical_alignment_draft_preserves_false_null_and_exclusion(self):
+        for value in (True, False, None):
+            self.drafts.validate([{**self.params['edits'][0], 'strike': value, 'doubleStrike': None}], 0, True)
+        for value in ('baseline', 'superscript', 'subscript', None):
+            self.drafts.validate([{**self.params['edits'][0], 'verticalAlignment': value}], 0, True)
+        for changes in ({'strike': False, 'doubleStrike': False}, {'strike': 'true'}, {'verticalAlignment': 'unknown'}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.drafts.validate([{**self.params['edits'][0], **changes}], 0, True)
+
+    def test_highlight_draft_preserves_none_and_inheritance_as_distinct_values(self):
+        for value in ('none', 'yellow', 'darkBlue', None):
+            self.drafts.validate([{**self.params['edits'][0], 'highlight': value}], 0, True)
+        for value in ('#FFFF00', '', True, 0):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.drafts.validate([{**self.params['edits'][0], 'highlight': value}], 0, True)
+
+    def test_indentation_draft_validates_signed_sides_and_unsigned_first_line(self):
+        for name in ('indentLeft', 'indentRight', 'indentStart', 'indentEnd', 'indentFirstLine', 'indentHanging'):
+            for value in (None, 0, 0.05, 1584):
+                self.drafts.validate([{**self.params['edits'][0], name: value}], 0, True)
+            for value in (-1584.05, 0.01, 1584.05, True, '6'):
+                with self.subTest(name=name, value=value), self.assertRaises(ValueError):
+                    self.drafts.validate([{**self.params['edits'][0], name: value}], 0, True)
+        self.drafts.validate([{**self.params['edits'][0], 'indentLeft': -1584}], 0, True)
+        with self.assertRaises(ValueError):
+            self.drafts.validate([{**self.params['edits'][0], 'indentFirstLine': -0.05}], 0, True)
+        with self.assertRaises(ValueError):
+            self.drafts.validate([{**self.params['edits'][0], 'indentFirstLine': 0, 'indentHanging': 0}], 0, True)
+
+    def test_line_spacing_draft_preserves_rules_and_raw_integer_units(self):
+        for rule in ('auto', 'exact', 'atLeast'):
+            for value in (0, 240, 276, 31680):
+                self.drafts.validate([{**self.params['edits'][0], 'lineSpacing': {'rule': rule, 'value': value}}], 0, True)
+        self.drafts.validate([{**self.params['edits'][0], 'lineSpacing': None}], 0, True)
+        for value in ({}, {'rule': 'auto', 'value': True}, {'rule': 'exact', 'value': 0.5}, {'rule': 'auto', 'value': 31681}, {'rule': 'unknown', 'value': 240}):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.drafts.validate([{**self.params['edits'][0], 'lineSpacing': value}], 0, True)
+
     def test_paragraph_alignment_drafts_validate_and_preserve_inheritance(self):
         edit = {**self.params['edits'][0], 'alignment': None}
         self.drafts.save({**self.params, 'edits': [edit]})

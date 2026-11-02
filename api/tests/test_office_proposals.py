@@ -95,7 +95,7 @@ class OfficeProposalsTests(unittest.TestCase):
         self.assertEqual(self.proposals.resolve({**scope, 'approved': False}), {'status': 'rejected'})
 
     def test_style_only_proposal_requires_exact_false_null_and_omitted_properties(self):
-        edit = {**self.params['edits'][0], 'text': '원문', 'bold': False, 'italic': None, 'fontSize': 12.5, 'underline': 'none', 'color': '123ABC', 'fontFamily': '글꼴', 'alignment': 'center'}
+        edit = {**self.params['edits'][0], 'text': '원문', 'bold': False, 'italic': None, 'strike': False, 'doubleStrike': None, 'verticalAlignment': 'baseline', 'fontSize': 12.5, 'underline': 'none', 'color': '123ABC', 'fontFamily': '글꼴', 'highlight': 'none', 'alignment': 'center', 'spaceBefore': 0, 'spaceAfter': None, 'lineSpacing': {'rule': 'auto', 'value': 276}, 'indentLeft': -12, 'indentFirstLine': 0}
         result = asyncio.run(self.proposals.create({**self.params, 'edits': [edit]}))
         scope = {'attachmentId': 'attachment', 'revision': 'a' * 64, 'proposalId': result['id']}
         drafts = WorkspaceOfficeDrafts(self.w)
@@ -104,6 +104,11 @@ class OfficeProposalsTests(unittest.TestCase):
         variants.extend([{key: value for key, value in edit.items() if key != 'color'}, {**edit, 'color': None}, {**edit, 'color': 'auto'}])
         variants.extend([{key: value for key, value in edit.items() if key != 'fontFamily'}, {**edit, 'fontFamily': None}])
         variants.extend([{key: value for key, value in edit.items() if key != 'alignment'}, {**edit, 'alignment': None}])
+        variants.extend([{key: value for key, value in edit.items() if key != 'spaceBefore'}, {**edit, 'spaceBefore': None}, {key: value for key, value in edit.items() if key != 'spaceAfter'}, {**edit, 'spaceAfter': 0}])
+        variants.extend([{key: value for key, value in edit.items() if key != 'lineSpacing'}, {**edit, 'lineSpacing': None}, {**edit, 'lineSpacing': {'rule': 'exact', 'value': 276}}, {**edit, 'lineSpacing': {'rule': 'auto', 'value': 240}}])
+        variants.extend([{key: value for key, value in edit.items() if key != 'indentLeft'}, {**edit, 'indentLeft': None}, {**edit, 'indentFirstLine': None}])
+        variants.extend([{key: value for key, value in edit.items() if key != 'highlight'}, {**edit, 'highlight': None}, {**edit, 'highlight': 'yellow'}])
+        variants.extend([{key: value for key, value in edit.items() if key != 'strike'}, {**edit, 'strike': None}, {key: value for key, value in edit.items() if key != 'verticalAlignment'}, {**edit, 'verticalAlignment': None}, {**edit, 'verticalAlignment': 'superscript'}])
         for version, changed in enumerate(variants, 1):
             drafts.save({**scope, 'expectedRevision': version - 1, 'requestId': format(version, '032x'), 'edits': [changed], 'offset': 0, 'unsaved': True})
             with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, '보관되지'):

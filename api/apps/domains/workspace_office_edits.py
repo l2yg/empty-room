@@ -14,7 +14,7 @@ from xml.etree import ElementTree as ET
 
 from apps.domains.workspace_office_text import W, document_part, note_id, header_footer_parts
 from apps.domains.workspace_xlsx_archive import REL, XML, parse_xml, xml_bytes
-from apps.domains.workspace_office_styles import UNDERLINES, STYLE_NAMES, FONT_SCRIPTS, FONT_THEMES, valid_style
+from apps.domains.workspace_office_styles import UNDERLINES, STYLE_NAMES, FONT_SCRIPTS, FONT_THEMES, INDENTS, valid_style
 
 
 def run_style(run):
@@ -65,15 +65,42 @@ def run_style(run):
     result['fonts'] = {key: font.get('{' + W + '}' + key) for key in (*FONT_SCRIPTS, *FONT_THEMES, 'hint') if font is not None and font.get('{' + W + '}' + key) is not None}
     direct = [result['fonts'].get(key) for key in FONT_SCRIPTS]
     result['fontFamily'] = direct[0] if direct[0] and len(set(direct)) == 1 and not any(key in result['fonts'] for key in FONT_THEMES) else None
+    highlights = properties[0].findall('{' + W + '}highlight') if properties else []
+    if len(highlights) > 1 or highlights and (len(highlights[0]) or set(highlights[0].attrib) != {'{' + W + '}val'}):
+        return None
+    value = highlights[0].get('{' + W + '}val') if highlights else None
+    if not valid_style('highlight', value):
+        return None
+    result['highlight'] = value
+    for name, tag in (('strike', 'strike'), ('doubleStrike', 'dstrike')):
+        nodes = properties[0].findall('{' + W + '}' + tag) if properties else []
+        if len(nodes) > 1 or nodes and (len(nodes[0]) or set(nodes[0].attrib) - {'{' + W + '}val'}):
+            return None
+        value = nodes[0].get('{' + W + '}val', 'true') if nodes else None
+        if value not in (None, 'true', 'false', '1', '0', 'on', 'off'):
+            return None
+        result[name] = None if value is None else value in ('true', '1', 'on')
+    if result['strike'] is not None and result['doubleStrike'] is not None:
+        return None
+    positions = properties[0].findall('{' + W + '}vertAlign') if properties else []
+    if len(positions) > 1 or positions and (len(positions[0]) or set(positions[0].attrib) != {'{' + W + '}val'}):
+        return None
+    value = positions[0].get('{' + W + '}val') if positions else None
+    if not valid_style('verticalAlignment', value):
+        return None
+    result['verticalAlignment'] = value
     return result
 
 
 def apply_run_style(run, changes):
     properties = run.find('{' + W + '}rPr')
+    present = [changes[name] is not None if name in changes else properties is not None and properties.find('{' + W + '}' + tag) is not None for name, tag in (('strike', 'strike'), ('doubleStrike', 'dstrike'))]
+    if all(present):
+        raise ValueError('단일·이중 취소선은 하나의 직접 속성만 남겨주세요. 다른 쪽은 상속으로 바꿔주세요.')
     if properties is None:
         properties = ET.Element('{' + W + '}rPr')
         run.insert(0, properties)
-    for name, tag in (('fontFamily', 'rFonts'), ('bold', 'b'), ('italic', 'i'), ('color', 'color'), ('fontSize', 'sz'), ('underline', 'u')):
+    for name, tag in (('fontFamily', 'rFonts'), ('bold', 'b'), ('italic', 'i'), ('strike', 'strike'), ('doubleStrike', 'dstrike'), ('color', 'color'), ('fontSize', 'sz'), ('highlight', 'highlight'), ('underline', 'u'), ('verticalAlignment', 'vertAlign')):
         if name not in changes:
             continue
         existing = properties.find('{' + W + '}' + tag)
@@ -86,12 +113,20 @@ def apply_run_style(run, changes):
             leading = {'rStyle', 'rFonts'} | ({'b', 'bCs'} if tag == 'i' else set())
             if tag == 'rFonts':
                 leading = {'rStyle'}
-            if tag in ('sz', 'u'):
+            if tag in ('strike', 'dstrike'):
+                leading.update(('b', 'bCs', 'i', 'iCs', 'caps', 'smallCaps'))
+                if tag == 'dstrike':
+                    leading.add('strike')
+            if tag in ('sz', 'highlight', 'u'):
                 leading.update(('b', 'bCs', 'i', 'iCs', 'caps', 'smallCaps', 'strike', 'dstrike', 'outline', 'shadow', 'emboss', 'imprint', 'noProof', 'snapToGrid', 'vanish', 'webHidden', 'color', 'spacing', 'w', 'kern', 'position'))
             if tag == 'color':
                 leading.update(('b', 'bCs', 'i', 'iCs', 'caps', 'smallCaps', 'strike', 'dstrike', 'outline', 'shadow', 'emboss', 'imprint', 'noProof', 'snapToGrid', 'vanish', 'webHidden'))
             if tag == 'u':
                 leading.update(('sz', 'szCs', 'highlight'))
+            if tag == 'highlight':
+                leading.update(('sz', 'szCs'))
+            if tag == 'vertAlign':
+                leading.update(('b', 'bCs', 'i', 'iCs', 'caps', 'smallCaps', 'strike', 'dstrike', 'outline', 'shadow', 'emboss', 'imprint', 'noProof', 'snapToGrid', 'vanish', 'webHidden', 'color', 'spacing', 'w', 'kern', 'position', 'sz', 'szCs', 'highlight', 'u', 'effect', 'bdr', 'shd', 'fitText'))
             position = 0
             while position < len(properties) and properties[position].tag in {'{' + W + '}' + value for value in leading}:
                 position += 1
@@ -102,7 +137,7 @@ def apply_run_style(run, changes):
             for attribute in FONT_SCRIPTS:
                 existing.set('{' + W + '}' + attribute, changes[name])
             continue
-        value = changes[name] if name in ('underline', 'color') else str(int(changes[name] * 2)) if name == 'fontSize' else '1' if changes[name] else '0'
+        value = changes[name] if name in ('underline', 'color', 'highlight', 'verticalAlignment') else str(int(changes[name] * 2)) if name == 'fontSize' else '1' if changes[name] else '0'
         if name == 'color':
             for attribute in ('themeColor', 'themeTint', 'themeShade'):
                 existing.attrib.pop('{' + W + '}' + attribute, None)
@@ -143,6 +178,106 @@ def apply_paragraph_alignment(paragraph, value):
             position += 1
         properties.insert(position, alignment)
     alignment.set('{' + W + '}val', value)
+
+
+def paragraph_spacing(paragraph):
+    if paragraph is None:
+        return None
+    properties = paragraph.findall('{' + W + '}pPr')
+    if len(properties) > 1 or properties and list(paragraph)[0] is not properties[0]:
+        return None
+    nodes = properties[0].findall('{' + W + '}spacing') if properties else []
+    names = ('before', 'after', 'beforeLines', 'afterLines', 'beforeAutospacing', 'afterAutospacing', 'line', 'lineRule')
+    if len(nodes) > 1 or nodes and (len(nodes[0]) or set(nodes[0].attrib) - {'{' + W + '}' + name for name in names}):
+        return None
+    attributes = {name: nodes[0].get('{' + W + '}' + name) for name in names if nodes and nodes[0].get('{' + W + '}' + name) is not None}
+    if any(not re.fullmatch('[0-9]{1,8}', value) for name, value in attributes.items() if name in ('before', 'after', 'beforeLines', 'afterLines')) or any(value not in ('true', 'false', '1', '0', 'on', 'off') for name, value in attributes.items() if name.endswith('Autospacing')):
+        return None
+    return {'spaceBefore': int(attributes['before']) / 20 if 'before' in attributes else None, 'spaceAfter': int(attributes['after']) / 20 if 'after' in attributes else None, 'lineSpacing': {'rule': attributes.get('lineRule'), 'value': int(attributes['line'])} if 'line' in attributes and re.fullmatch('[0-9]{1,8}', attributes['line']) else None, 'attributes': attributes}
+
+
+def apply_paragraph_spacing(paragraph, changes):
+    properties = paragraph.find('{' + W + '}pPr')
+    if properties is None:
+        if all(value is None for value in changes.values()):
+            return
+        properties = ET.Element('{' + W + '}pPr')
+        paragraph.insert(0, properties)
+    spacing = properties.find('{' + W + '}spacing')
+    if spacing is None:
+        if all(value is None for value in changes.values()):
+            return
+        spacing = ET.Element('{' + W + '}spacing')
+        leading = {'{' + W + '}' + name for name in ('pStyle', 'keepNext', 'keepLines', 'pageBreakBefore', 'framePr', 'widowControl', 'numPr', 'suppressLineNumbers', 'pBdr', 'shd', 'tabs', 'suppressAutoHyphens', 'kinsoku', 'wordWrap', 'overflowPunct', 'topLinePunct', 'autoSpaceDE', 'autoSpaceDN', 'bidi', 'adjustRightInd', 'snapToGrid')}
+        position = 0
+        while position < len(properties) and properties[position].tag in leading:
+            position += 1
+        properties.insert(position, spacing)
+    for name, value in changes.items():
+        if name == 'lineSpacing':
+            for attribute in ('line', 'lineRule'):
+                spacing.attrib.pop('{' + W + '}' + attribute, None)
+            if value is not None:
+                spacing.set('{' + W + '}line', str(value['value']))
+                spacing.set('{' + W + '}lineRule', value['rule'])
+            continue
+        side = 'before' if name == 'spaceBefore' else 'after'
+        for attribute in (side, side + 'Lines', side + 'Autospacing'):
+            spacing.attrib.pop('{' + W + '}' + attribute, None)
+        if value is not None:
+            spacing.set('{' + W + '}' + side, str(round(value * 20)))
+            spacing.set('{' + W + '}' + side + 'Autospacing', '0')
+    if not spacing.attrib:
+        properties.remove(spacing)
+
+
+def paragraph_indentation(paragraph):
+    if paragraph is None:
+        return None
+    properties = paragraph.findall('{' + W + '}pPr')
+    if len(properties) > 1 or properties and list(paragraph)[0] is not properties[0]:
+        return None
+    nodes = properties[0].findall('{' + W + '}ind') if properties else []
+    names = tuple(INDENTS.values()) + tuple(name + 'Chars' for name in INDENTS.values())
+    if len(nodes) > 1 or nodes and (len(nodes[0]) or set(nodes[0].attrib) - {'{' + W + '}' + name for name in names}):
+        return None
+    attributes = {name: nodes[0].get('{' + W + '}' + name) for name in names if nodes and nodes[0].get('{' + W + '}' + name) is not None}
+    if any(not re.fullmatch('-?[0-9]{1,8}' if name in ('left', 'right', 'start', 'end') else '[0-9]{1,8}', value) for name, value in attributes.items()):
+        return None
+    return {**{name: int(attributes[tag]) / 20 if tag in attributes else None for name, tag in INDENTS.items()}, 'attributes': attributes}
+
+
+def apply_paragraph_indentation(paragraph, changes):
+    if changes.get('indentFirstLine') is not None and changes.get('indentHanging') is not None:
+        raise ValueError('첫 줄 들여쓰기와 내어쓰기를 동시에 직접 지정할 수 없습니다.')
+    properties = paragraph.find('{' + W + '}pPr')
+    if properties is None:
+        if all(value is None for value in changes.values()):
+            return
+        properties = ET.Element('{' + W + '}pPr')
+        paragraph.insert(0, properties)
+    indent = properties.find('{' + W + '}ind')
+    if indent is None:
+        if all(value is None for value in changes.values()):
+            return
+        indent = ET.Element('{' + W + '}ind')
+        leading = {'{' + W + '}' + name for name in ('pStyle', 'keepNext', 'keepLines', 'pageBreakBefore', 'framePr', 'widowControl', 'numPr', 'suppressLineNumbers', 'pBdr', 'shd', 'tabs', 'suppressAutoHyphens', 'kinsoku', 'wordWrap', 'overflowPunct', 'topLinePunct', 'autoSpaceDE', 'autoSpaceDN', 'bidi', 'adjustRightInd', 'snapToGrid', 'spacing')}
+        position = 0
+        while position < len(properties) and properties[position].tag in leading:
+            position += 1
+        properties.insert(position, indent)
+    for name, value in changes.items():
+        tag = INDENTS[name]
+        for attribute in (tag, tag + 'Chars'):
+            indent.attrib.pop('{' + W + '}' + attribute, None)
+        if value is not None:
+            if tag in ('firstLine', 'hanging'):
+                opposite = 'hanging' if tag == 'firstLine' else 'firstLine'
+                for attribute in (opposite, opposite + 'Chars'):
+                    indent.attrib.pop('{' + W + '}' + attribute, None)
+            indent.set('{' + W + '}' + tag, str(round(value * 20)))
+    if not indent.attrib:
+        properties.remove(indent)
 
 
 def snapshot(filename, expected=None):
@@ -277,9 +412,12 @@ def body_fields(archive):
                 fields[-1]['commentId'] = note_id(note) if note is not None else None
             fields[-1].update(style=style, styleEditable=fields[-1]['editable'] and style is not None, runFirstIndex=run_first_index, runTextCount=run_text_count)
             if paragraph not in paragraph_metadata:
-                paragraph_metadata[paragraph] = (paragraph_style(paragraph), index, sum(1 for _ in paragraph.iter('{' + W + '}t')) if paragraph is not None else 0)
-            p_style, first_index, count = paragraph_metadata[paragraph]
+                paragraph_metadata[paragraph] = (paragraph_style(paragraph), index, sum(1 for _ in paragraph.iter('{' + W + '}t')) if paragraph is not None else 0, paragraph_spacing(paragraph), paragraph_indentation(paragraph))
+            p_style, first_index, count, spacing, indentation = paragraph_metadata[paragraph]
             fields[-1].update(paragraphStyle=p_style, paragraphStyleEditable=fields[-1]['editable'] and p_style is not None, paragraphFirstIndex=first_index, paragraphTextCount=count)
+            fields[-1].update(paragraphSpacing=spacing, paragraphSpacingEditable=fields[-1]['editable'] and spacing is not None)
+            fields[-1].update(paragraphIndentation=indentation, paragraphIndentationEditable=fields[-1]['editable'] and indentation is not None)
+            fields[-1]['lineSpacingEditable'] = fields[-1]['editable'] and spacing is not None and ('line' not in spacing['attributes'] or re.fullmatch('[0-9]{1,8}', spacing['attributes']['line']) is not None) and spacing['attributes'].get('lineRule') in (None, 'auto', 'exact', 'atLeast')
     if len(nodes) > 10000 or sum(len(element.text or '') for element in nodes) > 2000000 or sum(1 for _, part_root, _, _, _ in scopes for _ in part_root.iter()) > 200000:
         raise ValueError('DOCX 편집의 10,000구간·2,000,000자 한도를 넘었습니다.')
     return [(filename, part_root, part_namespaces) for filename, part_root, part_namespaces, _, _ in scopes], nodes, fields, ' '.join(reasons) or None, locations
@@ -342,17 +480,19 @@ class WorkspaceOfficeEdits:
                         if name not in edit:
                             continue
                         value = edit[name]
-                        if name == 'alignment':
-                            if not valid_style(name, value) or not fields[index]['paragraphStyleEditable']:
-                                raise ValueError('DOCX 문단 정렬 값과 수정 가능한 문단을 확인해주세요.')
+                        if name in ('alignment', 'spaceBefore', 'spaceAfter', 'lineSpacing') or name in INDENTS:
+                            editable = fields[index]['paragraphIndentationEditable' if name in INDENTS else 'paragraphStyleEditable' if name == 'alignment' else 'lineSpacingEditable' if name == 'lineSpacing' else 'paragraphSpacingEditable']
+                            if not valid_style(name, value) or not editable:
+                                raise ValueError('DOCX 문단 정렬·간격 값과 수정 가능한 문단을 확인해주세요.')
                             paragraph = run
                             while paragraph is not None and paragraph.tag != '{' + W + '}p':
                                 paragraph = parents.get(paragraph)
                             if paragraph is None:
                                 raise ValueError('DOCX 정렬 대상 문단을 확인하지 못했습니다.')
-                            if paragraph in paragraph_changes and paragraph_changes[paragraph] != value:
-                                raise ValueError('같은 DOCX 문단에 서로 다른 정렬을 지정할 수 없습니다.')
-                            paragraph_changes[paragraph] = value
+                            changes = paragraph_changes.setdefault(paragraph, {})
+                            if name in changes and changes[name] != value:
+                                raise ValueError('같은 DOCX 문단에 서로 다른 정렬·간격을 지정할 수 없습니다.')
+                            changes[name] = value
                             continue
                         if not valid_style(name, value) or not fields[index]['styleEditable']:
                             raise ValueError('DOCX 문자 서식의 굵기·기울임·크기·밑줄·글자 색 값과 수정 가능한 run을 확인해주세요. null은 상속입니다.')
@@ -381,8 +521,15 @@ class WorkspaceOfficeEdits:
                     (additions[-1] if additions else element).tail = tail
                 for run, changes in run_changes.items():
                     apply_run_style(run, changes)
-                for paragraph, value in paragraph_changes.items():
-                    apply_paragraph_alignment(paragraph, value)
+                for paragraph, changes in paragraph_changes.items():
+                    if 'alignment' in changes:
+                        apply_paragraph_alignment(paragraph, changes['alignment'])
+                    spacing_changes = {name: value for name, value in changes.items() if name in ('spaceBefore', 'spaceAfter', 'lineSpacing')}
+                    if spacing_changes:
+                        apply_paragraph_spacing(paragraph, spacing_changes)
+                    indentation_changes = {name: value for name, value in changes.items() if name in INDENTS}
+                    if indentation_changes:
+                        apply_paragraph_indentation(paragraph, indentation_changes)
                 rendered_nodes = [element for _, root, _ in parts for element in root.iter('{' + W + '}t')]
                 if len(rendered_nodes) > 10000 or sum(len(element.text or '') for element in rendered_nodes) > 2000000 or sum(1 for _, root, _ in parts for _ in root.iter()) > 200000:
                     raise ValueError('DOCX 편집 후 텍스트 구간·문자·XML 요소 한도를 넘었습니다.')

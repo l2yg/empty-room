@@ -101,21 +101,30 @@ class EmbeddedBrowsers extends EventEmitter {
         response.writeHead(403).end(); return;
       }
       try {
+        const version=entry.controlVersion||0;
+        const active=()=>!this.closing&&!entry.closed&&!entry.exited&&!entry.userControl&&(entry.controlVersion||0)===version;
         const endpoint = await this.launch(entry, packet);
+        if(!active())throw new Error('연결 조회 중 브라우저 조작 상태가 변경됐습니다.');
+        const child=entry.child;
         const result = await fetch(endpoint + request.url, { signal: AbortSignal.timeout(5000) });
+        if(!active()||entry.child!==child)throw new Error('연결 조회 중 브라우저 조작 상태가 변경됐습니다.');
         const value = await result.json();
+        if(!active()||entry.child!==child)throw new Error('연결 조회 중 브라우저 조작 상태가 변경됐습니다.');
+        const routes=new Map();
         const rewrite = item => {
           if (item.webSocketDebuggerUrl) {
             const remote = new URL(item.webSocketDebuggerUrl);
             if (remote.hostname !== '127.0.0.1' && remote.hostname !== 'localhost') throw new Error('내장 브라우저의 CDP 주소가 아닙니다.');
             const route = '/devtools/' + entry.token + remote.pathname;
-            (entry.routes ||= new Map()).set(route, item.webSocketDebuggerUrl);
+            routes.set(route, item.webSocketDebuggerUrl);
             item.webSocketDebuggerUrl = 'ws://127.0.0.1:' + entry.server.address().port + route;
           }
           return item;
         };
+        const rewritten=Array.isArray(value)?value.map(rewrite):rewrite(value);
+        for(const [route,remote]of routes)(entry.routes ||= new Map()).set(route,remote);
         response.writeHead(result.status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-        response.end(JSON.stringify(Array.isArray(value) ? value.map(rewrite) : rewrite(value)));
+        response.end(JSON.stringify(rewritten));
       } catch (error) {
         response.writeHead(503, { 'Content-Type': 'application/json' });
         response.end(JSON.stringify({ error: error.message }));
@@ -124,14 +133,19 @@ class EmbeddedBrowsers extends EventEmitter {
     entry.websockets = new WebSocketServer({ noServer: true, maxPayload: 32 * 1024 * 1024 });
     entry.server.on('upgrade', (request, socket, head) => {
       const remote = entry.routes?.get(request.url);
-      if (entry.closed || entry.userControl || request.headers.origin || !remote) { socket.destroy(); return; }
+      const version=entry.controlVersion||0,child=entry.child;
+      const active=()=>!this.closing&&!entry.closed&&!entry.exited&&!entry.userControl&&(entry.controlVersion||0)===version&&entry.child===child&&this.sessions.get(packet.threadId)===entry&&entry.routes?.get(request.url)===remote;
+      if (!active() || request.headers.origin || !remote) { socket.destroy(); return; }
       entry.websockets.handleUpgrade(request, socket, head, client => {
+        if(!active()){client.terminate();return;}
         const upstream = new WebSocket(remote, { maxPayload: 32 * 1024 * 1024 });
         entry.sockets.add(client); entry.sockets.add(upstream);
         const queue = [];
         let queuedBytes = 0;
-        upstream.on('open', () => { if (entry.userControl) { upstream.terminate(); return; } for (const data of queue) upstream.send(data); queue.length = 0; });
+        const stale=()=>{if(active())return false;queue.length=0;client.terminate();upstream.terminate();return true;};
+        upstream.on('open', () => { if (stale()||client.readyState!==WebSocket.OPEN) { upstream.terminate(); return; } for (const data of queue) {if(stale())return;upstream.send(data);} queue.length = 0; });
         client.on('message', async data => {
+          if(stale())return;
           let message;
           try {
             message = JSON.parse(data.toString());
@@ -139,6 +153,7 @@ class EmbeddedBrowsers extends EventEmitter {
             if (message.method === 'Target.createTarget') {
               if (message.params?.browserContextId) throw new Error('내장 브라우저는 워커별 기본 컨텍스트를 사용합니다.');
               const result = await this.createPage(entry, message.params?.url || 'about:blank');
+              if(stale())return;
               if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify({ id: message.id, result, ...(message.sessionId ? { sessionId: message.sessionId } : {}) }));
               return;
             }
@@ -146,15 +161,16 @@ class EmbeddedBrowsers extends EventEmitter {
             else if (upstream.readyState === WebSocket.CONNECTING && (queuedBytes += data.length) <= 1024 * 1024) queue.push(data.toString());
             else client.close();
           } catch (error) {
+            if(stale())return;
             if (message?.id !== undefined && client.readyState === WebSocket.OPEN) client.send(JSON.stringify({ id: message.id, error: { code: -32000, message: error.message }, ...(message.sessionId ? { sessionId: message.sessionId } : {}) }));
             else client.close();
           }
         });
-        upstream.on('message', data => { if (client.readyState === WebSocket.OPEN) client.send(data.toString()); });
+        upstream.on('message', data => { if (!stale()&&client.readyState === WebSocket.OPEN) client.send(data.toString()); });
         client.on('error', () => upstream.terminate());
         upstream.on('error', () => client.terminate());
-        client.on('close', () => { entry.sockets.delete(client); upstream.terminate(); });
-        upstream.on('close', () => { entry.sockets.delete(upstream); client.terminate(); });
+        client.on('close', () => { queue.length=0;entry.sockets.delete(client); upstream.terminate(); });
+        upstream.on('close', () => { queue.length=0;entry.sockets.delete(upstream); client.terminate(); });
       });
     });
     entry.ready = new Promise((resolve, reject) => {

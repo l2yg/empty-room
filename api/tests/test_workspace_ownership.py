@@ -87,6 +87,56 @@ class WorkspaceOwnershipTests(unittest.TestCase):
         self.assertEqual(self.w.ownership.release(self.scope(messageIds=[self.message["id"]]))["released"], 1)
         self.w.ownership.claim(self.scope(self.b, files=["src/a.py"]))
 
+    def test_legacy_check_rejects_file_creation_or_replacement_during_lookup(self):
+        target = Path(self.directory.name) / 'legacy.py'
+        replacement = Path(self.directory.name) / 'replacement.py'
+        original = self.w.all
+        for existing in (False, True):
+            with self.subTest(existing=existing):
+                if target.exists():
+                    target.unlink()
+                if existing:
+                    target.write_text('original', encoding='utf-8')
+                replacement.write_text('replacement', encoding='utf-8')
+
+                def changed(kind):
+                    result = original(kind)
+                    if kind == 'file_owner':
+                        replacement.replace(target)
+                    return result
+
+                self.events.clear()
+                with patch.object(self.w, 'all', side_effect=changed):
+                    with self.assertRaisesRegex(ValueError, 'CLI 배정 확인 중'):
+                        self.w.ownership.check_legacy(self.directory.name, {'workers': [{'ownedFiles': ['legacy.py']}]})
+                self.assertEqual(self.events, [])
+                self.assertEqual(original('file_owner'), [])
+
+    def test_legacy_check_rejects_plan_mutation_after_conflict_lookup(self):
+        plan = {'workers': [{'ownedFiles': ['original.py']}]}
+
+        def changed():
+            plan['workers'][0]['ownedFiles'] = ['changed.py']
+            return iter(())
+
+        with patch.object(self.w.ownership, 'legacy_runs', side_effect=changed):
+            with self.assertRaisesRegex(ValueError, '소유 파일 계획'):
+                self.w.ownership.check_legacy(self.directory.name, plan)
+
+    def test_legacy_check_rechecks_earlier_file_after_later_owner_scan(self):
+        first = Path(self.directory.name) / 'first.py'
+        replacement = Path(self.directory.name) / 'next.py'
+        first.write_text('original', encoding='utf-8')
+        replacement.write_text('replacement', encoding='utf-8')
+
+        def changed():
+            replacement.replace(first)
+            return iter(())
+
+        with patch.object(self.w.ownership, 'legacy_runs', side_effect=changed):
+            with self.assertRaisesRegex(ValueError, 'CLI 배정 확인 중'):
+                self.w.ownership.check_legacy(self.directory.name, {'workers': [{'ownedFiles': ['first.py', 'second.py']}]})
+
     def test_claim_rechecks_original_paths_after_conflict_lookup(self):
         original = self.w.all
         changed = False
