@@ -11,6 +11,7 @@ from apps.domains.workspace_skills import WorkspaceSkills
 from apps.domains.workspace_deliveries import WorkspaceDeliveries
 from apps.domains.workspace_skill_editor import WorkspaceSkillEditor
 from apps.domains.workspace_composer_drafts import WorkspaceComposerDrafts
+from apps.domains.workspace_speech_drafts import WorkspaceSpeechDrafts
 from apps.domains.workspace_verifications import WorkspaceVerifications
 from apps.domains.workspace_holidays import holiday_calendars
 from apps.domains.workspace_proposals import WorkspaceProposals
@@ -41,10 +42,16 @@ class AgentWorkspace:
         self.db.execute("CREATE TABLE IF NOT EXISTS workspace_objects (kind TEXT NOT NULL, id TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(kind,id))")
         self.db.execute("CREATE TABLE IF NOT EXISTS workspace_operations (id TEXT PRIMARY KEY, message_id TEXT NOT NULL)")
         self.db.execute("CREATE INDEX IF NOT EXISTS workspace_message_conversation ON workspace_objects(json_extract(data,'$.conversationId'),json_extract(data,'$.createdAt')) WHERE kind='message'")
+        self.db.execute("CREATE INDEX IF NOT EXISTS workspace_file_share_target ON workspace_objects(json_extract(data,'$.targetId'),json_extract(data,'$.fileId')) WHERE kind='file_share'")
+        self.db.execute("CREATE INDEX IF NOT EXISTS workspace_routine_run_history ON workspace_objects(json_extract(data,'$.routineId'),json_extract(data,'$.createdAt') DESC) WHERE kind='routine_run'")
+        self.db.execute("CREATE INDEX IF NOT EXISTS workspace_proposal_status ON workspace_objects(json_extract(data,'$.status')) WHERE kind='proposal'")
+        self.db.execute("CREATE INDEX IF NOT EXISTS workspace_proposal_history ON workspace_objects(COALESCE(json_extract(data,'$.resolvedAt'),json_extract(data,'$.createdAt')) DESC) WHERE kind='proposal' AND json_extract(data,'$.status') IN ('accepted','rejected')")
         self.db.commit()
         with self.db:
             self.db.execute("DELETE FROM workspace_objects WHERE kind='file_owner'")
-            for item in self.all("message"):
+            interrupted = self.db.execute("SELECT data FROM workspace_objects WHERE kind='message' AND json_extract(data,'$.status') IN ('queued','accepted','running','waiting') ORDER BY rowid").fetchall()
+            for (data,) in interrupted:
+                item = json.loads(data)
                 if item.get("status") in {"queued", "accepted", "running", "waiting"}:
                     item["status"] = "interrupted"
                     item["error"] = "앱 종료로 작업이 중단되었습니다. 자동으로 재실행하지 않습니다."
@@ -53,7 +60,9 @@ class AgentWorkspace:
                         if delivery.get("status") not in {"completed", "failed", "interrupted"}:
                             item["deliveries"][target] = {**delivery, "status": "interrupted", "endedAt": time.time(), "error": item["error"]}
                     self.put("message", item)
-            for item in self.all("verification"):
+            claimed = self.db.execute("SELECT data FROM workspace_objects WHERE kind='verification' AND json_extract(data,'$.state')='claimed' ORDER BY rowid").fetchall()
+            for (data,) in claimed:
+                item = json.loads(data)
                 if item.get("state") == "claimed":
                     item.update(state="abandoned", outcome="unverified", limitations="앱 종료 후 미보고 검증입니다. 자동으로 재실행하거나 통과로 간주하지 않습니다.", abandonedAt=time.time())
                     self.put("verification", item)
@@ -72,6 +81,7 @@ class AgentWorkspace:
         self.pdf_text = WorkspacePdfText()
         self.external_actions = WorkspaceExternalActions(self)
         self.teams = WorkspaceTeams(self)
+        self.speech_drafts = WorkspaceSpeechDrafts(self)
 
     def all(self, kind):
         return [json.loads(row[0]) for row in self.db.execute("SELECT data FROM workspace_objects WHERE kind=? ORDER BY rowid", (kind,))]
@@ -111,6 +121,14 @@ class AgentWorkspace:
         return source["id"]
 
     async def call(self, method, params):
+        if method == "workspace.speech.draft.get":
+            return self.speech_drafts.read(params)
+        if method == "workspace.speech.draft.save":
+            return self.speech_drafts.save(params)
+        if method == "workspace.speech.draft.list":
+            return self.speech_drafts.list(params.get("conversationId"))
+        if method == "workspace.speech.draft.discard":
+            return self.speech_drafts.discard(params)
         if method == "workspace.team.list":
             return self.teams.list()
         if method == "workspace.team.save":
@@ -281,7 +299,9 @@ class AgentWorkspace:
         if method == "workspace.runtime.library":
             return self.file_shares.runtime(params)
         if method == "workspace.proposal.list":
-            return self.proposals.list()
+            return self.proposals.list(params.get("pendingOnly", False))
+        if method == "workspace.proposal.page":
+            return self.proposals.page(params)
         if method == "workspace.proposal.resolve":
             return self.proposals.resolve(params)
         if method == "workspace.skill.list":
@@ -309,7 +329,7 @@ class AgentWorkspace:
         if method == "workspace.routine.calendars":
             return holiday_calendars()
         if method == "workspace.routine.retry":
-            return self.routines.events.retry_event(params)
+            return self.routines.retry(params)
         if method == "workspace.template.list":
             return self.all("agent_template")
         if method == "workspace.template.builtins":
@@ -357,7 +377,7 @@ class AgentWorkspace:
         if method == "workspace.routine.run":
             return self.routines.run(params.get("id"), params.get("operationId"))
         if method == "workspace.routine.delete":
-            return self.routines.delete(params.get("id"))
+            return self.routines.delete(params.get("id"), expected_updated_at=params.get("expectedUpdatedAt"))
         if method == "workspace.webhook.rotate":
             return self.routines.events.rotate_webhook_key(params.get("id"))
         if method == "workspace.webhook.receipts":
@@ -561,7 +581,14 @@ class AgentWorkspace:
         if row:
             item = json.loads(row[0])
         else:
-            row = self.db.execute("SELECT json_extract(m.data,'$.conversationId'),json_extract(m.data,'$.senderId'),json_extract(m.data,'$.createdAt'),a.value FROM workspace_objects m,json_each(m.data,'$.attachments') a WHERE m.kind='message' AND 'attachment:'||m.id||':'||json_extract(a.value,'$.id')=? ORDER BY m.rowid,a.key LIMIT 1", (identity,)).fetchone()
+            if not identity.startswith("attachment:"):
+                return None
+            suffix = identity[len("attachment:"):]
+            candidates = [suffix[:position] for position, char in enumerate(suffix) if char == ":"]
+            if not candidates:
+                return None
+            placeholders = ",".join("?" for _ in candidates)
+            row = self.db.execute("SELECT json_extract(m.data,'$.conversationId'),json_extract(m.data,'$.senderId'),json_extract(m.data,'$.createdAt'),a.value FROM workspace_objects m,json_each(m.data,'$.attachments') a WHERE m.kind='message' AND m.id IN (" + placeholders + ") AND 'attachment:'||m.id||':'||json_extract(a.value,'$.id')=? ORDER BY m.rowid,a.key LIMIT 1", (*candidates, identity)).fetchone()
             if not row:
                 return None
             item = {"id": identity, "conversationId": row[0], "senderId": row[1], "createdAt": row[2], "attachment": json.loads(row[3])}
@@ -619,13 +646,15 @@ class AgentWorkspace:
         if cursor is not None and (not isinstance(cursor, dict) or set(cursor) != {"id", "kind", "row", "part"} or not isinstance(cursor["id"], str) or not 1 <= len(cursor["id"]) <= 600 or type(cursor["kind"]) is not int or cursor["kind"] not in {0, 1} or type(cursor["row"]) is not int or not 0 < cursor["row"] <= 2**63 - 1 or type(cursor["part"]) is not int or not 0 <= cursor["part"] <= 2**63 - 1):
             raise ValueError("보관함의 다음 조회 위치를 확인해주세요.")
         query, values = self.library_query(conversation_id, params.get("pinnedOnly", False))
-        position = 0
-        if cursor is not None:
-            boundary = self.db.execute(query + "SELECT position FROM ranked WHERE id=? AND source_kind=? AND source_row=? AND source_part=?", (*values, cursor["id"], cursor["kind"], cursor["row"], cursor["part"])).fetchone()
-            if not boundary:
-                raise ValueError("보관함 목록이나 공유 범위가 바뀌었습니다. 새로고침 후 다시 조회해주세요.")
-            position = boundary[0]
-        rows = self.db.execute(query + "SELECT data,pin_id,pinned_at,id,source_kind,source_row,source_part FROM ranked WHERE position>? ORDER BY position LIMIT 51", (*values, position)).fetchall()
+        if cursor is None:
+            boundary = "SELECT 0 AS position"
+        else:
+            boundary = "SELECT COALESCE((SELECT position FROM ranked WHERE id=? AND source_kind=? AND source_row=? AND source_part=?),-1) AS position"
+            values.extend((cursor["id"], cursor["kind"], cursor["row"], cursor["part"]))
+        rows = self.db.execute(query + ", boundary AS (" + boundary + ") SELECT r.data,r.pin_id,r.pinned_at,r.id,r.source_kind,r.source_row,r.source_part,b.position FROM boundary b LEFT JOIN ranked r ON b.position>=0 AND r.position>b.position ORDER BY r.position LIMIT 51", values).fetchall()
+        if rows and rows[0][7] < 0:
+            raise ValueError("보관함 목록이나 공유 범위가 바뀌었습니다. 새로고침 후 다시 조회해주세요.")
+        rows = [row for row in rows if row[0] is not None]
         items = []
         for row in rows[:50]:
             item = json.loads(row[0])
@@ -634,17 +663,16 @@ class AgentWorkspace:
         return {"items": items, "nextCursor": {"id": last[3], "kind": last[4], "row": last[5], "part": last[6]} if last else None}
 
     def library(self, conversation_id=None):
-        if conversation_id:
-            self.get("conversation", conversation_id)
-        items = self.all("artifact")
-        rows = self.db.execute("SELECT id,json_extract(data,'$.conversationId'),json_extract(data,'$.senderId'),json_extract(data,'$.createdAt'),json_extract(data,'$.attachments') FROM workspace_objects WHERE kind='message' AND json_array_length(data,'$.attachments')>0 ORDER BY rowid")
-        for identity, chat_id, sender, created_at, attachments in rows:
-            items.extend({"id": "attachment:" + identity + ":" + attachment["id"], "conversationId": chat_id,
-                          "senderId": sender, "attachment": attachment, "createdAt": created_at} for attachment in json.loads(attachments))
-        pins = {item["id"]: item for item in self.all("library_pin")}
-        shared = self.file_shares.visible_ids(conversation_id, items) if conversation_id else set()
-        result = [{**item, "readOnlyShared": bool(conversation_id and item["conversationId"] != conversation_id), "pinned": item["id"] in pins, "pinnedAt": pins.get(item["id"], {}).get("updatedAt")} for item in items if not conversation_id or item["conversationId"] == conversation_id or item["id"] in shared]
-        return sorted(result, key=lambda item: (item["pinned"], item["pinnedAt"] or 0, item["createdAt"]), reverse=True)
+        query, values = self.library_query(conversation_id)
+        rows = self.db.execute(query + "SELECT data,pin_id,pinned_at FROM ranked ORDER BY position", values)
+        result = []
+        try:
+            for data, pin_id, pinned_at in rows:
+                item = json.loads(data)
+                result.append({**item, "readOnlyShared": bool(conversation_id and item["conversationId"] != conversation_id), "pinned": pin_id is not None, "pinnedAt": pinned_at})
+        finally:
+            rows.close()
+        return result
 
     def runtime_message(self, params):
         with self.db:

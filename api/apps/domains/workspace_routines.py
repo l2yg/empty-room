@@ -1,5 +1,6 @@
 import asyncio
 import calendar
+import json
 import math
 import time
 import uuid
@@ -119,34 +120,104 @@ class WorkspaceRoutines:
     def list(self):
         result = []
         for routine in self.workspace.all("routine"):
-            history = [item for item in self.workspace.all("routine_run") if item["routineId"] == routine["id"]]
-            history.sort(key=lambda item: item["createdAt"], reverse=True)
+            rows = self.workspace.db.execute("SELECT data FROM workspace_objects WHERE kind='routine_run' AND json_extract(data,'$.routineId')=? ORDER BY json_extract(data,'$.createdAt') DESC,rowid LIMIT 20", (routine["id"],)).fetchall()
+            history = [json.loads(row[0]) for row in rows]
             for run in history:
-                if run.get("messageId"):
-                    message = self.workspace.get("message", run["messageId"])
-                    run["status"] = message["status"]
-                    run["deliveries"] = message.get("deliveries", {})
-                    run["error"] = next((item["error"] for item in run["deliveries"].values() if item.get("error")), message.get("error", ""))
-                elif run["status"] == "dispatching":
-                    run.update(status="interrupted", error="전송 도중 앱이 종료됐습니다. 자동 재실행하지 않습니다.")
+                try:
+                    status, message = self.run_state(routine, run)
+                    run["status"] = status
+                    if message:
+                        run["messageId"] = message["id"]
+                        run["deliveries"] = message.get("deliveries", {})
+                        run["error"] = next((item["error"] for item in run["deliveries"].values() if item.get("error")), message.get("error", ""))
+                    elif status == "interrupted" and not run.get("error"):
+                        run["error"] = "전송이 확인되지 않은 실행입니다. 자동 재실행하지 않습니다."
+                except ValueError:
+                    run.update(status="unconfirmed", error="실행과 메시지 전송 기록을 대조하지 못했습니다. 대화 기록을 확인해주세요. 자동 재실행하지 않습니다.")
+                run.pop("dispatchOwner", None)
             result.append({**routine, "history": history[:20]})
         return result
+
+    def run_state(self, routine, source):
+        w = self.workspace
+        if source.get("routineId") != routine["id"]:
+            raise ValueError("원래 루틴과 실행 기록이 다릅니다.")
+        receipt = w.db.execute("SELECT message_id FROM workspace_operations WHERE id=?", ("routine:" + source["id"],)).fetchone()
+        if receipt and source.get("messageId") and receipt[0] != source["messageId"]:
+            raise ValueError("원래 실행과 전송 영수증이 다릅니다. 대화 기록을 확인해주세요.")
+        message_id = receipt[0] if receipt else source.get("messageId")
+        if message_id:
+            message = w.get("message", message_id)
+            if message["conversationId"] != source.get("conversationId", routine["conversationId"]) or message.get("targets") != [source.get("agentId", routine["agentId"])] or message.get("senderId") != "user":
+                raise ValueError("원래 실행의 전송 연결을 확인할 수 없습니다.")
+            return message["status"], message
+        status = source["status"]
+        if status == "dispatching" and source.get("dispatchOwner") != self.events.dispatch_owner:
+            status = "interrupted"
+        return status, None
+
+    def retry(self, params):
+        w = self.workspace
+        if w.get("routine", params.get("id")).get("trigger"):
+            return self.events.retry_event(params)
+        if set(params) != {"id", "runId", "operationId"}:
+            raise ValueError("재시도할 루틴·실행·요청 ID만 지정해주세요.")
+        now = time.time()
+        with w.db:
+            if not w.db.in_transaction:
+                w.db.execute("BEGIN IMMEDIATE")
+            routine = w.get("routine", params.get("id"))
+            if routine.get("trigger") or w.get("conversation", routine["conversationId"])["archived"]:
+                raise ValueError("보관되지 않은 대화의 시간 예약을 선택해주세요.")
+            operation = "retry:" + w.text(params.get("operationId"), "재시도 ID", 64)
+            row = w.db.execute("SELECT data FROM workspace_objects WHERE kind='routine_run' AND id=?", (routine["id"] + ":" + operation,)).fetchone()
+            if row:
+                previous = json.loads(row[0])
+                if previous.get("retryOf") != params.get("runId"):
+                    raise ValueError("다른 실행에 사용한 재시도 ID입니다.")
+                return previous
+            source = w.get("routine_run", params.get("runId"))
+            if source["routineId"] != routine["id"] or source.get("event"):
+                raise ValueError("현재 시간 예약의 실행 이력을 선택해주세요.")
+            status, _ = self.run_state(routine, source)
+            if status not in {"failed", "interrupted"}:
+                raise ValueError("실패하거나 중단된 시간 예약만 다시 시도할 수 있습니다.")
+            reservation = self.reserve_run(routine["id"], operation, now, False, None, None, None, source["id"])
+        return self.dispatch_reserved(reservation, routine["id"], source["id"])
 
     def save(self, params, now=None, create_id=None, proposal_id=None):
         now = time.time() if now is None else now
         w = self.workspace
+        with w.db:
+            if not w.db.in_transaction:
+                w.db.execute("BEGIN IMMEDIATE")
+            item, changed = self.save_locked(params, now, create_id, proposal_id)
+        if changed:
+            w.publish("routine", item)
+            self.changed.set()
+        return item
+
+    def save_locked(self, params, now, create_id, proposal_id):
+        w = self.workspace
+        if not w.db.in_transaction:
+            raise ValueError("루틴 저장에는 저장 트랜잭션이 필요합니다.")
         if create_id:
-            previous = next((item for item in w.all("routine") if item["id"] == create_id), None)
-            if previous:
-                return previous
+            row = w.db.execute("SELECT data FROM workspace_objects WHERE kind='routine' AND id=?", (create_id,)).fetchone()
+            if row:
+                return json.loads(row[0]), False
         existing = w.get("routine", params["id"]) if params.get("id") else None
+        previous_trigger_type = (existing.get("trigger") or {}).get("type") if existing else None
+        if "expectedUpdatedAt" in params:
+            expected = params["expectedUpdatedAt"]
+            if not existing or type(expected) not in (int, float) or not math.isfinite(expected) or expected != existing["updatedAt"]:
+                raise ValueError("루틴 설정이 변경됐습니다. 목록을 새로고침한 뒤 다시 편집해주세요.")
         item = existing or {"id": create_id or uuid.uuid4().hex, "createdAt": now}
         conversation = w.get("conversation", params.get("conversationId", item.get("conversationId")))
         if conversation["archived"]:
             raise ValueError("보관된 대화에는 루틴을 연결할 수 없습니다.")
         if existing and conversation["id"] != item["conversationId"]:
             raise ValueError("루틴의 대화는 변경할 수 없습니다. 새 루틴을 만드세요.")
-        if not existing and sum(routine["agentId"] == conversation["resultOwnerId"] for routine in w.all("routine")) >= 50:
+        if not existing and w.db.execute("SELECT COUNT(*) FROM workspace_objects WHERE kind='routine' AND json_extract(data,'$.agentId')=?", (conversation["resultOwnerId"],)).fetchone()[0] >= 50:
             raise ValueError("에이전트당 루틴은 최대 50개입니다.")
         enabled = params.get("enabled", item.get("enabled", False))
         if type(enabled) is not bool:
@@ -192,50 +263,26 @@ class WorkspaceRoutines:
             item["lastProposalId"] = proposal_id
         else:
             item.pop("lastProposalId", None)
-        with w.db:
-            if existing and (existing.get("trigger") or {}).get("type") != (trigger or {}).get("type"):
-                w.db.execute("DELETE FROM workspace_objects WHERE kind='webhook_key' AND id=?", (item["id"],))
-            w.put("routine", item)
-        w.publish("routine", item)
-        self.changed.set()
-        return item
+        if existing and previous_trigger_type != (trigger or {}).get("type"):
+            w.db.execute("DELETE FROM workspace_objects WHERE kind='webhook_key' AND id=?", (item["id"],))
+        w.put("routine", item)
+        return item, True
 
     def run(self, identity, operation, now=None, scheduled=False, scheduled_at=None, event=None, skip_reason=None, retry_of=None):
         now = time.time() if now is None else now
         w = self.workspace
-        routine = w.get("routine", identity)
-        operation = w.text(operation, "실행 ID", 80)
-        run_id = routine["id"] + ":" + operation
-        previous = next((item for item in w.all("routine_run") if item["id"] == run_id), None)
-        if previous:
-            trigger = routine.get("trigger") or {}
-            prepared = previous.get("preparedForDispatch") is True and previous.get("preparedOwner") == self.events.dispatch_owner and previous.get("preparedRoutineRevision") == routine.get("updatedAt") and previous.get("status") == "interrupted" and previous.get("event") == event and previous.get("scheduled") is scheduled and previous.get("retryOf") == retry_of and isinstance(event, dict) and event.get("type") in {"document.saved", "webhook"} and trigger.get("type") == event["type"] and routine.get("enabled") is True and (event["type"] != "document.saved" or trigger.get("documentId") == event.get("documentId"))
-            if not prepared:
-                return previous
-        if routine.get("trigger") and event is None:
-            if routine["trigger"]["type"] == "webhook":
-                raise ValueError("웹훅은 이벤트를 수신해 실행합니다. 실패한 요청은 대화에서 명시적으로 다시 시도해주세요.")
-            document = w.get("document", routine["trigger"]["documentId"])
-            event = {"type": "document.saved", "documentId": document["id"], "revision": document["revision"]}
-        run = {"id": run_id, "routineId": identity, "createdAt": now, "status": "dispatching", "scheduled": scheduled}
-        if retry_of:
-            run["retryOf"] = retry_of
-        if event:
-            run["event"] = event
-        active = any(routine["agentId"] in item.get("targets", []) and item["status"] in {"queued", "accepted", "running", "waiting"} for item in w.all("message"))
-        schedule = routine.get("weekly") or routine.get("monthly")
-        excluded = schedule.get("excludeDates", []) if schedule else []
-        dates = [datetime.fromtimestamp(stamp, ZoneInfo(schedule["timeZone"])).date() for stamp in (now, scheduled_at if scheduled_at is not None else now)] if schedule else []
-        if skip_reason:
-            run.update(status="skipped", error=skip_reason)
-        elif scheduled and any(excluded_day(schedule, day) for day in dates):
-            run.update(status="skipped", error="일정의 시간대에서 제외한 날짜이므로 이번 예약을 건너뛰었습니다.")
-        elif active:
-            if not scheduled:
-                raise ValueError("담당 에이전트가 작업 중입니다. 완료 후 실행해주세요.")
-            run.update(status="skipped", error="담당 에이전트가 작업 중이어서 이번 예약을 건너뛰었습니다.")
         with w.db:
-            w.put("routine_run", run)
+            if not w.db.in_transaction:
+                w.db.execute("BEGIN IMMEDIATE")
+            reservation = self.reserve_run(identity, operation, now, scheduled, scheduled_at, event, skip_reason, retry_of)
+        return self.dispatch_reserved(reservation, identity, retry_of)
+
+    def dispatch_reserved(self, reservation, identity, retry_of=None):
+        w = self.workspace
+        if reservation.get("existing"):
+            return reservation["run"]
+        routine, run, event = reservation["routine"], reservation["run"], reservation["event"]
+        run_id = run["id"]
         if run["status"] == "dispatching":
             try:
                 event_context = ""
@@ -255,32 +302,78 @@ class WorkspaceRoutines:
                 run.update(status="failed", error=str(error))
             with w.db:
                 w.put("routine_run", run)
-        history = sorted([item for item in w.all("routine_run") if item["routineId"] == identity], key=lambda item: item["createdAt"], reverse=True)
         with w.db:
-            for old in history[20:]:
-                w.db.execute("DELETE FROM workspace_objects WHERE kind='routine_run' AND id=?", (old["id"],))
+            old_runs = w.db.execute("SELECT id FROM workspace_objects WHERE kind='routine_run' AND json_extract(data,'$.routineId')=? ORDER BY json_extract(data,'$.createdAt') DESC,rowid LIMIT -1 OFFSET 20", (identity,)).fetchall()
+            for (old_id,) in old_runs:
+                w.db.execute("DELETE FROM workspace_objects WHERE kind='routine_run' AND id=?", (old_id,))
         w.publish("routine_run", run)
         return run
 
+    def reserve_run(self, identity, operation, now, scheduled, scheduled_at, event, skip_reason, retry_of):
+        w = self.workspace
+        if not w.db.in_transaction:
+            raise ValueError("루틴 실행 준비에는 저장 트랜잭션이 필요합니다.")
+        routine = w.get("routine", identity)
+        operation = w.text(operation, "실행 ID", 80)
+        run_id = routine["id"] + ":" + operation
+        previous_row = w.db.execute("SELECT data FROM workspace_objects WHERE kind='routine_run' AND id=?", (run_id,)).fetchone()
+        previous = json.loads(previous_row[0]) if previous_row else None
+        if previous:
+            trigger = routine.get("trigger") or {}
+            prepared = previous.get("preparedForDispatch") is True and previous.get("preparedOwner") == self.events.dispatch_owner and previous.get("preparedRoutineRevision") == routine.get("updatedAt") and previous.get("status") == "interrupted" and previous.get("event") == event and previous.get("scheduled") is scheduled and previous.get("retryOf") == retry_of and isinstance(event, dict) and event.get("type") in {"document.saved", "webhook"} and trigger.get("type") == event["type"] and routine.get("enabled") is True and (event["type"] != "document.saved" or trigger.get("documentId") == event.get("documentId"))
+            if not prepared:
+                return {"run": previous, "existing": True}
+        if routine.get("trigger") and event is None:
+            if routine["trigger"]["type"] == "webhook":
+                raise ValueError("웹훅은 이벤트를 수신해 실행합니다. 실패한 요청은 대화에서 명시적으로 다시 시도해주세요.")
+            document = w.get("document", routine["trigger"]["documentId"])
+            event = {"type": "document.saved", "documentId": document["id"], "revision": document["revision"]}
+        run = {"id": run_id, "routineId": identity, "createdAt": now, "status": "dispatching", "scheduled": scheduled, "dispatchOwner": self.events.dispatch_owner, "conversationId": routine["conversationId"], "agentId": routine["agentId"]}
+        if retry_of:
+            run["retryOf"] = retry_of
+        if event:
+            run["event"] = event
+        active = w.db.execute("SELECT 1 FROM workspace_objects WHERE kind='message' AND json_extract(data,'$.status') IN ('queued','accepted','running','waiting') AND EXISTS (SELECT 1 FROM json_each(data,'$.targets') WHERE value=?) LIMIT 1", (routine["agentId"],)).fetchone() is not None
+        schedule = routine.get("weekly") or routine.get("monthly")
+        excluded = schedule.get("excludeDates", []) if schedule else []
+        dates = [datetime.fromtimestamp(stamp, ZoneInfo(schedule["timeZone"])).date() for stamp in (now, scheduled_at if scheduled_at is not None else now)] if schedule else []
+        if skip_reason:
+            run.update(status="skipped", error=skip_reason)
+        elif scheduled and any(excluded_day(schedule, day) for day in dates):
+            run.update(status="skipped", error="일정의 시간대에서 제외한 날짜이므로 이번 예약을 건너뛰었습니다.")
+        elif active:
+            if not scheduled:
+                raise ValueError("담당 에이전트가 작업 중입니다. 완료 후 실행해주세요.")
+            run.update(status="skipped", error="담당 에이전트가 작업 중이어서 이번 예약을 건너뛰었습니다.")
+        w.put("routine_run", run)
+        return {"routine": routine, "run": run, "event": event}
+
     def tick(self, now=None):
         now = time.time() if now is None else now
-        for routine in self.workspace.all("routine"):
-            if not routine["enabled"] or routine.get("trigger") or routine["nextAt"] > now:
-                continue
-            if (routine.get("weekly") or routine.get("monthly") or {}).get("holidayCalendar") and country_holidays is None:
-                if routine["id"] not in self.holiday_errors:
-                    self.workspace.emit({"type": "workspace.error", "message": "공휴일 데이터가 없어 해당 예약을 실행하지 않았습니다. 의존성을 포함한 앱 환경이 필요합니다."})
-                    self.holiday_errors.add(routine["id"])
-                continue
-            slot = routine["nextAt"]
-            interval = routine["intervalSeconds"]
-            weekly = routine.get("weekly")
-            monthly = routine.get("monthly")
-            routine.update(enabled=bool(interval or weekly or monthly), nextAt=next_weekly(weekly, now) if weekly else next_monthly(monthly, now) if monthly else slot + (int((now - slot) // interval) + 1) * interval if interval else slot)
-            with self.workspace.db:
-                self.workspace.put("routine", routine)
+        w = self.workspace
+        candidates = w.db.execute("SELECT id FROM workspace_objects WHERE kind='routine' AND json_extract(data,'$.enabled')=1 AND json_extract(data,'$.trigger') IS NULL AND json_extract(data,'$.nextAt')<=? ORDER BY rowid", (now,)).fetchall()
+        for (identity,) in candidates:
+            with w.db:
+                if not w.db.in_transaction:
+                    w.db.execute("BEGIN IMMEDIATE")
+                row = w.db.execute("SELECT data FROM workspace_objects WHERE kind='routine' AND id=?", (identity,)).fetchone()
+                routine = json.loads(row[0]) if row else None
+                if not routine or not routine["enabled"] or routine.get("trigger") or routine["nextAt"] > now:
+                    continue
+                if (routine.get("weekly") or routine.get("monthly") or {}).get("holidayCalendar") and country_holidays is None:
+                    if identity not in self.holiday_errors:
+                        w.emit({"type": "workspace.error", "message": "공휴일 데이터가 없어 해당 예약을 실행하지 않았습니다. 의존성을 포함한 앱 환경이 필요합니다."})
+                        self.holiday_errors.add(identity)
+                    continue
+                slot = routine["nextAt"]
+                reservation = self.reserve_run(identity, "scheduled:" + str(slot), now, True, slot, None, None, None)
+                interval = routine["intervalSeconds"]
+                weekly = routine.get("weekly")
+                monthly = routine.get("monthly")
+                routine.update(enabled=bool(interval or weekly or monthly), nextAt=next_weekly(weekly, now) if weekly else next_monthly(monthly, now) if monthly else slot + (int((now - slot) // interval) + 1) * interval if interval else slot)
+                w.put("routine", routine)
             self.workspace.publish("routine", routine)
-            self.run(routine["id"], "scheduled:" + str(slot), now, scheduled=True, scheduled_at=slot)
+            self.dispatch_reserved(reservation, identity)
 
     async def loop(self):
         while True:
@@ -296,18 +389,26 @@ class WorkspaceRoutines:
             except asyncio.TimeoutError:
                 pass
 
-    def delete(self, identity, proposal=None):
-        self.workspace.get("routine", identity)
+    def delete(self, identity, proposal=None, expected_updated_at=None):
         with self.workspace.db:
-            if proposal:
-                self.workspace.put("proposal", proposal)
-            self.workspace.db.execute("DELETE FROM workspace_objects WHERE kind='routine' AND id=?", (identity,))
-            self.workspace.db.execute("DELETE FROM workspace_objects WHERE kind='routine_event_state' AND id=?", (identity,))
-            self.workspace.db.execute("DELETE FROM workspace_objects WHERE kind='webhook_key' AND id=?", (identity,))
-            self.workspace.db.execute("DELETE FROM workspace_objects WHERE kind='webhook_receipt' AND id LIKE ?", (identity + ":%",))
-            for run in self.workspace.all("routine_run"):
-                if run["routineId"] == identity:
-                    self.workspace.db.execute("DELETE FROM workspace_objects WHERE kind='routine_run' AND id=?", (run["id"],))
+            if not self.workspace.db.in_transaction:
+                self.workspace.db.execute("BEGIN IMMEDIATE")
+            self.delete_locked(identity, proposal, expected_updated_at)
         self.changed.set()
         self.workspace.emit({"type": "workspace.routine.deleted", "id": identity})
         return {}
+
+    def delete_locked(self, identity, proposal=None, expected_updated_at=None):
+        w = self.workspace
+        if not w.db.in_transaction:
+            raise ValueError("루틴 삭제에는 저장 트랜잭션이 필요합니다.")
+        current = w.get("routine", identity)
+        if expected_updated_at is not None and (type(expected_updated_at) not in (int, float) or not math.isfinite(expected_updated_at) or expected_updated_at != current["updatedAt"]):
+            raise ValueError("루틴 설정이 변경됐습니다. 목록을 새로고침한 뒤 다시 삭제해주세요.")
+        if proposal:
+            w.put("proposal", proposal)
+        w.db.execute("DELETE FROM workspace_objects WHERE kind='routine' AND id=?", (identity,))
+        w.db.execute("DELETE FROM workspace_objects WHERE kind='routine_event_state' AND id=?", (identity,))
+        w.db.execute("DELETE FROM workspace_objects WHERE kind='webhook_key' AND id=?", (identity,))
+        w.db.execute("DELETE FROM workspace_objects WHERE kind='webhook_receipt' AND id LIKE ?", (identity + ":%",))
+        w.db.execute("DELETE FROM workspace_objects WHERE kind='routine_run' AND json_extract(data,'$.routineId')=?", (identity,))

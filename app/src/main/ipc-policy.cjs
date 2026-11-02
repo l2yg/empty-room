@@ -22,6 +22,8 @@ for(const action of ['delete','restore'])workspaceMethods.add('workspace.agent.'
 workspaceMethods.add('workspace.library');
 workspaceMethods.add('workspace.library.page');
 for(const action of ['status','transcribe','cancel'])workspaceMethods.add('workspace.speech.'+action);
+for(const action of ['get','save','list','discard'])workspaceMethods.add('workspace.speech.draft.'+action);
+for(const action of ['select','segment','release'])workspaceMethods.add('workspace.speech.wav.'+action);
 workspaceMethods.add('workspace.library.pin');
 workspaceMethods.add('workspace.table.download');
 workspaceMethods.add('workspace.webhook.rotate');
@@ -40,6 +42,7 @@ workspaceMethods.add('workspace.approval.list');
 workspaceMethods.add('workspace.approval.open');
 for(const method of ['workspace.routine.list','workspace.routine.save','workspace.routine.run','workspace.routine.delete'])workspaceMethods.add(method);
 workspaceMethods.add('workspace.routine.retry');
+for(const action of ['inspect','download','cancel'])workspaceMethods.add('workspace.audio.'+action);
 workspaceMethods.add('workspace.document.shares');
 workspaceMethods.add('workspace.document.share');
 workspaceMethods.add('workspace.document.share-history');
@@ -63,7 +66,7 @@ for(const action of ['get','save'])workspaceMethods.add('workspace.skill.editor.
 for(const action of ['list','get','delete'])workspaceMethods.add('workspace.skill.editor.history.'+action);
 for(const action of ['list','delete'])workspaceMethods.add('workspace.skill.demonstration.'+action);
 for(const method of ['workspace.skill.list','workspace.skill.save','workspace.skill.delete','workspace.skill.demonstration'])workspaceMethods.add(method);
-for(const method of ['workspace.proposal.list','workspace.proposal.resolve'])workspaceMethods.add(method);
+for(const method of ['workspace.proposal.list','workspace.proposal.resolve','workspace.proposal.page'])workspaceMethods.add(method);
 for(const method of ['workspace.memory.search','workspace.memory.read','workspace.memory.remember','workspace.memory.forget'])workspaceMethods.add(method);
 workspaceMethods.add('workspace.execution.list');
 workspaceMethods.add('workspace.provider.models');

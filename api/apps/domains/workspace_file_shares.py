@@ -65,11 +65,19 @@ class WorkspaceFileShares:
         if target["archived"]:
             return set()
         files = {item["id"]: item for item in sources}
-        rows = w.db.execute("SELECT s.data FROM workspace_objects s JOIN workspace_objects c ON c.kind='conversation' AND c.id=json_extract(s.data,'$.conversationId') WHERE s.kind='file_share' AND json_extract(s.data,'$.targetId')=? AND json_extract(c.data,'$.archived')=0", (conversation_id,))
-        return {item["fileId"] for item in (json.loads(row[0]) for row in rows)
-                if item["fileId"] in files
-                and files[item["fileId"]]["conversationId"] == item["conversationId"]
-                and files[item["fileId"]]["attachment"]["id"] == item.get("attachmentId")}
+        identities = list(files)
+        visible = set()
+        for start in range(0, len(identities), 400):
+            batch = identities[start:start + 400]
+            placeholders = ",".join("?" for _ in batch)
+            rows = w.db.execute("SELECT json_extract(s.data,'$.fileId'),json_extract(s.data,'$.conversationId'),json_extract(s.data,'$.attachmentId') FROM workspace_objects s JOIN workspace_objects c ON c.kind='conversation' AND c.id=json_extract(s.data,'$.conversationId') WHERE s.kind='file_share' AND json_extract(s.data,'$.targetId')=? AND json_extract(s.data,'$.fileId') IN (" + placeholders + ") AND json_extract(c.data,'$.archived')=0", (conversation_id, *batch))
+            try:
+                for file_id, owner_id, attachment_id in rows:
+                    if files[file_id]["conversationId"] == owner_id and files[file_id]["attachment"]["id"] == attachment_id:
+                        visible.add(file_id)
+            finally:
+                rows.close()
+        return visible
 
     def runtime(self, params):
         w = self.workspace

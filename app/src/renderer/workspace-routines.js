@@ -57,7 +57,7 @@
   function schedule(routine){return routine.trigger?(routine.trigger.type==='webhook'?'웹훅 수신':'문서 저장 · '+(documents.find(item=>item.id===routine.trigger.documentId)?.title||'삭제된 문서'))+' · 최소 '+routine.trigger.cooldownSeconds+'초 · UTC 하루 '+routine.trigger.maxDailyRuns+'회':routine.monthly?'매월 '+(routine.monthly.day==='last'?'말일':routine.monthly.day+'일')+' '+routine.monthly.time+' · '+routine.monthly.timeZone:routine.weekly?routine.weekly.weekdays.map(day=>dayNames[day]).join('·')+' '+routine.weekly.time+' · '+routine.weekly.timeZone:routine.intervalSeconds?'매 '+routine.intervalSeconds/60+'분':'한 번';}
   function date(value,timeZone){return new Date(value*1000).toLocaleString('ko-KR',{year:'numeric',month:'short',day:'numeric',hour:'2-digit',minute:'2-digit',...(timeZone?{timeZone,timeZoneName:'short'}:{})});}
   function localDate(value){const time=new Date(value*1000);return new Date(time-time.getTimezoneOffset()*60000).toISOString().slice(0,16);}
-  const labels={queued:'전달 대기',accepted:'전달됨',running:'작업 중',completed:'완료',failed:'실패',interrupted:'중단',skipped:'건너뜀',waiting:'확인 대기',dispatching:'전달 중'};
+  const labels={queued:'전달 대기',accepted:'전달됨',running:'작업 중',completed:'완료',failed:'실패',interrupted:'중단',skipped:'건너뜀',waiting:'확인 대기',dispatching:'전달 중',unconfirmed:'전송 확인 필요'};
   async function load(){
     const current=++version;error.textContent='';
     try{const [items,data,library,pages,calendars]=await Promise.all([api('workspace.routine.list'),api('workspace.snapshot'),api('workspace.skill.list'),api('workspace.document.list'),api('workspace.routine.calendars')]);if(current!==version)return;routines=items;snapshot=data;skills=library;documents=pages;calendarInfo=calendars;render();}
@@ -80,11 +80,11 @@
       const ranges=(routine.weekly||routine.monthly)?.excludeRanges;if(ranges?.length)section.append(node('p','muted','제외 기간 · '+ranges.map(period=>period.start+' ~ '+period.end).join(', ')));
       if(routine.skillIds?.length)section.append(node('p','muted','스킬 · '+routine.skillIds.map(id=>skills.find(skill=>skill.id===id)?.name||'삭제된 스킬').join(', ')));
       const controls=node('div','detail-actions');controls.append(
-        action(routine.enabled?'일시정지':'자동 실행 켜기',()=>api('workspace.routine.save',{id:routine.id,enabled:!routine.enabled})),
+        action(routine.enabled?'일시정지':'자동 실행 켜기',()=>api('workspace.routine.save',{id:routine.id,enabled:!routine.enabled,expectedUpdatedAt:routine.updatedAt})),
         ...(routine.trigger?.type==='webhook'?[]:[action('지금 실행',()=>api('workspace.routine.run',{id:routine.id,operationId:crypto.randomUUID()}))]),
         button('대화 열기',()=>{dialog.close();window.dispatchEvent(new CustomEvent('workspace:open-conversation',{detail:routine.conversationId}));}),
         button('편집',()=>edit(routine)),
-        action('삭제',()=>{if(!confirm('루틴을 삭제할까요? 실행 중인 작업은 대화에서 별도로 중단할 수 있습니다.'))return;return api('workspace.routine.delete',{id:routine.id});})
+        action('삭제',()=>{if(!confirm('루틴을 삭제할까요? 실행 중인 작업은 대화에서 별도로 중단할 수 있습니다.'))return;return api('workspace.routine.delete',{id:routine.id,expectedUpdatedAt:routine.updatedAt});})
       );section.append(controls);
       const history=node('details','routine-history');history.dataset.routineId=routine.id;history.open=opened.has(routine.id);history.append(node('summary','','최근 실행 · '+routine.history.length));
       for(const run of routine.history){
@@ -92,6 +92,10 @@
         if(run.event?.type==='document.saved')row.append(node('small','muted','문서 저장 버전 '+run.event.revision));
         const documentChanged=run.event?.type==='document.saved'&&run.event.documentId!==routine.trigger?.documentId;
         if(documentChanged)row.append(node('p','field-help','현재 대상 문서가 달라 이 기록을 다시 실행할 수 없습니다.'));
+        if(!routine.trigger&&!run.event&&['failed','interrupted'].includes(run.status)){
+          if(retried.has(run.id))row.append(node('p','field-help','재시도 요청을 만들었습니다. 새 실행 이력을 확인하세요.'));
+          else{const retry=button('이 예약 다시 시도',async()=>{if(retryPending.has(run.id)||!confirm('이 실패/중단 기록을 현재 루틴 설정으로 한 번 다시 실행할까요? 자동 실행 설정과 다음 예약 시각은 바꾸지 않습니다. 이전 외부 동작이 중복될 수 있으며 기존 승인 조건을 적용합니다.'))return;retryPending.add(run.id);retry.disabled=true;error.textContent='';try{if(!retryOperations.has(run.id))retryOperations.set(run.id,crypto.randomUUID());await api('workspace.routine.retry',{id:routine.id,runId:run.id,operationId:retryOperations.get(run.id)});retried.add(run.id);await load();}catch(reason){error.textContent=reason.message;}finally{retryPending.delete(run.id);retry.disabled=false;}});retry.disabled=retryPending.has(run.id);row.append(retry);}
+        }
         if(routine.enabled&&['webhook','document.saved'].includes(routine.trigger?.type)&&run.event?.type===routine.trigger.type&&!documentChanged&&['failed','interrupted'].includes(run.status)){
           if(retried.has(run.id))row.append(node('p','field-help','재시도 요청을 만들었습니다. 새 실행 이력을 확인하세요.'));
           else{const documentRetry=run.event.type==='document.saved',retry=button(documentRetry?'이 문서 버전 다시 시도':'이 이벤트 다시 시도',async()=>{const source=documentRetry?'기록된 문서 저장 버전 '+run.event.revision+'을':'저장된 이벤트를';if(retryPending.has(run.id)||!confirm(source+' 현재 루틴 설정으로 다시 실행할까요? 외부 동작이 중복될 수 있습니다. 최소 간격·일일 한도와 기존 승인 조건을 적용합니다.'+(documentRetry?' 기록된 문서 버전이 없으면 최신 버전으로 대체하지 않고 거절합니다.':'')))return;retryPending.add(run.id);retry.disabled=true;error.textContent='';try{if(!retryOperations.has(run.id))retryOperations.set(run.id,crypto.randomUUID());await api('workspace.routine.retry',{id:routine.id,runId:run.id,operationId:retryOperations.get(run.id)});retried.add(run.id);await load();}catch(reason){error.textContent=reason.message;}finally{retryPending.delete(run.id);retry.disabled=false;}});retry.disabled=retryPending.has(run.id);row.append(retry);}
@@ -124,6 +128,7 @@
       for(const calendar of [params.weekly,params.monthly])if(calendar&&holidayCountry.value)calendar.holidayCalendar={country:holidayCountry.value,subdivision:holidaySubdivision.value||null,observed:holidayObserved.checked};
       params.trigger=['event','webhook'].includes(mode.value)?{type:mode.value==='webhook'?'webhook':'document.saved',...(mode.value==='event'?{documentId:eventDocument.value}:{}),cooldownSeconds:Number(cooldown.value),maxDailyRuns:Number(dailyLimit.value)}:null;
       if(!['weekly','monthly','event','webhook'].includes(mode.value)&&(!editing||next.value!==localDate(editing.nextAt)))params.nextAt=new Date(next.value).getTime()/1000;
+      if(editing)params.expectedUpdatedAt=editing.updatedAt;
       await api('workspace.routine.save',params);form.hidden=true;list.hidden=false;await load();
     }catch(reason){error.textContent=reason.message;}finally{save.disabled=false;}
   };

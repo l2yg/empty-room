@@ -1,3 +1,4 @@
+import json
 import re
 import time
 import uuid
@@ -18,10 +19,22 @@ class WorkspaceSkills:
 
     def save(self, params, create_id=None, proposal_id=None):
         w = self.workspace
+        with w.db:
+            if not w.db.in_transaction:
+                w.db.execute("BEGIN IMMEDIATE")
+            item, changed = self.save_locked(params, create_id, proposal_id)
+        if changed:
+            w.publish("skill", item)
+        return item
+
+    def save_locked(self, params, create_id=None, proposal_id=None):
+        w = self.workspace
+        if not w.db.in_transaction:
+            raise ValueError("스킬 저장에는 저장 트랜잭션이 필요합니다.")
         if create_id:
-            previous = next((item for item in w.all("skill") if item["id"] == create_id), None)
-            if previous:
-                return previous
+            row = w.db.execute("SELECT data FROM workspace_objects WHERE kind='skill' AND id=?", (create_id,)).fetchone()
+            if row:
+                return json.loads(row[0]), False
         item = w.get("skill", params["id"]) if params.get("id") else {"id": create_id or uuid.uuid4().hex, "createdAt": time.time()}
         if params.get("id") and "expectedUpdatedAt" in params and (type(params["expectedUpdatedAt"]) not in {int, float} or params["expectedUpdatedAt"] != item.get("updatedAt")):
             raise ValueError("다른 편집에서 원본 스킬이 변경됐습니다. 현재 편집 초안은 유지합니다. 목록을 다시 열어 확인해주세요.")
@@ -50,18 +63,8 @@ class WorkspaceSkills:
             item["lastProposalId"] = proposal_id
         else:
             item.pop("lastProposalId", None)
-        with w.db:
-            if not w.db.in_transaction:
-                w.db.execute("BEGIN IMMEDIATE")
-            if params.get("id"):
-                current = w.get("skill", params["id"])
-                if "expectedUpdatedAt" in params and current.get("updatedAt") != params["expectedUpdatedAt"]:
-                    raise ValueError("저장 중 원본 스킬이 변경됐습니다. 현재 편집 초안은 유지합니다.")
-            if any(skill["id"] != item["id"] and skill["name"].casefold() == name.casefold() for skill in w.all("skill")):
-                raise ValueError("저장 중 같은 이름의 스킬이 추가됐습니다. 다른 이름으로 저장해주세요.")
-            w.put("skill", item)
-        w.publish("skill", item)
-        return item
+        w.put("skill", item)
+        return item, True
 
     def demonstration(self, params):
         w = self.workspace
@@ -167,19 +170,29 @@ class WorkspaceSkills:
         return result
 
     def delete(self, identity, proposal=None):
-        self.workspace.get("skill", identity)
-        paused = []
         with self.workspace.db:
-            if proposal:
-                self.workspace.put("proposal", proposal)
-            self.workspace.db.execute("DELETE FROM workspace_objects WHERE kind='skill' AND id=?", (identity,))
-            for routine in self.workspace.all("routine"):
-                if identity in routine.get("skillIds", []) and routine["enabled"]:
-                    routine["enabled"] = False
-                    self.workspace.put("routine", routine)
-                    paused.append(routine)
+            if not self.workspace.db.in_transaction:
+                self.workspace.db.execute("BEGIN IMMEDIATE")
+            paused = self.delete_locked(identity, proposal)
         for routine in paused:
             self.workspace.publish("routine", routine)
         self.workspace.routines.changed.set()
         self.workspace.emit({"type": "workspace.skill.deleted", "id": identity})
         return {}
+
+    def delete_locked(self, identity, proposal=None):
+        w = self.workspace
+        if not w.db.in_transaction:
+            raise ValueError("스킬 삭제에는 저장 트랜잭션이 필요합니다.")
+        w.get("skill", identity)
+        if proposal:
+            w.put("proposal", proposal)
+        w.db.execute("DELETE FROM workspace_objects WHERE kind='skill' AND id=?", (identity,))
+        rows = w.db.execute("SELECT data FROM workspace_objects WHERE kind='routine' AND json_extract(data,'$.enabled')=1 AND EXISTS (SELECT 1 FROM json_each(data,'$.skillIds') WHERE value=?) ORDER BY rowid", (identity,)).fetchall()
+        paused = []
+        for (data,) in rows:
+            routine = json.loads(data)
+            routine["enabled"] = False
+            w.put("routine", routine)
+            paused.append(routine)
+        return paused

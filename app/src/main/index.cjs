@@ -1,5 +1,6 @@
 const { app, BrowserWindow, ipcMain, dialog, shell, Menu, clipboard, nativeImage, protocol, safeStorage } = require('electron');
 const { installMediaProtocol } = require('./workspace-media.cjs');
+const { AudioAnalysis,exportAudio } = require('./workspace-audio-trim.cjs');
 const { captureToolResult } = require('./workspace-tool-results.cjs');
 const { WorkspaceVault } = require('./workspace-vault.cjs');
 const { WorkspaceVaultAuditOutbox } = require('./workspace-vault-audit-outbox.cjs');
@@ -30,6 +31,7 @@ const { WorkspaceRemoteUploads } = require('./workspace-remote-uploads.cjs');
 const { WorkspaceRemoteUploadBridge } = require('./workspace-remote-upload-bridge.cjs');
 const { WorkspaceWebhookSignatures } = require('./workspace-webhook-signatures.cjs');
 const { WorkspaceSpeech } = require('./workspace-speech.cjs');
+const { WorkspaceSpeechWav } = require('./workspace-speech-wav.cjs');
 const { EmbeddedBrowsers, prepareBrowserProcess, openBrowserWindow } = require('./embedded-browser.cjs');
 
 const browserProcess = process.argv.includes('--room-browser');
@@ -85,6 +87,8 @@ let workspaceRuntime;
 let workspaceWebhooks;
 let workspaceWebhookSignatures;
 let workspaceSpeech;
+let workspaceSpeechWav;
+let audioAnalysis;
 let mainWindowReady=false,focusRequested=false;
 
 function focusMainWindow(){
@@ -178,6 +182,8 @@ app.whenReady().then(async () => {
   workspaceRemote=new WorkspaceRemote(backend,{receiveWebhook:(req,res,active)=>workspaceWebhooks.handleHttps(req,res,active),uploadBridge:workspaceRemoteUploadBridge,readDownload:(id,options)=>readRemoteDownload(fileId=>chatAttachments.metadata(fileId),id,options),readAttachment:(id,options)=>{if(chatAttachments.metadata(id).path!==options.expectedPath)throw new Error('등록된 파일 경로가 변경됐습니다.');return chatAttachments.readForModel(id,options);}});
   workspaceWebhookSignatures=new WorkspaceWebhookSignatures(app,safeStorage,backend);
   workspaceSpeech=new WorkspaceSpeech();
+  workspaceSpeechWav=new WorkspaceSpeechWav();
+  audioAnalysis=new AudioAnalysis();
   workspaceWebhooks=new WorkspaceWebhooks({backend,signatures:workspaceWebhookSignatures,publish:event=>publishRoom('room:event',event)});
   agentRegistry ||= new AgentRegistry(app, findCodex);
   embeddedBrowsers = new EmbeddedBrowsers(app);
@@ -234,7 +240,10 @@ app.whenReady().then(async () => {
       const answer=await nativeDialog(event,parent=>dialog.showMessageBox(parent,{type:'warning',title:'팀 자료 공유',message:params.allowUploads===true?'팀 멤버의 대화 작업 요청과 파일 업로드를 허용할까요?':params.access==='use'?'팀 멤버의 대화 조회와 에이전트 작업 요청을 허용할까요?':params.access==='edit'?'팀 멤버의 문서 이름과 본문 편집을 허용할까요?':params.access==='download'?'조회자를 포함한 팀 멤버의 원본 파일 내려받기를 허용할까요?':'이 자료를 팀 멤버에게 공유할까요?',detail:'자료: '+String(params.kind)+' / '+String(params.resourceId)+'\n팀: '+String(params.teamId)+'\n허용 범위: '+String(params.access)+'\n파일 업로드: '+(params.allowUploads===true?'별도 허용':'허용 안 함')+'\n현재와 이후의 자료가 공유됩니다. 작업 요청은 이 PC의 에이전트/프로젝트에 영향을 줄 수 있습니다. 업로드 파일은 앱 전용 저장소와 해당 대화의 보관함에 등록되며 파일 등록만으로 모델을 실행하지 않습니다. 문서 편집은 버전 이력에 저장되고 문서 변경 루틴을 시작할 수 있습니다. 조회자는 읽기만 가능하지만 내려받기를 허용하면 원본 사본을 보관할 수 있습니다. 이미 읽거나 내려받은 내용과 실행된 외부 효과는 회수로 되돌릴 수 없습니다.',buttons:['취소','이 범위로 공유'],defaultId:0,cancelId:0,noLink:true}));
       if(answer.response!==1)return {canceled:true};trusted(event);return backend.request(method,params);
     }
-    if(method.startsWith('workspace.speech.')){
+    if(method==='workspace.speech.wav.select'){if(Object.keys(params).length)throw new Error('파일 선택에는 추가 항목을 지정하지 마세요.');return workspaceSpeechWav.select(event.sender,options=>nativeDialog(event,parent=>dialog.showOpenDialog(parent,options)));}
+    if(method==='workspace.speech.wav.segment')return workspaceSpeechWav.segment(event.sender,params);
+    if(method==='workspace.speech.wav.release'){if(Object.keys(params).some(key=>key!=='token')||typeof params.token!=='string')throw new Error('해제할 WAV 선택을 확인해주세요.');return workspaceSpeechWav.release(event.sender,params.token);}
+    if(method.startsWith('workspace.speech.')&&!method.startsWith('workspace.speech.draft.')&&!method.startsWith('workspace.speech.wav.')){
       const action=method.slice('workspace.speech.'.length),keys=action==='transcribe'?['jobId','culture','bytes']:['jobId'];
       if(!params||typeof params!=='object'||Array.isArray(params)||Object.keys(params).some(key=>!keys.includes(key))||typeof params.jobId!=='string'||!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(params.jobId))throw new Error('음성 처리 요청 항목을 확인해주세요.');
       if(action==='cancel')return workspaceSpeech.cancel(event.sender,params.jobId);
@@ -577,6 +586,9 @@ app.whenReady().then(async () => {
     if(method==='workspace.document.download')return exportDocument({backend,showSaveDialog:options=>nativeDialog(event,parent=>dialog.showSaveDialog(parent,options)),writeFile:fs.promises.writeFile},params);
     if(method==='workspace.file.download')return downloadAttachment({attachments:chatAttachments,showSaveDialog:options=>nativeDialog(event,parent=>dialog.showSaveDialog(parent,options)),copyFile:fs.promises.copyFile},params?.id);
     if(method==='workspace.table.download')return exportTable({attachments:chatAttachments,showSaveDialog:options=>nativeDialog(event,parent=>dialog.showSaveDialog(parent,options)),writeFile:fs.promises.writeFile},params);
+    if(method==='workspace.audio.inspect')return audioAnalysis.inspect(event.sender,chatAttachments,params);
+    if(method==='workspace.audio.cancel'){if(Object.keys(params).some(key=>key!=='analysisId'))throw new Error('취소할 오디오 분석 식별자만 지정해주세요.');return audioAnalysis.cancel(event.sender,params.analysisId);}
+    if(method==='workspace.audio.download')return exportAudio({attachments:chatAttachments,showSaveDialog:options=>nativeDialog(event,parent=>dialog.showSaveDialog(parent,options)),writeFile:fs.promises.writeFile},params);
     if(method==='workspace.provider.status')return workspaceRuntime.status();
     if(method==='workspace.provider.models')return workspaceRuntime.models();
     if(method==='workspace.mcp.list')return workspaceRuntime.mcpServers(params);
@@ -746,6 +758,8 @@ app.on('before-quit', event => {
   if (closing) return;
   if(window&&!window.isDestroyed()){requestWindowClose();return;}
   closing = true;
+  audioAnalysis?.close();
+  workspaceSpeechWav?.close();
   (async () => {
     const failures = [];
     for (const stop of [() => workspaceRemote?.stop(), () => workspaceRemoteUploadBridge?workspaceRemoteUploadBridge.close():workspaceRemoteUploads?.close(), () => workspaceWebhooks?.stop(), () => workspaceWebhookSignatures?.flush(), () => workspaceSpeech?.close(), () => vaultAuditOutbox?.close(), () => workspaceRuntime?.close(), () => embeddedBrowsers?.close(), () => orchestrator?.close({ terminate: false }), () => terminals?.close(), () => backend?.close()]) {

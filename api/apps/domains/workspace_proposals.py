@@ -15,18 +15,64 @@ class WorkspaceProposals:
             with self.workspace.db:
                 if not self.workspace.db.in_transaction:
                     self.workspace.db.execute("BEGIN IMMEDIATE")
-                item = self.workspace.get("proposal", item["id"])
-                if item["status"] != "pending":
-                    return item
-                row = self.workspace.db.execute("SELECT data FROM workspace_objects WHERE kind=? AND id=?", (item["kind"], item.get("targetId", item["id"]))).fetchone()
-                target = json.loads(row[0]) if row else None
-                if target and (not item.get("targetId") or target.get("lastProposalId") == item["id"]):
-                    item.update(status="accepted", resultId=target["id"], resolvedAt=time.time(), appliedPayload={key: target[key] for key in item["payload"] if key in target}, enabled=target.get("enabled", item["agentId"] in target.get("enabledAgentIds", [])))
-                    self.workspace.put("proposal", item)
+                item = self.reconcile_locked(item["id"])
         return item
 
-    def list(self):
-        return [self.reconcile(item) for item in self.workspace.all("proposal")]
+    def reconcile_locked(self, identity):
+        w = self.workspace
+        if not w.db.in_transaction:
+            raise ValueError("초안 처리 복구에는 저장 트랜잭션이 필요합니다.")
+        item = w.get("proposal", identity)
+        if item["status"] != "pending" or item.get("action") == "delete":
+            return item
+        row = w.db.execute("SELECT data FROM workspace_objects WHERE kind=? AND id=?", (item["kind"], item.get("targetId", item["id"]))).fetchone()
+        target = json.loads(row[0]) if row else None
+        if target and target.get("lastProposalId") == item["id"]:
+            item.update(status="accepted", resultId=target["id"], resolvedAt=time.time(), appliedPayload={key: target[key] for key in item["payload"] if key in target}, enabled=target.get("enabled", item["agentId"] in target.get("enabledAgentIds", [])))
+            w.put("proposal", item)
+        return item
+
+    def list(self, pending_only=False):
+        if type(pending_only) is not bool:
+            raise ValueError("검토 대기 초안 조회 여부를 확인해주세요.")
+        if not pending_only:
+            return [self.reconcile(item) for item in self.workspace.all("proposal")]
+        result = []
+        with self.workspace.db:
+            if not self.workspace.db.in_transaction:
+                self.workspace.db.execute("BEGIN IMMEDIATE")
+            rows = self.workspace.db.execute("SELECT id FROM workspace_objects WHERE kind='proposal' AND json_extract(data,'$.status')='pending' ORDER BY rowid").fetchall()
+            for (identity,) in rows:
+                item = self.reconcile_locked(identity)
+                if item["status"] == "pending":
+                    result.append(item)
+        return result
+
+    def page(self, params):
+        if set(params) - {"cursor"}:
+            raise ValueError("처리 이력의 조회 위치만 지정해주세요.")
+        cursor = params.get("cursor")
+        if cursor is not None and (not isinstance(cursor, dict) or set(cursor) != {"id", "at", "row"} or not isinstance(cursor["id"], str) or not 1 <= len(cursor["id"]) <= 240 or type(cursor["at"]) not in {int, float} or not math.isfinite(cursor["at"]) or cursor["at"] < 0 or type(cursor["row"]) is not int or not 0 < cursor["row"] <= 2**63 - 1):
+            raise ValueError("초안 처리 이력의 조회 위치를 확인해주세요.")
+        w = self.workspace
+        stamp = "COALESCE(json_extract(data,'$.resolvedAt'),json_extract(data,'$.createdAt'))"
+        condition, values = "", []
+        with w.db:
+            if not w.db.in_transaction:
+                w.db.execute("BEGIN")
+            if cursor is not None:
+                boundary = w.db.execute("SELECT rowid," + stamp + " FROM workspace_objects WHERE kind='proposal' AND id=? AND json_extract(data,'$.status') IN ('accepted','rejected')", (cursor["id"],)).fetchone()
+                if not boundary or boundary[0] != cursor["row"] or boundary[1] != cursor["at"]:
+                    raise ValueError("처리 이력이 변경됐습니다. 새로고침 후 다시 조회해주세요.")
+                condition = " AND (" + stamp + "<? OR (" + stamp + "=? AND rowid<?))"
+                values = [cursor["at"], cursor["at"], cursor["row"]]
+            rows = w.db.execute("SELECT data,rowid," + stamp + " FROM workspace_objects WHERE kind='proposal' AND json_extract(data,'$.status') IN ('accepted','rejected')" + condition + " ORDER BY " + stamp + " DESC,rowid DESC LIMIT 51", values).fetchall()
+        last = rows[49] if len(rows) > 50 else None
+        items = [json.loads(row[0]) for row in rows[:50]]
+        for item in items:
+            item.pop("fingerprint", None)
+            item.pop("resolveDigest", None)
+        return {"items": items, "nextCursor": {"id": items[-1]["id"], "at": last[2], "row": last[1]} if last else None}
 
     def create(self, params):
         w = self.workspace
@@ -47,7 +93,7 @@ class WorkspaceProposals:
             if previous.get("sourceMessageId") is not None and previous["sourceMessageId"] != source_id:
                 raise ValueError("같은 초안 요청의 출발 작업을 변경할 수 없습니다.")
             return self.reconcile(previous)
-        if sum(item["status"] == "pending" for item in self.list()) >= 100:
+        if len(self.list(pending_only=True)) >= 100:
             raise ValueError("검토 대기 초안이 많습니다. 기존 초안을 정리해주세요.")
         kind = params.get("kind")
         source = params.get("payload")
@@ -119,55 +165,79 @@ class WorkspaceProposals:
 
     def resolve(self, params):
         w = self.workspace
-        item = self.reconcile(w.get("proposal", params.get("id")))
-        approved = params.get("approved")
-        if type(approved) is not bool:
-            raise ValueError("저장 여부를 확인해주세요.")
-        if item["status"] != "pending":
-            if (item["status"] == "accepted") == approved:
-                return item
-            raise ValueError("이미 처리한 초안입니다.")
-        if approved:
-            conversation = w.get("conversation", item["conversationId"])
-            if conversation["archived"]:
-                raise ValueError("보관된 대화의 초안입니다. 대화를 복원한 뒤 저장해주세요.")
-            agent = w.get("agent", item["agentId"])
-            if agent["id"] not in conversation["members"] or not agent["canCommunicate"]:
-                raise ValueError("제안한 에이전트의 현재 대화 권한을 확인해주세요.")
-            source = params.get("changes", {})
-            if not isinstance(source, dict):
-                raise ValueError("수정 내용을 확인해주세요.")
-            allowed = {"name", "description", "instructions", "inputVariables"} if item["kind"] == "skill" else {"title", "instructions", "nextAt", "intervalSeconds", "weekly", "monthly", "trigger"}
-            if set(source) - allowed:
-                raise ValueError("초안의 대화·소유자·사용 대상을 변경할 수 없습니다.")
-            payload = {**item["payload"], **source}
-            enabled = params.get("enabled", False)
-            if type(enabled) is not bool:
-                raise ValueError("사용 설정은 참/거짓이어야 합니다.")
-            target = None
-            if item.get("targetId"):
-                target = w.get(item["kind"], item["targetId"])
-                if target != item["before"]:
-                    raise ValueError("대상이 초안 작성 후 변경됐습니다. 최신 내용으로 다시 제안해주세요.")
-            if item.get("action") == "delete":
-                if source or enabled:
-                    raise ValueError("삭제 검토에서는 수정 내용이나 실행 설정을 지정할 수 없습니다.")
-                item.update(status="accepted", resultId=target["id"], resolvedAt=time.time(), appliedPayload=item["payload"])
-                (w.skills if item["kind"] == "skill" else w.routines).delete(target["id"], proposal=item)
-                w.publish("proposal", item)
-                return item
-            if item["kind"] == "skill":
-                result = w.skills.save({**payload, **({"id": target["id"], "enabledAgentIds": target["enabledAgentIds"]} if target else {"enabledAgentIds": [item["agentId"]] if enabled else []})}, create_id=None if target else item["id"], proposal_id=item["id"])
-            else:
-                values = {**payload, **({"id": target["id"]} if target else {}), "conversationId": item["conversationId"], "enabled": enabled}
-                if payload.get("weekly") or payload.get("monthly") or payload.get("trigger"):
-                    values.pop("nextAt", None)
-                result = w.routines.save(values, create_id=None if target else item["id"], proposal_id=item["id"])
-            item.update(status="accepted", resultId=result["id"], appliedPayload={key: result[key] for key in payload if key in result}, enabled=result.get("enabled", item["agentId"] in result.get("enabledAgentIds", [])))
-        else:
-            item["status"] = "rejected"
-        item["resolvedAt"] = time.time()
+        result, deleted, target_changed = None, None, False
+        paused = []
         with w.db:
+            if not w.db.in_transaction:
+                w.db.execute("BEGIN IMMEDIATE")
+            item = w.get("proposal", params.get("id"))
+            if item["kind"] not in {"routine", "skill"}:
+                raise ValueError("스킬 또는 루틴 제안을 선택해주세요.")
+            item = self.reconcile_locked(item["id"])
+            approved = params.get("approved")
+            if type(approved) is not bool:
+                raise ValueError("저장 여부를 확인해주세요.")
+            resolution = {"approved": approved}
+            if approved:
+                changes = params.get("changes", {})
+                enabled = params.get("enabled", False)
+                allowed = {"name", "description", "instructions", "inputVariables"} if item["kind"] == "skill" else {"title", "instructions", "nextAt", "intervalSeconds", "weekly", "monthly", "trigger"}
+                if not isinstance(changes, dict) or set(changes) - allowed or type(enabled) is not bool:
+                    raise ValueError("검토 내용과 사용 설정을 확인해주세요.")
+                if item.get("action") == "delete" and (changes or enabled):
+                    raise ValueError("삭제 검토에서는 수정 내용이나 실행 설정을 지정할 수 없습니다.")
+                payload = {**item["payload"], **changes}
+                resolution.update(payload=payload, enabled=enabled)
+            digest = hashlib.sha256(json.dumps(resolution, sort_keys=True, ensure_ascii=False, allow_nan=False).encode("utf-8")).hexdigest()
+            if item["status"] != "pending":
+                if (item["status"] == "accepted") != approved:
+                    raise ValueError("이미 처리한 초안입니다.")
+                if item.get("resolveDigest") is not None and item["resolveDigest"] != digest:
+                    raise ValueError("처리한 제안의 내용이나 사용 설정을 변경할 수 없습니다. 기존 결과는 유지합니다.")
+                return item
+            if approved:
+                conversation = w.get("conversation", item["conversationId"])
+                agent = w.active_agent(item["agentId"])
+                if conversation["archived"] or agent["id"] not in conversation["members"] or not agent["canCommunicate"]:
+                    raise ValueError("제안한 에이전트의 현재 대화 권한을 확인해주세요.")
+                target = w.get(item["kind"], item["targetId"]) if item.get("targetId") else None
+                if target is not None and target != item["before"]:
+                    raise ValueError("대상이 초안 작성 후 변경됐습니다. 최신 내용으로 다시 제안해주세요.")
+                if item.get("action") == "delete":
+                    if target is None:
+                        raise ValueError("삭제할 원래 대상을 확인해주세요.")
+                    if item["kind"] == "skill":
+                        paused = w.skills.delete_locked(target["id"])
+                    else:
+                        w.routines.delete_locked(target["id"], expected_updated_at=target["updatedAt"])
+                    deleted = target["id"]
+                    item.update(status="accepted", resultId=deleted, appliedPayload=item["payload"])
+                elif item["kind"] == "routine":
+                    values = {**payload, **({"id": target["id"], "expectedUpdatedAt": target["updatedAt"]} if target else {}), "conversationId": item["conversationId"], "enabled": enabled}
+                    if payload.get("weekly") or payload.get("monthly") or payload.get("trigger"):
+                        values.pop("nextAt", None)
+                    result, target_changed = w.routines.save_locked(values, time.time(), None if target else item["id"], item["id"])
+                    if not target_changed and result.get("lastProposalId") != item["id"]:
+                        raise ValueError("새 루틴 ID가 이미 사용 중입니다. 기존 루틴은 유지합니다.")
+                    item.update(status="accepted", resultId=result["id"], appliedPayload={key: result[key] for key in payload if key in result}, enabled=result["enabled"])
+                else:
+                    values = {**payload, **({"id": target["id"], "expectedUpdatedAt": target["updatedAt"], "enabledAgentIds": target["enabledAgentIds"]} if target else {"enabledAgentIds": [item["agentId"]] if enabled else []})}
+                    result, target_changed = w.skills.save_locked(values, None if target else item["id"], item["id"])
+                    if not target_changed and result.get("lastProposalId") != item["id"]:
+                        raise ValueError("새 스킬 ID가 이미 사용 중입니다. 기존 스킬은 유지합니다.")
+                    item.update(status="accepted", resultId=result["id"], appliedPayload={key: result[key] for key in payload if key in result}, enabled=item["agentId"] in result["enabledAgentIds"])
+            else:
+                item["status"] = "rejected"
+            item.update(resolvedAt=time.time(), resolveDigest=digest)
             w.put("proposal", item)
+        if deleted is not None:
+            w.emit({"type": "workspace." + item["kind"] + ".deleted", "id": deleted})
+        elif target_changed:
+            w.publish(item["kind"], result)
+        for routine in paused:
+            w.publish("routine", routine)
+        if deleted is not None or target_changed and item["kind"] == "routine":
+            w.routines.changed.set()
         w.publish("proposal", item)
         return item
+

@@ -275,7 +275,7 @@ class WorkspaceRoutineEvents:
         event = source.get("event") or {}
         if source["routineId"] != routine["id"] or event.get("type") != kind:
             raise ValueError("현재 루틴과 같은 종류의 이벤트 실행을 선택해주세요.")
-        status = w.get("message", source["messageId"])["status"] if source.get("messageId") else source["status"]
+        status, _ = self.routines.run_state(routine, source)
         if status not in {"failed", "interrupted"}:
             raise ValueError("실패하거나 중단된 이벤트 실행만 다시 시도할 수 있습니다.")
         if kind == "document.saved":

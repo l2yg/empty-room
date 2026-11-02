@@ -1029,7 +1029,8 @@ class WorkspaceRuntime {
     const server=this.connection,context=this.threads.get(request.params?.threadId);
     const preparing=!!context?.preparingMessage&&context.preparingEpoch===(this.stopEpochs.get(context.conversation.id)||0);
     if(!context||context.threadId!==request.params.threadId||context.server!==server||context.finishing||context.cancelRequested||!context.turnId&&!context.messages.size&&!preparing){server.reject(request.id,'현재 대화에 연결되지 않았거나 중단한 실행 요청입니다.');return;}
-    if(preparing&&!context.turnId&&!context.messages.size&&(request.method!=='mcpServer/elicitation/request'||request.params.turnId||!context.loaded&&context.resumingThread!==request.params.threadId&&context.startingThread!==request.params.threadId)){server.reject(request.id,'실행 준비 중에는 현재 스레드의 외부 도구 입력 요청만 지원합니다.');return;}
+    const preparationInput=preparing&&!context.turnId&&!context.messages.size;
+    if(preparationInput&&(!['mcpServer/elicitation/request','item/tool/requestUserInput'].includes(request.method)||request.params.turnId||request.method==='item/tool/requestUserInput'&&request.params.isBlocking===false||!context.loaded&&context.resumingThread!==request.params.threadId&&context.startingThread!==request.params.threadId)){server.reject(request.id,'실행 준비 중에는 확인한 현재 스레드의 외부 입력과 차단 질문만 지원합니다.');return;}
     if(request.params.turnId&&(context.endedTurns?.has(request.params.turnId)||context.turnId&&context.turnId!==request.params.turnId)){server.reject(request.id,'이미 종료한 턴의 요청입니다.');return;}
     const handoffRequest=request.method==='item/tool/call'&&request.params.tool==='workspace_browser'&&request.params.arguments?.action==='handoff',handoffEpoch=context.browserHandoffEpoch||0;
     if(!handoffRequest&&this.browserHandoffPending(context)){server.reject(request.id,'브라우저 사용자 인계 중에는 새 도구·실행·권한·입력 요청을 처리하지 않습니다. 사용자 완료 또는 취소 응답을 기다리세요.');return;}
@@ -1140,11 +1141,11 @@ class WorkspaceRuntime {
       server.respond(request.id,{success,contentItems});return;
     }
     if(['item/commandExecution/requestApproval','item/fileChange/requestApproval','item/permissions/requestApproval','item/tool/requestUserInput'].includes(request.method)){
-      if(request.method==='item/tool/requestUserInput'&&!validQuestions(request.params.questions)){server.reject(request.id,'지원하지 않는 질문 형식입니다.');return;}
+      if(request.method==='item/tool/requestUserInput'&&(!context.agent.canCommunicate||!validQuestions(request.params.questions))){server.reject(request.id,'질문 형식과 사용자 소통 권한을 확인해주세요.');return;}
       if(request.method==='item/tool/requestUserInput'&&(request.params.isBlocking!==undefined&&typeof request.params.isBlocking!=='boolean'||request.params.autoResolutionMs!=null&&(!Number.isSafeInteger(request.params.autoResolutionMs)||request.params.autoResolutionMs<0))){server.reject(request.id,'질문의 차단 여부 또는 응답 기한을 확인해주세요.');return;}
       if(request.method==='item/permissions/requestApproval'&&!validPermissions(request.params.permissions)){server.reject(request.id,'지원하지 않는 추가 권한 형식입니다.');return;}
       if(request.method!=='item/tool/requestUserInput')request={...request,params:{...request.params,preview:structuredClone(context.items.get(request.params.itemId)?.approvalPreview||{}),scopedPermissionsRequired:context.agent.requestPermissions===true&&request.method==='item/commandExecution/requestApproval'&&request.params.additionalPermissions==null&&!request.params.networkApprovalContext&&request.params.kind!=='stdin'}};
-      const id=crypto.randomUUID();this.publishApproval(id,{server,request,context});return;
+      const id=crypto.randomUUID();this.publishApproval(id,{server,request,context,...(preparationInput?{preparation:context.preparingMessage}:{})});return;
     }
     server.reject(request.id);
   }
