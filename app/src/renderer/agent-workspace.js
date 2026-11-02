@@ -1,7 +1,7 @@
 (() => {
   const $=id=>document.getElementById(id),api=(method,params={})=>window.room.request(method,params);
   const state={agents:new Map(),conversations:new Map(),messages:new Map(),selected:null,approvals:new Map(),reply:null,loading:false};
-  const drafts=new Map(),rendered=new Map(),messageLoad=new window.WorkspaceMessageLoad();let searchVersion=0,provider=null;
+  const drafts=new Map(),rendered=new Map(),messageLoad=new window.WorkspaceMessageLoad();let searchVersion=0,provider=null,providerVersion=0;
   const markingRead=new Set();
   let historyCursor=null,historyBusy=false,historyAnchor=null;
   const historyControls=node('div','detail-actions'),olderMessages=button('이전 메시지 100개 보기',loadOlderMessages),recentMessages=button('최근 메시지로',()=>select(state.selected).catch(report)),historyStatus=node('span','field-help');historyControls.append(olderMessages,recentMessages,historyStatus);$('messages').before(historyControls);historyControls.hidden=true;
@@ -383,7 +383,8 @@
   }
 
   async function refreshProvider(){
-    try{provider=await api('workspace.provider.status');$('provider-label').textContent=provider.signedIn?'Codex · 구독 연결됨':'Codex · 로그인 필요';$('connection-dot').classList.toggle('connected',provider.signedIn);}catch(error){provider=null;$('provider-label').textContent='Codex · 연결 확인 필요';}
+    const current=++providerVersion;
+    try{const result=await api('workspace.provider.status');if(current!==providerVersion)return;provider=result;$('provider-label').textContent=provider.signedIn?'Codex · 구독 연결됨':'Codex · 로그인 필요';$('connection-dot').classList.toggle('connected',provider.signedIn);}catch(error){if(current!==providerVersion)return;provider=null;$('provider-label').textContent='Codex · 연결 확인 필요';$('connection-dot').classList.remove('connected');}
   }
   $('new-chat').append(icon('add'));$('send-message').append(icon('send'));$('detail-toggle').append(icon('detail'));$('sidebar-toggle').append(icon('menu'));$('detail-close').append(icon('close'));
   $('attach-files').append(icon('attach'));
@@ -501,7 +502,7 @@
     if(event.type==='workspace.approval'){approvalVersion++;state.approvals.set(event.id,event);if(event.conversationId===state.selected){setDetail(true);renderApprovals();}}
     if(event.type==='workspace.approval.resolved'){approvalVersion++;state.approvals.delete(event.id);renderApprovals();}
     if(event.type==='workspace.execution'){executionVersion++;executions.set(event.conversationId+':'+event.agentId,event);renderComposer();}
-    if(event.type==='workspace.provider'){if(event.connected===false){provider=null;$('provider-label').textContent='Codex · 연결 끊김';$('connection-dot').classList.remove('connected');}else refreshProvider();}
+    if(event.type==='workspace.provider'){if(event.connected===false){providerVersion++;provider=null;$('provider-label').textContent='Codex · 연결 끊김';$('connection-dot').classList.remove('connected');}else refreshProvider();}
     if(event.type==='workspace.error')report(event.message);
   });
   (async()=>{

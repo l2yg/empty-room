@@ -40,6 +40,7 @@
             for(const [key,label]of Object.entries({minLength:'최소 글자 수',maxLength:'최대 글자 수',minimum:'최솟값',maximum:'최댓값',exclusiveMinimum:'초과',exclusiveMaximum:'미만',multipleOf:'배수',minItems:'최소 항목 수',maxItems:'최대 항목 수',minProperties:'최소 필드 수',maxProperties:'최대 필드 수',format:'형식'}))if(schema[key]!==undefined)parts.push(label+' '+schema[key]);
             if(schema.nullable)parts.push('값 없음도 해당');
             if(schema.requiredKeys?.length)parts.push('필수 키: '+schema.requiredKeys.join(', '));
+            if(schema.propertyNames)parts.push('모든 키 이름: '+describe(schema.propertyNames));
             if(schema.type==='objectCondition'&&!schema.allowOther)parts.push('선언하지 않은 추가 키 불허');
             if(schema.uniqueItems)parts.push('중복 항목 불허');
             if(schema.prefix?.length)parts.push(...schema.prefix.map((condition,index)=>(index+1)+'번째 항목: '+describe(condition)));
@@ -63,6 +64,9 @@
           const label=node('label','',title),select=node('select');label.dataset.elicitationField='';select.required=field.required;select.id=id;label.append(select);parent.append(label);const empty=node('option','','선택하세요');empty.value='';select.append(empty);
           for(const [index,choice]of field.choices.entries()){const option=node('option','',choice.label);option.value=String(index);select.append(option);}
           if(field.description){const help=node('p','detail-path',field.description);help.id=id+'-help';select.setAttribute('aria-describedby',help.id);parent.append(help);}
+          const details=node('details'),summary=node('summary','','선택한 값 전체 보기'),previewLabel=node('label','',title+' · 선택한 JSON 값'),preview=node('textarea');
+          preview.readOnly=true;preview.rows=6;preview.spellcheck=false;preview.id=id+'-preview';previewLabel.htmlFor=preview.id;previewLabel.append(preview);details.append(summary,previewLabel);details.hidden=true;parent.append(details);
+          select.addEventListener('change',()=>{const value=select.value===''?undefined:field.choices[Number(select.value)]?.value,structured=value!==null&&typeof value==='object';details.hidden=!structured;preview.value=structured?JSON.stringify(value,null,2):'';if(!structured)details.open=false;});
           readers.push({key:field.key,value:()=>select.value===''?undefined:field.choices[Number(select.value)].value});continue;
         }
         if(field.type==='union'||field.type==='choice'){
@@ -92,6 +96,7 @@
           if(field.type==='object'){
             const children=[],extra=[];renderFields(field.fields,body,children);
             if(field.minProperties!==undefined)body.append(node('p','field-help','고정 항목과 추가 키를 합쳐 '+field.minProperties+'~'+field.maxProperties+'개를 입력하세요.'));
+            if(field.propertyNames){const names=field.propertyNames,limits=[];if(names.minLength!==undefined)limits.push('최소 '+names.minLength+'자');if(names.maxLength!==undefined)limits.push('최대 '+names.maxLength+'자');if(names.choices)limits.push('허용 이름: '+names.choices.map(choice=>JSON.stringify(choice.value)).join(', '));body.append(node('p','field-help','모든 키 이름에 조건이 적용됩니다'+(limits.length?' · '+limits.join(' · '):'')+'. 전송 시 조건을 다시 확인합니다.'));}
             for(const [key,names]of Object.entries(field.dependentRequired||{}))if(names.length)body.append(node('p','field-help',key+' 항목을 입력하면 함께 필요합니다: '+names.join(', ')));
             if(field.additional){
               if(field.requiredAdditional?.length)body.append(node('p','field-help','반드시 입력할 추가 키: '+field.requiredAdditional.join(', ')));
@@ -139,13 +144,15 @@
           const constraints=[];if(field.exclusiveMinimum!==undefined)constraints.push(field.exclusiveMinimum+'보다 큰 값');if(field.exclusiveMaximum!==undefined)constraints.push(field.exclusiveMaximum+'보다 작은 값');if(field.multipleOf!==undefined)constraints.push(field.multipleOf+'의 배수');if(constraints.length){const help=node('p','detail-path',constraints.join(' · '));help.id=id+'-number-help';input.setAttribute('aria-describedby',[input.getAttribute('aria-describedby'),help.id].filter(Boolean).join(' '));parent.append(help);}
         }else{
           input.type={email:'email',uri:'url',date:'date'}[field.format]||'text';input.maxLength=10000;input.required=field.required&&(field.minLength??0)>0;if(field.format==='date-time')input.placeholder='2026-10-28T09:00:00+09:00';
+          const formats={uuid:['f81d4fae-7dec-11d0-a765-00a0c91e6bf6','하이픈으로 구분한 UUID를 입력하세요. urn:uuid: 접두어는 포함하지 않습니다.'],hostname:['example.com','영문·숫자·하이픈의 호스트 이름을 입력하세요. URL이나 포트는 포함하지 않습니다.'],ipv4:['192.0.2.1','IPv4 주소만 입력하세요. 앞자리 0·포트·서브넷 길이는 포함하지 않습니다.'],ipv6:['2001:db8::1','IPv6 주소만 입력하세요. 대괄호·영역 식별자·서브넷 길이는 포함하지 않습니다.']};
+          if(formats[field.format]){const [example,text]=formats[field.format],help=node('p','field-help',text);input.placeholder=example;input.spellcheck=false;help.id=id+'-format-help';input.setAttribute('aria-describedby',[input.getAttribute('aria-describedby'),help.id].filter(Boolean).join(' '));parent.append(help);}
           readers.push({key:field.key,value:()=>input.value!==''||field.required?input.value:undefined});
         }
       }}renderFields(form.fields,root,fields);
     }
     const error=node('p','form-error'),actions=node('div','approval-actions'),accept=node('button','primary-button',form.mode==='url'?'웹 절차 완료':'입력 전송');error.setAttribute('role','alert');accept.type='submit';
     const message=reason=>String(reason.message||reason).replace(/^Error invoking remote method '[^']+': (?:Error: )?/,'');
-    function sync(){for(const input of root.querySelectorAll('input,select,button'))input.disabled=busy||input.dataset.inputLimit==='true';accept.disabled=busy||form.mode==='url'&&!opened;}
+    function sync(){for(const input of root.querySelectorAll('input,select,textarea,button'))input.disabled=busy||input.dataset.inputLimit==='true';accept.disabled=busy||form.mode==='url'&&!opened;}
     async function submit(action){if(busy)return;let content;try{content=action==='accept'&&['form','openai/form'].includes(form.mode)?contentValues():null;if(content!==null&&(Object.keys(content).length<form.minProperties||Object.keys(content).length>form.maxProperties))throw new Error('전송할 전체 항목을 '+form.minProperties+'~'+form.maxProperties+'개 선택해주세요.');}catch(reason){error.textContent=message(reason);return;}busy=true;error.textContent='';sync();try{await send({action,content});}catch(reason){busy=false;error.textContent=message(reason);sync();}}
     for(const [action,title]of [['decline','거절'],['cancel','요청 취소']]){const button=node('button','secondary-button',title);button.type='button';button.onclick=()=>submit(action);actions.append(button);}
     root.onsubmit=event=>{event.preventDefault();if(root.reportValidity())submit('accept');};actions.append(accept);root.append(error,actions);sync();return root;

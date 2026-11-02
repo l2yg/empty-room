@@ -77,7 +77,7 @@ class WorkspaceDocuments:
         if offset and expected is None:
             raise ValueError("문서 목록을 처음부터 새로고침해주세요.")
         w = self.workspace
-        with w.db:
+        with nullcontext() if w.db.in_transaction else w.db:
             if not w.db.in_transaction:
                 w.db.execute("BEGIN")
             conditions, values = ["d.kind='document'"], []

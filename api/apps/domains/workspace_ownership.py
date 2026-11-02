@@ -99,7 +99,7 @@ class WorkspaceOwnership:
     def check_locked(self, params):
         conversation, agent, root, project = self.scope(params)
         values = params.get("files")
-        if not isinstance(values, list) or not values or len(values) > 100:
+        if not isinstance(values, list) or not values or len(values) > 200:
             raise ValueError("변경 파일 목록을 확인해주세요.")
         if any(not isinstance(value, str) for value in values):
             raise ValueError("변경 파일 경로를 확인해주세요.")

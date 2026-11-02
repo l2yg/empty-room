@@ -33,11 +33,13 @@ class BrowserDemonstration {
     };
     session.loaded=()=>{
       if(this.session!==session||!session.active||!session.navigating)return;
+      if(Date.now()>=session.expires){this.finish('time-limit');return;}
       try{if(new URL(contents.getURL()).origin!==session.origin){this.finish('origin-changed');return;}}catch{this.finish('origin-changed');return;}
       session.navigating=false;
       if(session.steps.at(-1)!=='같은 사이트의 다음 화면으로 이동')session.steps.push('같은 사이트의 다음 화면으로 이동');
       if(session.steps.length>=30){this.finish('step-limit');return;}
-      this.arm(session).catch(()=>{if(this.session===session&&session.active)this.finish('recording-unavailable');});
+      const generation=session.generation;
+      this.arm(session).catch(()=>{if(this.session===session&&session.active&&generation===session.generation)this.finish('recording-unavailable');});
     };
     contents.on('did-start-navigation',session.navigate);contents.on('did-finish-load',session.loaded);contents.once('destroyed',session.changed);
     session.timer=setTimeout(()=>{if(this.session===session)this.finish('time-limit');},120000);

@@ -32,6 +32,26 @@ class WorkspaceOwnershipTests(unittest.TestCase):
     def scope(self, agent=None, **values):
         return {"conversationId": self.chat["id"], "agentId": (agent or self.a)["id"], "messageId": self.message["id"], "expectedProjectRoot": self.directory.name, **values}
 
+    def test_permission_check_covers_two_hundred_files_in_one_write_transaction(self):
+        files = ['owned-' + str(index) + '.py' for index in range(200)]
+        self.w.ownership.claim(self.scope(files=files[:100]))
+        self.w.ownership.claim(self.scope(files=files[100:]))
+        original = self.w.all
+
+        def locked_owners(kind):
+            if kind == 'file_owner':
+                self.assertTrue(self.db.in_transaction)
+            return original(kind)
+
+        with patch.object(self.w, 'all', side_effect=locked_owners):
+            self.assertTrue(self.w.ownership.check(self.scope(files=files, messageIds=[self.message['id']]))['allowed'])
+        self.assertFalse(self.db.in_transaction)
+        with self.assertRaises(ValueError):
+            self.w.ownership.check(self.scope(files=files + ['overflow.py'], messageIds=[self.message['id']]))
+        with self.assertRaises(ValueError):
+            self.w.ownership.claim(self.scope(files=files[:101]))
+        self.assertEqual(len(self.w.ownership.list(self.scope())), 200)
+
     def test_claim_conflicts_are_atomic_and_project_scoped(self):
         self.w.ownership.claim(self.scope(files=["src/a.py"]))
         with self.assertRaisesRegex(ValueError, "소유한 파일"):

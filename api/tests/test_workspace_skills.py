@@ -2,10 +2,12 @@ import sqlite3
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from apps.domains.workspace import AgentWorkspace
+from apps.domains.workspace_skill_editor import WorkspaceSkillEditor
 
 
 class WorkspaceSkillTests(unittest.TestCase):
@@ -25,6 +27,69 @@ class WorkspaceSkillTests(unittest.TestCase):
 
     def send(self, **values):
         return self.w.message_send({"conversationId": self.chat["id"], "body": "", "clientOperationId": "send", **values})
+
+    def test_demonstration_material_links_preserve_the_confirmed_step_and_reject_stale_links(self):
+        params = {'goal': '자료 확인', 'steps': ['목록 열기', '결과 확인'], 'expected': '표시됨', 'materials': ['image']}
+        link = {'id': 'image', 'step': 2, 'stepText': '결과 확인'}
+        image = {'id': 'image', 'kind': 'image', 'name': '결과.png', 'path': '/registered/image.png'}
+        with patch('apps.domains.workspace_skills.validate_attachments', return_value=[image]):
+            draft = self.w.skills.demonstration({**params, 'materialSteps': [link]})
+            source = self.w.get('skill_demonstration', draft['demonstrationId'])
+            self.assertEqual(source['materialSteps'], [link])
+            self.assertEqual(source['materials'], [image])
+            for invalid in ([link, link], [{**link, 'id': 'foreign'}], [{**link, 'step': True}], [{**link, 'step': 0}], [{**link, 'step': 3}], [{**link, 'stepText': '이전 단계'}], [{**link, 'extra': True}], None):
+                with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                    self.w.skills.demonstration({**params, 'materialSteps': invalid})
+            with self.assertRaises(ValueError):
+                self.w.skills.demonstration({**params, 'steps': list(reversed(params['steps'])), 'materialSteps': [link]})
+            legacy = self.w.skills.demonstration(params)
+            self.assertNotIn('materialSteps', self.w.get('skill_demonstration', legacy['demonstrationId']))
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM workspace_objects WHERE kind='skill_demonstration'").fetchone()[0], 2)
+
+    def test_demonstration_editor_keeps_step_links_in_last_draft_and_history(self):
+        editor = WorkspaceSkillEditor(self.w)
+        image = {'id': 'image', 'name': '결과.png', 'kind': 'image', 'step': 2, 'stepText': '결과 확인'}
+        payload = {'goal': '자료 확인', 'steps': '목록 열기\n결과 확인', 'expected': '표시됨', 'variables': '', 'materials': [image]}
+        saved = editor.save({'slot': 'demonstration', 'expectedRevision': 0, 'draft': payload})
+        self.assertEqual(editor.read({'slot': 'demonstration'})['draft'], payload)
+        editor.save({'slot': 'demonstration', 'expectedRevision': saved['revision'], 'draft': None, 'archivePrevious': True})
+        archived = editor.history({'slot': 'demonstration', 'revision': saved['revision']}, 'get')
+        self.assertEqual(archived['draft'], payload)
+        for material in ({**image, 'step': True}, {**image, 'step': 31}, {**image, 'stepText': ''}, {key: value for key, value in image.items() if key != 'stepText'}):
+            with self.subTest(material=material), self.assertRaises(ValueError):
+                editor.validate('demonstration', {**payload, 'materials': [material]})
+
+    def test_demonstration_capacity_checks_and_insertion_share_the_write_lock(self):
+        with self.db:
+            for index in range(999):
+                self.w.put('skill_demonstration', {'id': str(index), 'legacy': True})
+        original_put = self.w.put
+        original_all = self.w.all
+
+        def locked_put(kind, item):
+            if kind == 'skill_demonstration':
+                self.assertTrue(self.db.in_transaction)
+            original_put(kind, item)
+
+        def no_demonstration_scan(kind):
+            if kind == 'skill_demonstration':
+                raise AssertionError('시연 저장 한도 검사에서 전체 본문을 읽었습니다.')
+            return original_all(kind)
+
+        self.w.put, self.w.all = locked_put, no_demonstration_scan
+        params = {'goal': '자료 확인', 'steps': ['목록 열기'], 'expected': '자료가 표시됨'}
+        try:
+            draft = self.w.skills.demonstration(params)
+            self.assertFalse(self.db.in_transaction)
+            self.assertEqual(self.db.execute("SELECT COUNT(*) FROM workspace_objects WHERE kind='skill_demonstration'").fetchone()[0], 1000)
+            self.assertEqual(self.w.get('skill_demonstration', draft['demonstrationId'])['steps'], params['steps'])
+            with self.assertRaisesRegex(ValueError, '1000개'):
+                self.w.skills.demonstration(params)
+            self.assertFalse(self.db.in_transaction)
+            self.assertEqual(self.db.execute("SELECT COUNT(*) FROM workspace_objects WHERE kind='skill_demonstration'").fetchone()[0], 1000)
+            self.assertFalse(self.w.get('skill_demonstration', '0').get('draft'))
+        finally:
+            self.w.put, self.w.all = original_put, original_all
 
     def test_selected_skill_is_snapshotted_and_duplicate_send_keeps_original_revision(self):
         skill = self.skill()

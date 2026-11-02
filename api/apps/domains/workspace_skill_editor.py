@@ -32,7 +32,7 @@ class WorkspaceSkillEditor:
                 raise ValueError("편집 초안의 에이전트 목록을 확인해주세요.")
         else:
             materials = draft["materials"]
-            if not isinstance(materials, list) or len(materials) > 4 or any(not isinstance(item, dict) or set(item) != {"id", "name", "kind"} or item.get("kind") != "image" or not isinstance(item.get("id"), str) or not 1 <= len(item["id"]) <= 512 or not isinstance(item.get("name"), str) or len(item["name"]) > 500 for item in materials):
+            if not isinstance(materials, list) or len(materials) > 4 or any(not isinstance(item, dict) or set(item) not in ({"id", "name", "kind"}, {"id", "name", "kind", "step", "stepText"}) or item.get("kind") != "image" or not isinstance(item.get("id"), str) or not 1 <= len(item["id"]) <= 512 or not isinstance(item.get("name"), str) or len(item["name"]) > 500 or "step" in item and (type(item["step"]) is not int or not 1 <= item["step"] <= 30 or not isinstance(item["stepText"], str) or not 1 <= len(item["stepText"]) <= 250) for item in materials):
                 raise ValueError("편집 초안의 이미지 참조를 확인해주세요.")
         if len(json.dumps(draft, ensure_ascii=False).encode("utf-8")) > 128 * 1024:
             raise ValueError("편집 초안의 보관 크기 한도를 넘었습니다.")

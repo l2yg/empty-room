@@ -6,21 +6,25 @@ const {gainAt}=require('../renderer/workspace-audio-envelope.js');
 
 function waveInfo(bytes){
   if(bytes.length<44||bytes.toString('latin1',0,4)!=='RIFF'||bytes.toString('latin1',8,12)!=='WAVE'||bytes.readUInt32LE(4)!==bytes.length-8)throw new Error('일반 RIFF/WAVE 파일의 길이와 헤더를 확인해주세요.');
-  let format=null,data=null,offset=12,count=0;
+  let format=null,data=null,fact=null,offset=12,count=0;
   while(offset<bytes.length){
     if(++count>2048||offset+8>bytes.length)throw new Error('WAV 청크 개수나 헤더가 잘못됐습니다.');
     const kind=bytes.toString('latin1',offset,offset+4),size=bytes.readUInt32LE(offset+4),start=offset+8,end=start+size;
     if(end+(size%2)>bytes.length)throw new Error('WAV 청크가 파일 범위를 벗어납니다.');
     if(kind==='fmt '){
-      if(format||data||![16,18,40].includes(size))throw new Error('PCM WAV의 형식 청크 크기·순서를 확인해주세요.');
+      if(format||data||![16,18,40].includes(size))throw new Error('WAV의 형식 청크 크기·순서를 확인해주세요.');
       const tag=bytes.readUInt16LE(start),extended=tag===65534;
-      if(extended?size!==40||bytes.readUInt16LE(start+16)!==22||bytes.subarray(start+24,start+40).toString('hex')!=='0100000000001000800000aa00389b71':tag!==1||size===40||size===18&&bytes.readUInt16LE(start+16)!==0)throw new Error('기본 PCM 또는 PCM 하위 형식의 확장 WAV만 구간 편집할 수 있습니다.');
+      const subtype=extended&&size===40?bytes.subarray(start+24,start+40).toString('hex'):null,floating=tag===3||subtype==='0300000000001000800000aa00389b71';
+      if(extended?size!==40||bytes.readUInt16LE(start+16)!==22||!['0100000000001000800000aa00389b71','0300000000001000800000aa00389b71'].includes(subtype):![1,3].includes(tag)||size===40||size===18&&bytes.readUInt16LE(start+16)!==0||floating&&size!==18)throw new Error('정수 PCM 또는 32비트 IEEE 부동소수점 WAV만 구간 편집할 수 있습니다.');
       const channels=bytes.readUInt16LE(start+2),sampleRate=bytes.readUInt32LE(start+4),byteRate=bytes.readUInt32LE(start+8),blockAlign=bytes.readUInt16LE(start+12),bitsPerSample=bytes.readUInt16LE(start+14);
-      if(channels<1||channels>(extended?8:2)||!(extended?[8,16,24,32]:[8,16]).includes(bitsPerSample)||sampleRate<1||sampleRate>384000||blockAlign!==channels*bitsPerSample/8||byteRate!==sampleRate*blockAlign)throw new Error('WAV 채널·샘플 크기·블록 정렬을 지원하지 않습니다. 기본 PCM은 모노/스테레오 8/16비트, 확장 PCM은 최대 8채널·32비트를 지원합니다.');
+      if(channels<1||channels>(extended?8:2)||!(floating?[32]:extended?[8,16,24,32]:[8,16]).includes(bitsPerSample)||sampleRate<1||sampleRate>384000||blockAlign!==channels*bitsPerSample/8||byteRate!==sampleRate*blockAlign)throw new Error('WAV 채널·샘플 크기·블록 정렬을 지원하지 않습니다. 부동소수점은 32비트, 기본 WAV는 최대 2채널, 확장 WAV는 최대 8채널입니다.');
       const validBitsPerSample=extended?bytes.readUInt16LE(start+18):bitsPerSample,channelMask=extended?bytes.readUInt32LE(start+20):0;
       let speakers=0;for(let mask=channelMask;mask;mask>>>=1)speakers+=mask&1;
-      if(validBitsPerSample<1||validBitsPerSample>bitsPerSample||channelMask&&(channelMask>0x3ffff||speakers!==channels))throw new Error('확장 WAV의 유효 비트 수나 채널 배치가 형식과 일치하지 않습니다.');
-      format={channels,sampleRate,blockAlign,bitsPerSample,validBitsPerSample,channelMask,extended,formatStart:start,formatSize:extended?40:16};
+      if(validBitsPerSample<1||validBitsPerSample>bitsPerSample||floating&&validBitsPerSample!==32||channelMask&&(channelMask>0x3ffff||speakers!==channels))throw new Error('확장 WAV의 유효 비트 수나 채널 배치가 형식과 일치하지 않습니다.');
+      format={channels,sampleRate,blockAlign,bitsPerSample,validBitsPerSample,channelMask,extended,floating,formatStart:start,formatSize:extended?40:floating?18:16};
+    }else if(kind==='fact'&&format?.floating){
+      if(fact!==null||size<4)throw new Error('부동소수점 WAV의 fact 청크를 확인해주세요.');
+      fact=bytes.readUInt32LE(start);
     }else if(kind==='data'){
       if(!format||data||!size||size%format.blockAlign)throw new Error('WAV 오디오 데이터의 순서·개수·샘플 경계를 확인해주세요.');
       data={dataStart:start,dataSize:size};
@@ -28,6 +32,7 @@ function waveInfo(bytes){
     offset=end+(size%2);
   }
   if(!format||!data)throw new Error('WAV 형식 또는 오디오 데이터가 없습니다.');
+  if(format.floating&&fact!==data.dataSize/format.blockAlign)throw new Error('부동소수점 WAV의 fact 샘플 수가 오디오 길이와 다르거나 누락됐습니다.');
   return {...format,...data,frames:data.dataSize/format.blockAlign,duration:data.dataSize/format.blockAlign/format.sampleRate};
 }
 async function readWave(attachments,id,active=()=>true){
@@ -41,17 +46,22 @@ async function readWave(attachments,id,active=()=>true){
     if(!before.isFile()||!Number.isSafeInteger(before.size)||before.size<44||before.size>64*1024*1024)throw new Error('WAV 구간 편집은 최대 64MiB 파일을 지원합니다.');
     const bytes=Buffer.alloc(before.size);let offset=0;
     while(offset<bytes.length){if(!active())throw new Error('오디오 분석 요청이 취소됐습니다.');const result=await handle.read(bytes,offset,Math.min(256*1024,bytes.length-offset),offset);if(!result.bytesRead)throw new Error('오디오를 읽는 동안 파일 길이가 바뀌었습니다.');offset+=result.bytesRead;}
+    const info=waveInfo(bytes);
+    if(info.floating)for(let sample=0;sample<info.dataSize/4;sample++){
+      if(!Number.isFinite(bytes.readFloatLE(info.dataStart+sample*4)))throw new Error('부동소수점 WAV에 NaN 또는 무한대 샘플이 있습니다. 원본은 변경하지 않습니다.');
+      if(sample%32768===0){await new Promise(resolve=>setImmediate(resolve));if(!active())throw new Error('오디오 분석 요청이 취소됐습니다.');}
+    }
     const after=await handle.stat(),current=await fs.promises.stat(item.path);
     const same=stat=>stat.dev===before.dev&&stat.ino===before.ino&&stat.size===before.size&&stat.mtimeMs===before.mtimeMs&&stat.ctimeMs===before.ctimeMs;
     if(!active())throw new Error('오디오 분석 요청이 취소됐습니다.');
     if(!same(after)||!same(current))throw new Error('원본 오디오가 변경됐습니다. 미리보기를 다시 열어주세요.');
-    return {item,bytes,info:waveInfo(bytes),revision:crypto.createHash('sha256').update(bytes).digest('hex')};
+    return {item,bytes,info,revision:crypto.createHash('sha256').update(bytes).digest('hex')};
   }finally{await handle.close();}
 }
 async function inspectAudio(attachments,params,active=()=>true){
   if(!params||Object.keys(params).some(key=>key!=='id'))throw new Error('편집할 오디오 ID만 지정해주세요.');
-  const value=await readWave(attachments,params.id,active),{channels,sampleRate,bitsPerSample,validBitsPerSample,channelMask,extended,frames,duration}=value.info;
-  const peaks=Array(Math.min(256,frames)).fill(0),stride=bitsPerSample/8,scale=2**(bitsPerSample-1);
+  const value=await readWave(attachments,params.id,active),{channels,sampleRate,bitsPerSample,validBitsPerSample,channelMask,extended,floating,frames,duration}=value.info;
+  const peaks=Array(Math.min(256,frames)).fill(0),stride=bitsPerSample/8,scale=floating?1:2**(bitsPerSample-1);
   for(let bin=0;bin<peaks.length;bin++){
     if(!active())throw new Error('오디오 분석 요청이 취소됐습니다.');
     const start=Math.floor(bin*frames/peaks.length),end=Math.floor((bin+1)*frames/peaks.length);
@@ -59,14 +69,14 @@ async function inspectAudio(attachments,params,active=()=>true){
     for(let frame=start;frame<end;frame++){
       const position=value.info.dataStart+frame*value.info.blockAlign;
       for(let channel=0;channel<channels;channel++){
-        const offset=position+channel*stride,sample=stride===1?value.bytes[offset]-128:value.bytes.readIntLE(offset,stride);
+        const offset=position+channel*stride,sample=floating?value.bytes.readFloatLE(offset):stride===1?value.bytes[offset]-128:value.bytes.readIntLE(offset,stride);
         peak=Math.max(peak,Math.abs(sample)/scale);
       }
       if(frame%32768===0){await new Promise(resolve=>setImmediate(resolve));if(!active())throw new Error('오디오 분석 요청이 취소됐습니다.');}
     }
     peaks[bin]=peak;
   }
-  return {revision:value.revision,channels,sampleRate,bitsPerSample,validBitsPerSample,channelMask,extended,frames,duration,peaks};
+  return {revision:value.revision,channels,sampleRate,bitsPerSample,validBitsPerSample,channelMask,extended,floating,frames,duration,peaks};
 }
 async function audioTargetState(filename){
   try{const value=await fs.promises.lstat(filename);if(!value.isFile()||value.isSymbolicLink())throw new Error('일반 파일이거나 비어 있는 저장 경로를 선택해주세요.');return [value.dev,value.ino,value.size,value.mtimeMs,value.ctimeMs];}
@@ -99,22 +109,25 @@ async function exportAudio({attachments,showSaveDialog,writeFile},params,active=
   if(value.revision!==params.revision||params.endFrame>value.info.frames)throw new Error('원본 오디오나 선택 구간이 바뀌었습니다. 미리보기를 다시 열어주세요.');
   const name=path.parse(path.basename(value.item.name)).name.replace(/[<>:"/\\|?*\x00-\x1f]/g,'_').slice(0,100)||'audio';
   value=null;
-  const destination=await showSaveDialog({title:'오디오 선택 구간 사본 저장',defaultPath:name+'-구간.wav',filters:[{name:'PCM WAV 오디오',extensions:['wav']}]});
+  const destination=await showSaveDialog({title:'오디오 선택 구간 사본 저장',defaultPath:name+'-구간.wav',filters:[{name:'WAV 오디오',extensions:['wav']}]});
   check();
   if(destination.canceled||!destination.filePath)return {saved:false};
   const expectedTarget=await audioTargetState(destination.filePath);check();
   value=await readWave(attachments,params.id,active);check();
   if(value.revision!==params.revision||params.endFrame>value.info.frames)throw new Error('저장 위치 선택 중 원본 오디오가 바뀌었습니다. 기존 파일은 저장하지 않습니다.');
   if(sameFile(value.item.path,destination.filePath))throw new Error('원본과 다른 저장 위치를 선택해주세요.');
-  const {info,bytes}=value,length=(params.endFrame-params.startFrame)*info.blockAlign,dataHeader=20+info.formatSize,output=Buffer.alloc(dataHeader+8+length+(length%2));
+  const {info,bytes}=value,length=(params.endFrame-params.startFrame)*info.blockAlign,dataHeader=20+info.formatSize+(info.floating?12:0),output=Buffer.alloc(dataHeader+8+length+(length%2));
   output.write('RIFF',0);output.writeUInt32LE(output.length-8,4);output.write('WAVEfmt ',8);output.writeUInt32LE(info.formatSize,16);bytes.copy(output,20,info.formatStart,info.formatStart+info.formatSize);output.write('data',dataHeader);output.writeUInt32LE(length,dataHeader+4);
+  if(info.floating){output.write('fact',dataHeader-12);output.writeUInt32LE(4,dataHeader-8);output.writeUInt32LE(frames,dataHeader-4);}
   bytes.copy(output,dataHeader+8,info.dataStart+params.startFrame*info.blockAlign,info.dataStart+params.endFrame*info.blockAlign);
   if(gain!==1||fadeInFrames||fadeOutFrames){
     const stride=info.bitsPerSample/8,quantum=2**(info.bitsPerSample-info.validBitsPerSample),scale=2**(info.bitsPerSample-1);
     for(let frame=0;frame<frames;frame++){
       const factor=gainAt(frame,frames,gain,fadeInFrames,fadeOutFrames);
       for(let channel=0;channel<info.channels;channel++){
-        const offset=dataHeader+8+frame*info.blockAlign+channel*stride,sample=stride===1?output[offset]-128:output.readIntLE(offset,stride);
+        const offset=dataHeader+8+frame*info.blockAlign+channel*stride;
+        if(info.floating){output.writeFloatLE(output.readFloatLE(offset)*factor,offset);continue;}
+        const sample=stride===1?output[offset]-128:output.readIntLE(offset,stride);
         const adjusted=Math.max(-scale,Math.min(scale-quantum,Math.round(sample*factor/quantum)*quantum));
         if(stride===1)output[offset]=adjusted+128;else output.writeIntLE(adjusted,offset,stride);
       }

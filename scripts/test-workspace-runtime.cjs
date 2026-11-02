@@ -39,6 +39,165 @@ function fixture() {
 const message=(id,targets=['research'])=>({id,conversationId:'chat',senderId:'user',body:'자료 조사',targets});
 const settle=()=>new Promise(resolve=>setImmediate(resolve));
 
+test('async workspace tool results do not return prior-account text or images after account or connection changes',async()=>{
+  for(const tool of ['workspace_documents','workspace_files'])for(const change of ['account','replacement','invalidated']){
+    const f=fixture();await f.runtime.execute(message('tool-account-scope'));
+    const request=f.runtime.backend.request.bind(f.runtime.backend);let release,entered;
+    const ready=new Promise(resolve=>{entered=resolve;}),response=new Promise(resolve=>{release=resolve;});
+    if(tool==='workspace_documents')f.runtime.backend.request=async(method,params)=>{if(method==='workspace.runtime.document'){entered();return response;}return request(method,params);};
+    else f.runtime.readLibraryFile=async()=>{entered();return response;};
+    try{
+      const pending=f.runtime.serverRequest({id:'late-tool-result',method:'item/tool/call',params:{threadId:'thread-1',callId:'late-tool-result',tool,arguments:{action:'read',id:'fixture'}}});await ready;
+      if(change==='account')f.server.emit('notification',{method:'account/updated',params:{}});
+      if(change==='replacement')f.runtime.connection={ready:true,close:async()=>{}};
+      if(change==='invalidated')f.runtime.invalidated.add(f.server);
+      release({body:'fixture-private-document',image:'data:image/png;base64,fixture-private-image'});await pending;
+      const result=f.responses.find(response=>response.id==='late-tool-result').result;
+      assert.equal(result.success,false);assert.equal(result.contentItems.some(item=>item.type==='inputImage'),false);
+      assert.equal(JSON.stringify(result).includes('fixture-private'),false);assert.match(result.contentItems[0].text,/계정이나 실행 연결이 변경/);
+    }finally{release?.({});f.runtime.connection=f.server;await f.runtime.close();}
+  }
+});
+
+test('observed account changes expire approvals questions and external inputs without accepting them',async()=>{
+  const f=fixture();await f.runtime.execute(message('account-inputs'));
+  const requests=[
+    {id:'old-command',method:'item/commandExecution/requestApproval',params:{threadId:'thread-1',turnId:'turn-1',command:'echo example'}},
+    {id:'old-question',method:'item/tool/requestUserInput',params:{threadId:'thread-1',turnId:'turn-1',questions:[{id:'free',question:'입력하세요',isOther:true}]}},
+    {id:'old-form',method:'mcpServer/elicitation/request',params:{threadId:'thread-1',serverName:'fixture',mode:'form',message:'설정 확인',requestedSchema:{type:'object',properties:{}}}}
+  ];
+  try{
+    for(const request of requests)await f.runtime.serverRequest(request);
+    const pending=f.runtime.pendingApprovals();assert.equal(pending.length,3);
+    f.server.emit('notification',{method:'account/updated',params:{}});
+    assert.equal(f.runtime.pendingApprovals().length,0);
+    for(const request of requests){const response=f.responses.find(item=>item.id===request.id);assert.ok(response?.error);assert.equal(response.result,undefined);assert.match(response.error,/계정 상태가 변경/);}
+    for(const approval of pending)assert.throws(()=>f.runtime.resolveApproval(approval.id,{approved:true,action:'accept',content:{}}),/만료/);
+    assert.equal(f.runtime.executions()[0].status,'running');
+  }finally{await f.runtime.close();}
+});
+
+test('a failed login completion alone does not invalidate unrelated pending approvals',async()=>{
+  const f=fixture();await f.runtime.execute(message('failed-login-pending'));
+  try{
+    await f.runtime.serverRequest({id:'current-command',method:'item/commandExecution/requestApproval',params:{threadId:'thread-1',command:'echo example'}});
+    const id=f.runtime.pendingApprovals()[0].id;
+    f.server.emit('notification',{method:'account/login/completed',params:{loginId:'failed-external-login',success:false}});
+    assert.equal(f.runtime.pendingApprovals()[0].id,id);assert.equal(f.runtime.approvalCurrent(f.runtime.approvals.get(id)),true);
+    f.runtime.resolveApproval(id,{approved:false});assert.ok(f.responses.find(item=>item.id==='current-command').result);
+  }finally{await f.runtime.close();}
+});
+
+test('account status rejects stale reads after an account notification on the same server',async()=>{
+  for(const method of ['account/updated','account/login/completed']){
+    const f=fixture(),original=f.server.request.bind(f.server);let release,entered;
+    const ready=new Promise(resolve=>{entered=resolve;}),response=new Promise(resolve=>{release=resolve;});
+    f.server.request=async(method,params)=>{if(method==='account/read'){entered();return response;}return original(method,params);};
+    try{
+      const pending=f.runtime.status();await ready;const rejected=assert.rejects(pending,/계정 상태가 변경/);
+      f.server.emit('notification',{method,params:{loginId:'changed',success:true}});
+      release({account:{type:'chatgpt',email:'earlier@example.test'}});await rejected;
+    }finally{release({account:null});await f.runtime.close();}
+  }
+});
+
+test('an auth operation invalidates earlier reads and publishes refresh after its changing flag clears',async()=>{
+  const f=fixture(),original=f.server.request.bind(f.server);let release,entered;
+  const ready=new Promise(resolve=>{entered=resolve;}),response=new Promise(resolve=>{release=resolve;});
+  f.server.request=async(method,params)=>{if(method==='account/read'){entered();return response;}return original(method,params);};
+  const published=f.runtime.publish;const flags=[];
+  f.runtime.publish=event=>{if(event.type==='workspace.provider')flags.push(!!f.runtime.authChanging);published(event);};
+  try{
+    const pending=f.runtime.status();await ready;const rejected=assert.rejects(pending,/계정 상태가 변경/);
+    await f.runtime.changeAuth(async()=>({done:true}));
+    release({account:{type:'chatgpt'}});await rejected;
+    assert.equal(flags.at(-1),false);assert.equal(f.events.at(-1).type,'workspace.provider');
+  }finally{release({account:null});await f.runtime.close();}
+});
+
+test('account status does not issue a read while an auth operation is active',async()=>{
+  const f=fixture();let release,entered;
+  const ready=new Promise(resolve=>{entered=resolve;}),hold=new Promise(resolve=>{release=resolve;});
+  try{
+    const changing=f.runtime.changeAuth(async()=>{entered();await hold;});await ready;
+    await assert.rejects(f.runtime.status(),/계정 연결을 변경 중/);
+    assert.equal(f.calls.some(call=>call.method==='account/read'),false);
+    release();await changing;
+  }finally{release();await f.runtime.close();}
+});
+
+test('logout does not dispatch after an account change while its confirmation read is pending',async()=>{
+  const f=fixture(),original=f.server.request.bind(f.server);let release,entered;
+  const ready=new Promise(resolve=>{entered=resolve;}),response=new Promise(resolve=>{release=resolve;});
+  try{
+    const status=await f.runtime.status();
+    f.server.request=async(method,params)=>{if(method==='account/read'){entered();return response;}return original(method,params);};
+    const pending=f.runtime.logout(status.accountVersion);await ready;const rejected=assert.rejects(pending,/계정이나 실행 연결이 변경/);
+    f.server.emit('notification',{method:'account/updated',params:{}});release({account:{type:'chatgpt'}});await rejected;
+    assert.equal(f.calls.some(call=>call.method==='account/logout'),false);assert.equal(f.runtime.authChanging,false);
+  }finally{release?.({account:null});await f.runtime.close();}
+});
+
+test('account status rejects a response from a disconnected replaced or unready server',async()=>{
+  for(const change of ['disconnected','replaced','unready']){
+    const f=fixture(),original=f.server.request.bind(f.server);let release,entered;
+    const ready=new Promise(resolve=>{entered=resolve;});
+    const response=new Promise(resolve=>{release=resolve;});
+    f.server.request=async(method,params)=>{if(method==='account/read'){entered();return response;}return original(method,params);};
+    try{
+      const pending=f.runtime.status();await ready;
+      if(change==='disconnected')f.server.emit('disconnected');
+      else if(change==='replaced')f.runtime.connection={ready:true,close:async()=>{}};
+      else f.server.ready=false;
+      const rejected=assert.rejects(pending,/연결이 변경/);
+      release({account:{type:'chatgpt',email:'previous@example.test'}});await rejected;
+      assert.equal(f.events.some(event=>JSON.stringify(event).includes('previous@example.test')),false);
+    }finally{release({account:null});await f.runtime.close();}
+  }
+});
+
+test('account status preserves current subscription label and version on an unchanged connection',async()=>{
+  const f=fixture(),original=f.server.request.bind(f.server);
+  f.server.request=async(method,params)=>method==='account/read'?{account:{type:'chatgpt',email:'current@example.test'}}:original(method,params);
+  try{const first=await f.runtime.status(),second=await f.runtime.status();assert.equal(first.signedIn,true);assert.equal(first.connected,true);assert.equal(first.accountLabel,'current@example.test');assert.equal(first.accountVersion,second.accountVersion);assert.match(first.accountVersion,/^[a-f0-9]{64}$/);}
+  finally{await f.runtime.close();}
+});
+
+test('disconnected native server cannot be replaced until its process exit is confirmed',async()=>{
+  const servers=[],events=[];
+  class Server extends EventEmitter{
+    constructor(){super();this.child={pid:123};this.exited=false;}
+    async start(){this.ready=true;}
+    async close(){this.ready=false;}
+  }
+  const runtime=new WorkspaceRuntime({backend:{request:async()=>({})},resolveExecutable:()=>'/codex',home:'/home',publish:event=>events.push(event),createServer:()=>{const server=new Server();servers.push(server);return server;}});
+  try{
+    const first=await runtime.server();first.emit('disconnected');
+    await assert.rejects(runtime.server(),/종료/);assert.equal(servers.length,1);assert.equal(runtime.connection,first);
+    await assert.rejects(runtime.server(),/종료/);assert.equal(servers.length,1);
+    first.exited=true;
+    const next=await runtime.server();assert.notEqual(next,first);assert.equal(servers.length,2);assert.equal(runtime.authRecoveryBlocked,null);
+    assert.ok(events.some(event=>event.type==='workspace.provider'&&event.connected===false));
+    assert.equal(next.ready,true);
+  }finally{for(const server of servers)server.exited=true;await runtime.close();}
+});
+
+test('a confirmed exit after closing permits exactly one replacement for concurrent recovery requests',async()=>{
+  const servers=[];let releaseClose;
+  const closed=new Promise(resolve=>{releaseClose=resolve;});
+  class Server extends EventEmitter{
+    constructor(){super();this.child={pid:123};this.exited=false;}
+    async start(){this.ready=true;}
+    async close(){this.ready=false;if(this===servers[0]){await closed;this.exited=true;}else this.exited=true;}
+  }
+  const runtime=new WorkspaceRuntime({backend:{request:async()=>({})},resolveExecutable:()=>'/codex',home:'/home',publish:()=>{},createServer:()=>{const server=new Server();servers.push(server);return server;}});
+  try{
+    const first=await runtime.server();first.emit('disconnected');
+    const pending=[runtime.server(),runtime.server()];assert.equal(servers.length,1);releaseClose();
+    const [left,right]=await Promise.all(pending);assert.equal(left,right);assert.notEqual(left,first);assert.equal(servers.length,2);
+  }finally{releaseClose();await runtime.close();}
+});
+
 test('identified new thread accepts only preparation elicitation while session persistence is pending',async()=>{
   const f=fixture(),request=f.runtime.backend.request.bind(f.runtime.backend);let enter,release;
   const entered=new Promise(resolve=>{enter=resolve;}),gate=new Promise(resolve=>{release=resolve;});
@@ -112,6 +271,34 @@ test('handoff preparation blocks new work before the user card has been publishe
   const handoff=f.runtime.serverRequest({id:'starting-handoff',method:'item/tool/call',params:{threadId:'thread-1',callId:'starting',tool:'workspace_browser',arguments:{action:'handoff'}}});await settle();
   await f.runtime.serverRequest({id:'too-early',method:'item/tool/call',params:{threadId:'thread-1',callId:'parallel',tool:'workspace_documents',arguments:{action:'search',query:'기준'}}});assert.match(f.responses.at(-1).error,/사용자 인계/);assert.equal(f.writes.some(call=>call.method==='workspace.runtime.document'),false);
   release({});await handoff;await f.runtime.close();
+});
+
+test('account change during browser handoff preparation prevents a stale card and pauses that handoff',async()=>{
+  for(const method of ['account/updated','account/login/completed']){
+    const f=fixture(),packets=[];let release,entered;
+    const ready=new Promise(resolve=>{entered=resolve;});
+    f.runtime.browserWorkspace=params=>{packets.push(params);if(params.action==='handoff')return new Promise(resolve=>{release=resolve;entered();});return Promise.resolve({userControl:true});};
+    await f.runtime.execute(message('account-handoff-race'));
+    try{
+      const handoff=f.runtime.serverRequest({id:'account-handoff',method:'item/tool/call',params:{threadId:'thread-1',callId:'account-handoff',tool:'workspace_browser',arguments:{action:'handoff'}}});await ready;
+      f.server.emit('notification',{method,params:{loginId:'new-login',success:true}});
+      release({});await handoff;await settle();
+      assert.equal(f.runtime.pendingApprovals().length,0);assert.deepEqual(packets.map(packet=>packet.action),['handoff','pause']);assert.equal(packets[0].handoffId,packets[1].handoffId);
+      const response=f.responses.find(item=>item.id==='account-handoff');assert.equal(response.result.success,false);assert.match(response.result.contentItems[0].text,/계정 상태가 변경/);
+      await f.runtime.serverRequest({id:'fresh-account-command',method:'item/commandExecution/requestApproval',params:{threadId:'thread-1',command:'echo current'}});
+      const current=f.runtime.pendingApprovals()[0];assert.ok(current);assert.equal(f.runtime.approvalCurrent(f.runtime.approvals.get(current.id)),true);f.runtime.resolveApproval(current.id,{approved:false});
+    }finally{release?.({});await f.runtime.close();}
+  }
+});
+
+test('publishing an approval cannot replace its earlier account epoch with the current one',async()=>{
+  const f=fixture();await f.runtime.execute(message('stale-publish'));
+  try{
+    const context=f.runtime.threads.get('thread-1'),accountEpoch=f.runtime.accountEpoch||0;
+    f.server.emit('notification',{method:'account/updated',params:{}});
+    assert.throws(()=>f.runtime.publishApproval('stale-card',{server:f.server,context,accountEpoch,request:{id:'stale-request',method:'item/commandExecution/requestApproval',params:{threadId:'thread-1',command:'echo old'}}}),/계정 상태가 변경/);
+    assert.equal(f.runtime.pendingApprovals().length,0);assert.equal(f.events.some(event=>event.type==='workspace.approval'&&event.id==='stale-card'),false);
+  }finally{await f.runtime.close();}
 });
 
 test('handoff preparation failures revoke only the same host-generated handoff ID',async()=>{
@@ -768,6 +955,60 @@ test('rename approval checks both source and destination and captures only the d
   assert.deepEqual(f.writes.find(call=>call.method==='workspace.runtime.files.check').params.files,['old.py','other/new.py']);
   f.server.emit('notification',{method:'item/completed',params:{threadId:'thread-1',item:{...item,status:'completed'}}});await settle();
   assert.deepEqual(captured,['other/new.py']);await f.runtime.close();
+});
+
+test('file approval rejects changes to requests project turn or preview during ownership lookup',async()=>{
+  for(const change of ['requests','project','turn','preview']){
+    const f=fixture();await f.runtime.execute(message('scope-file'));
+    const context=f.runtime.threads.get('thread-1'),messages=new Set(context.messages),project=context.agent.projectRoot,turn=context.turnId;
+    f.server.emit('notification',{method:'item/started',params:{threadId:'thread-1',item:{id:'scope-patch',type:'fileChange',changes:[{path:'a.py',kind:'update'}]}}});
+    await f.runtime.serverRequest({id:'scope-file-approval',method:'item/fileChange/requestApproval',params:{threadId:'thread-1',itemId:'scope-patch'}});
+    const id=f.runtime.pendingApprovals()[0].id,pending=f.runtime.approvals.get(id),request=f.runtime.backend.request.bind(f.runtime.backend);let release,entered;
+    const ready=new Promise(resolve=>{entered=resolve;});
+    f.runtime.backend.request=async(method,params)=>method==='workspace.runtime.files.check'?new Promise(resolve=>{release=resolve;entered();}):request(method,params);
+    try{
+      const approval=f.runtime.resolveApproval(id,{approved:true});await ready;const rejected=assert.rejects(approval,/만료|범위|프로젝트/);
+      if(change==='requests')context.messages.add('new-request');
+      if(change==='project')context.agent.projectRoot='C:/different';
+      if(change==='turn')context.turnId='different-turn';
+      if(change==='preview')pending.request.params.preview.changes[0].path='different.py';
+      release({allowed:true});await rejected;
+      assert.equal(f.responses.some(response=>response.id==='scope-file-approval'),false);assert.equal(pending.checkingOwnership,undefined);assert.equal(pending.ownershipChecked,undefined);
+    }finally{release?.({allowed:true});context.messages=messages;context.agent.projectRoot=project;context.turnId=turn;await f.runtime.close();}
+  }
+});
+
+test('combined write permission lists are checked in a single ownership request before granting',async()=>{
+  const f=fixture();await f.runtime.execute(message('combined-permission-files'));
+  const write=Array.from({length:100},(_,index)=>'C:/work/direct-'+index+'.py'),entries=Array.from({length:100},(_,index)=>({access:'write',path:{type:'path',path:'C:/work/entry-'+index+'.py'}}));
+  const permissions={fileSystem:{write,entries}};
+  try{
+    await f.runtime.serverRequest({id:'combined-permission-approval',method:'item/permissions/requestApproval',params:{threadId:'thread-1',turnId:'turn-1',permissions}});
+    const id=f.runtime.pendingApprovals()[0].id;
+    await f.runtime.resolveApproval(id,{approved:true,permissions,scope:'turn'});
+    const checks=f.writes.filter(call=>call.method==='workspace.runtime.files.check');
+    assert.equal(checks.length,1);assert.equal(checks[0].params.files.length,200);assert.deepEqual(checks[0].params.files,[...write,...entries.map(entry=>entry.path.path)]);
+    assert.deepEqual(f.responses.find(response=>response.id==='combined-permission-approval').result,{permissions,scope:'turn'});
+  }finally{await f.runtime.close();}
+});
+
+test('write permission approval rejects request project or turn changes during ownership lookup',async()=>{
+  for(const change of ['requests','project','turn']){
+    const f=fixture();await f.runtime.execute(message('scope-permissions'));
+    const context=f.runtime.threads.get('thread-1'),messages=new Set(context.messages),project=context.agent.projectRoot,turn=context.turnId;
+    await f.runtime.serverRequest({id:'scope-permission-approval',method:'item/permissions/requestApproval',params:{threadId:'thread-1',permissions:{fileSystem:{write:['C:/work/a.py']}}}});
+    const id=f.runtime.pendingApprovals()[0].id,pending=f.runtime.approvals.get(id),request=f.runtime.backend.request.bind(f.runtime.backend);let release,entered;
+    const ready=new Promise(resolve=>{entered=resolve;});
+    f.runtime.backend.request=async(method,params)=>method==='workspace.runtime.files.check'?new Promise(resolve=>{release=resolve;entered();}):request(method,params);
+    try{
+      const approval=f.runtime.resolveApproval(id,{approved:true,permissions:{fileSystem:{write:['C:/work/a.py']}},scope:'turn'});await ready;const rejected=assert.rejects(approval,/만료/);
+      if(change==='requests')context.messages.add('new-request');
+      if(change==='project')context.agent.projectRoot='C:/different';
+      if(change==='turn')context.turnId='different-turn';
+      release({allowed:true});await rejected;
+      assert.equal(f.responses.some(response=>response.id==='scope-permission-approval'),false);assert.equal(pending.checkingOwnership,undefined);assert.equal(pending.permissionsOwnershipSignature,undefined);
+    }finally{release?.({allowed:true});context.messages=messages;context.agent.projectRoot=project;context.turnId=turn;await f.runtime.close();}
+  }
 });
 
 test('file approval cannot survive cancellation during ownership lookup or missing change evidence',async()=>{

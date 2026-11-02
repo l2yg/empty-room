@@ -57,6 +57,34 @@ class WorkspaceDocumentTests(unittest.TestCase):
         self.w.documents.pin(second["id"], False)
         self.assertEqual([item["id"] for item in self.w.documents.list(self.chat["id"])], [first["id"], second["id"]])
 
+    def test_document_page_does_not_commit_a_callers_pending_write(self):
+        doc = self.create()
+        self.db.execute('BEGIN IMMEDIATE')
+        self.w.put('document', {**doc, 'title': '아직 저장하지 않은 제목'})
+        page = self.w.documents.page({'conversationId': self.chat['id']})
+        self.assertEqual(page['items'][0]['title'], '아직 저장하지 않은 제목')
+        self.assertTrue(self.db.in_transaction)
+        self.db.rollback()
+        self.assertEqual(self.w.documents.get(doc['id'])['title'], doc['title'])
+
+    def test_document_page_snapshot_failure_does_not_rollback_a_callers_write(self):
+        doc = self.create()
+        params = {'conversationId': self.chat['id']}
+        before = self.w.documents.page(params)
+        self.assertFalse(self.db.in_transaction)
+        self.db.execute('BEGIN IMMEDIATE')
+        changed = {**doc, 'title': '상위 작업이 결정할 제목', 'revision': doc['revision'] + 1}
+        self.w.put('document', changed)
+        with self.assertRaisesRegex(ValueError, '목록이 변경'):
+            self.w.documents.page({**params, 'expectedSnapshot': before['snapshot']})
+        self.assertTrue(self.db.in_transaction)
+        self.assertEqual(self.w.documents.get(doc['id'])['title'], changed['title'])
+        self.db.rollback()
+        self.assertEqual(self.w.documents.get(doc['id'])['title'], doc['title'])
+        with self.assertRaises(ValueError):
+            self.w.documents.page({**params, 'expectedSnapshot': '0' * 64})
+        self.assertFalse(self.db.in_transaction)
+
     def test_document_pages_count_complete_matches_and_apply_pin_filter_before_limit(self):
         targets = [self.create(title="alpha " + str(index), body="beta 본문") for index in range(51)]
         with self.db:

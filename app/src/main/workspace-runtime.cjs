@@ -146,8 +146,10 @@ class WorkspaceRuntime {
       this.authRecoveryBlocked=null;
     }
     if(this.connection&&this.invalidated.has(this.connection)){
-      await this.connection.close();
+      const previous=this.connection;
+      await previous.close();
       if(this.closed)throw new Error('실행 엔진이 종료되었습니다.');
+      if(previous.child&&!previous.exited){this.authRecoveryBlocked=previous;throw new Error('이전 실행 서버의 종료를 확인하지 못했습니다. 중복 실행을 막기 위해 새 연결을 시작하지 않습니다.');}
     }
     if(!this.connecting){
       const server=this.createServer({executable:this.resolveExecutable(),cwd:this.home,experimental:true});
@@ -304,7 +306,11 @@ class WorkspaceRuntime {
   }
 
   async status() {
+    if(this.authChanging)throw new Error('계정 연결을 변경 중입니다. 변경이 끝난 뒤 상태를 다시 확인해주세요.');
+    const authVersion=this.authVersion||0;
     const server=await this.server(),result=await server.request('account/read',{refreshToken:false});
+    if(this.connection!==server||this.invalidated.has(server)||!server.ready)throw new Error('계정 조회 중 실행 연결이 변경됐습니다. 현재 연결 상태를 다시 확인해주세요.');
+    if(this.authChanging||authVersion!==(this.authVersion||0))throw new Error('조회 중 계정 상태가 변경됐습니다. 현재 계정을 다시 확인해주세요.');
     return {provider:'codex',connected:server.ready,signedIn:result.account?.type==='chatgpt',accountType:result.account?.type||null,accountLabel:typeof result.account?.email==='string'?result.account.email.slice(0,320):null,accountVersion:crypto.createHash('sha256').update(JSON.stringify(result.account||null)).digest('hex'),loginPending:!!this.providerLogin,loginUncertain:!!this.providerLoginUncertain,changing:!!this.authChanging};
   }
 
@@ -313,12 +319,12 @@ class WorkspaceRuntime {
   }
   async changeAuth(action){
     if(this.authChanging)throw new Error('계정 연결을 변경 중입니다.');
-    this.assertAuthIdle();this.authChanging=true;
+    this.assertAuthIdle();this.authChanging=true;this.authVersion=(this.authVersion||0)+1;
     try{
       const server=await this.server();this.assertAuthIdle();
       for(const context of this.contexts.values()){context.loaded=false;context.vaultUserMessage=null;}
       return await action(server);
-    }finally{this.authChanging=false;}
+    }finally{this.authChanging=false;this.authVersion=(this.authVersion||0)+1;if(!this.closed)this.publish({type:'workspace.provider',connected:!!this.connection?.ready&&!this.invalidated.has(this.connection)});}
   }
   async login(params={}) {
     if(!params||typeof params!=='object'||Array.isArray(params)||Object.keys(params).some(key=>key!=='mode')||params.mode!==undefined&&!['browser','device'].includes(params.mode))throw new Error('구독 로그인 방식을 확인해주세요.');
@@ -350,7 +356,8 @@ class WorkspaceRuntime {
     return this.changeAuth(async server=>{
       if(this.providerLoginUncertain)throw new Error('인증 요청 결과가 미확인 상태입니다. 인증 연결을 복구한 뒤 다시 확인해주세요.');
       if(this.providerLogin)throw new Error('진행 중인 로그인을 먼저 취소해주세요.');
-      const account=await server.request('account/read',{refreshToken:false});
+      const authVersion=this.authVersion||0,account=await server.request('account/read',{refreshToken:false});
+      if(this.connection!==server||this.invalidated.has(server)||!server.ready||authVersion!==(this.authVersion||0))throw new Error('연결 해제 확인 중 계정이나 실행 연결이 변경됐습니다. 현재 계정을 다시 확인해주세요.');
       const version=crypto.createHash('sha256').update(JSON.stringify(account.account||null)).digest('hex');
       if(version!==expectedAccount)throw new Error('확인하는 동안 계정이 변경됐습니다. 연결 상태를 다시 확인해주세요.');
       try{await server.request('account/logout',null);}
@@ -684,6 +691,12 @@ class WorkspaceRuntime {
       return;
     }
     if(event.method==='account/login/completed'||event.method==='account/updated'){
+      this.authVersion=(this.authVersion||0)+1;
+      if(event.method==='account/updated'||event.params?.success===true){
+        this.accountEpoch=(this.accountEpoch||0)+1;
+        const contexts=new Set([...this.approvals.values()].filter(pending=>pending.server===this.connection).map(pending=>pending.context));
+        for(const context of contexts){this.clearInputRequests(context,{reason:'계정 상태가 변경돼 이전 인증 상태의 입력 요청을 취소합니다. 필요한 요청을 다시 확인해주세요.'});this.approvalState(context);}
+      }
       if(event.method==='account/login/completed'&&typeof event.params?.loginId==='string'){
         this.completedProviderLogins??=new Set();this.completedProviderLogins.add(event.params.loginId);
         while(this.completedProviderLogins.size>30)this.completedProviderLogins.delete(this.completedProviderLogins.values().next().value);
@@ -1032,7 +1045,7 @@ class WorkspaceRuntime {
 
   async serverRequest(request) {
     if(request.method==='tool/requestUserInput')request={...request,method:'item/tool/requestUserInput'};
-    const server=this.connection,context=this.threads.get(request.params?.threadId);
+    const server=this.connection,accountEpoch=this.accountEpoch||0,context=this.threads.get(request.params?.threadId);
     const preparing=!!context?.preparingMessage&&context.preparingEpoch===(this.stopEpochs.get(context.conversation.id)||0);
     if(!context||context.threadId!==request.params.threadId||context.server!==server||context.finishing||context.cancelRequested||!context.turnId&&!context.messages.size&&!preparing){server.reject(request.id,'현재 대화에 연결되지 않았거나 중단한 실행 요청입니다.');return;}
     const preparationInput=preparing&&!context.turnId&&!context.messages.size;
@@ -1044,14 +1057,14 @@ class WorkspaceRuntime {
       let form;try{form=normalizeElicitation(request.params);}catch(error){server.reject(request.id,error.message);this.publish({type:'workspace.error',message:'외부 도구의 입력 요청을 표시하지 못했습니다. '+error.message});return;}
       const {url,...publicForm}=form,id=crypto.randomUUID();
       request={...request,params:{threadId:request.params.threadId,turnId:request.params.turnId,mode:form.mode,serverName:form.serverName,form:publicForm}};
-      this.publishApproval(id,{server,request,context,url,opened:false,...(preparing&&!context.turnId?{preparation:context.preparingMessage}:{})});return;
+      this.publishApproval(id,{server,request,context,accountEpoch,url,opened:false,...(preparing&&!context.turnId?{preparation:context.preparingMessage}:{})});return;
     }
     if(request.method==='item/tool/call'&&request.params.tool==='ask_user'){
       const questions=request.params.arguments?.questions;
       if(!context.agent.canCommunicate||!validQuestions(questions,true)||(context.workspaceCalls||0)>=20){server.reject(request.id,'질문 형식·소통 권한·작업실 도구 한도를 확인해주세요.');return;}
       context.workspaceCalls=(context.workspaceCalls||0)+1;
       const id=crypto.randomUUID(),questionRequest={...request,params:{...request.params,questions}};
-      this.publishApproval(id,{server,request:questionRequest,context,question:true},'item/tool/requestUserInput',questionRequest.params);return;
+      this.publishApproval(id,{server,request:questionRequest,context,accountEpoch,question:true},'item/tool/requestUserInput',questionRequest.params);return;
     }
     if(request.method==='item/tool/call'&&request.params.tool==='workspace_browser'&&request.params.arguments?.action==='handoff'){
       if(context.browserHandoffStarting||context.browserHandoffRevoking||[...this.approvals.values()].some(pending=>pending.context===context&&pending.browserHandoff)){server.respond(request.id,{success:false,contentItems:[{type:'inputText',text:'이미 브라우저 사용자 인계 또는 차단 정리를 기다리는 중입니다. 중복 요청하지 마세요.'}]});return;}
@@ -1064,8 +1077,9 @@ class WorkspaceRuntime {
         context.workspaceCalls=(context.workspaceCalls||0)+1;
         browserRequested=true;await this.browserWorkspace({conversationId:context.conversation.id,agentId:context.agent.id,name:context.agent.name,action:'handoff',handoffId:id});
         context.browserHandoffBlockFailed=false;
+        if(accountEpoch!==(this.accountEpoch||0))throw new Error('브라우저 인계 중 계정 상태가 변경됐습니다. 현재 계정에서 다시 요청해주세요.');
         if(context.cancelRequested||context.finishing||server!==this.connection)throw new Error('브라우저 인계 중 실행이 종료됐습니다.');
-        this.publishApproval(id,{server,request,context,browserHandoff:true,browserHandoffId:id},'workspace/browser/handoff',{});
+        this.publishApproval(id,{server,request,context,accountEpoch,browserHandoff:true,browserHandoffId:id},'workspace/browser/handoff',{});
       }catch(error){if(browserRequested)this.revokeBrowserHandoff({context,browserHandoff:true,browserHandoffId:id});server.respond(request.id,{success:false,contentItems:[{type:'inputText',text:JSON.stringify({error:error.message})}]});}
       finally{context.browserHandoffStarting=false;}
       return;
@@ -1079,7 +1093,7 @@ class WorkspaceRuntime {
           const {rootId,...argumentsWithoutRoot}=args;taskScope=this.requestScope(context,rootId);
           request={...request,params:{...request.params,arguments:argumentsWithoutRoot}};
         }
-        const scopeActive=()=>!this.closed&&!context.cancelRequested&&!context.finishing&&!this.browserHandoffPending(context)&&(context.browserHandoffEpoch||0)===handoffEpoch&&server.ready&&!this.invalidated.has(server)&&context.server===server&&server===this.connection&&(!taskScope||context.messages.has(taskScope.sourceMessageId)&&context.requestSources?.get(taskScope.sourceMessageId)===taskScope.rootId);
+        const scopeActive=()=>accountEpoch===(this.accountEpoch||0)&&!this.closed&&!context.cancelRequested&&!context.finishing&&!this.browserHandoffPending(context)&&(context.browserHandoffEpoch||0)===handoffEpoch&&server.ready&&!this.invalidated.has(server)&&context.server===server&&server===this.connection&&(!taskScope||context.messages.has(taskScope.sourceMessageId)&&context.requestSources?.get(taskScope.sourceMessageId)===taskScope.rootId);
         if(request.params.tool==='workspace_browser'){
           if(!this.browserWorkspace)throw new Error('내장 브라우저 연결을 사용할 수 없습니다.');
           if(!['open','status'].includes(request.params.arguments?.action))throw new Error('지원하지 않는 브라우저 동작입니다.');
@@ -1140,6 +1154,7 @@ class WorkspaceRuntime {
         if(request.params.arguments?.targetId===context.conversation.resultOwnerId&&[...(context.requestSources||[])].filter(([source,root])=>root===rootId&&context.messages.has(source)).at(-1)?.[0]===sourceMessageId)context.sentToOwnerRoots.add(rootId);
         }
       }catch(error){success=false;result={error:error.message};}
+      if(this.closed||accountEpoch!==(this.accountEpoch||0)||server!==this.connection||!server.ready||this.invalidated.has(server)){success=false;result={error:'도구 처리 중 계정이나 실행 연결이 변경돼 이전 요청의 결과를 전달하지 않습니다. 현재 상태에서 다시 확인해주세요. 저장·외부 동작이 이미 처리됐을 수 있으므로 자동 재실행하지 않습니다.'};}
       let contentItems;
       if(success&&request.params.tool==='workspace_files'&&typeof result?.image==='string'){
         const {image,...metadata}=result;contentItems=[{type:'inputText',text:JSON.stringify(metadata)},{type:'inputImage',imageUrl:image}];
@@ -1151,13 +1166,15 @@ class WorkspaceRuntime {
       if(request.method==='item/tool/requestUserInput'&&(request.params.isBlocking!==undefined&&typeof request.params.isBlocking!=='boolean'||request.params.autoResolutionMs!=null&&(!Number.isSafeInteger(request.params.autoResolutionMs)||request.params.autoResolutionMs<0))){server.reject(request.id,'질문의 차단 여부 또는 응답 기한을 확인해주세요.');return;}
       if(request.method==='item/permissions/requestApproval'&&!validPermissions(request.params.permissions)){server.reject(request.id,'지원하지 않는 추가 권한 형식입니다.');return;}
       if(request.method!=='item/tool/requestUserInput')request={...request,params:{...request.params,preview:structuredClone(context.items.get(request.params.itemId)?.approvalPreview||{}),scopedPermissionsRequired:context.agent.requestPermissions===true&&request.method==='item/commandExecution/requestApproval'&&request.params.additionalPermissions==null&&!request.params.networkApprovalContext&&request.params.kind!=='stdin'}};
-      const id=crypto.randomUUID();this.publishApproval(id,{server,request,context,...(preparationInput?{preparation:context.preparingMessage}:{})});return;
+      const id=crypto.randomUUID();this.publishApproval(id,{server,request,context,accountEpoch,...(preparationInput?{preparation:context.preparingMessage}:{})});return;
     }
     server.reject(request.id);
   }
 
   publishApproval(id,pending,method=pending.request.method,params=pending.request.params){
-    const {server,request,context}=pending;this.approvals.set(id,pending);
+    const {server,request,context}=pending;pending.accountEpoch??=this.accountEpoch||0;
+    if(pending.accountEpoch!==(this.accountEpoch||0))throw new Error('입력 요청을 준비하는 동안 계정 상태가 변경됐습니다. 현재 계정에서 다시 요청해주세요.');
+    this.approvals.set(id,pending);
     const question=request.method==='item/tool/requestUserInput';pending.blocking=!question||request.params.isBlocking!==false;
     pending.expiresAt=server.holdForInput?.(context.threadId,request.id,{blocking:pending.blocking,...(question&&request.params.autoResolutionMs!=null?{timeoutMs:request.params.autoResolutionMs}:{})})??null;
     this.publish({type:'workspace.approval',id,conversationId:context.conversation.id,agentId:context.agent.id,method,params:structuredClone(params),expiresAt:pending.expiresAt});this.approvalState(context);
@@ -1271,14 +1288,14 @@ class WorkspaceRuntime {
     if(pending.checkingOwnership)throw new Error('파일 소유권을 확인 중입니다.');
     pending.checkingOwnership=true;const handoffEpoch=pending.context.browserHandoffEpoch||0;
     try{
-      const active=()=>!this.browserHandoffPending(pending.context)&&(pending.context.browserHandoffEpoch||0)===handoffEpoch&&this.approvals.get(id)===pending&&this.approvalCurrent(pending)&&(pending.server.inputLive?.(pending.request.id)!==false);
       const scope={conversationId:pending.context.conversation.id,agentId:pending.context.agent.id,expectedProjectRoot:pending.context.agent.projectRoot,messageIds:[...pending.context.messages]};
-      for(let offset=0;offset<files.length;offset+=100){
-        if(!active())throw new Error('파일 소유권 확인 중 권한 요청이 만료됐습니다.');
-        await this.backend.request('workspace.runtime.files.check',{...scope,files:files.slice(offset,offset+100)});
-        if(!active())throw new Error('파일 소유권 확인 중 권한 요청이 만료됐습니다.');
-      }
-      pending.permissionsOwnershipSignature=JSON.stringify(granted);
+      const signature=JSON.stringify(granted),turnId=pending.context.turnId;
+      const active=()=>turnId===pending.context.turnId&&scope.conversationId===pending.context.conversation.id&&scope.agentId===pending.context.agent.id&&scope.expectedProjectRoot===pending.context.agent.projectRoot&&scope.messageIds.length===pending.context.messages.size&&scope.messageIds.every(identity=>pending.context.messages.has(identity))&&signature===JSON.stringify(granted)&&!this.browserHandoffPending(pending.context)&&(pending.context.browserHandoffEpoch||0)===handoffEpoch&&this.approvals.get(id)===pending&&this.approvalCurrent(pending)&&(pending.server.inputLive?.(pending.request.id)!==false);
+      if(files.length>200)throw new Error('한 승인에서 확인할 쓰기 파일은 최대 200개입니다.');
+      if(!active())throw new Error('파일 소유권 확인 중 권한 요청이 만료됐습니다.');
+      await this.backend.request('workspace.runtime.files.check',{...scope,files});
+      if(!active())throw new Error('파일 소유권 확인 중 권한 요청이 만료됐습니다.');
+      pending.permissionsOwnershipSignature=signature;
       return this.resolveApproval(id,answer);
     }finally{delete pending.permissionsOwnershipSignature;delete pending.checkingOwnership;}
   }
@@ -1289,8 +1306,10 @@ class WorkspaceRuntime {
     if(!preview?.changes?.length||preview.truncated)throw new Error('변경 파일 전체를 확인할 수 없어 승인할 수 없습니다.');
     pending.checkingOwnership=true;const handoffEpoch=pending.context.browserHandoffEpoch||0;
     try{
-      await this.backend.request('workspace.runtime.files.check',{conversationId:pending.context.conversation.id,agentId:pending.context.agent.id,expectedProjectRoot:pending.context.agent.projectRoot,messageIds:[...pending.context.messages],files:preview.changes.map(change=>change.path)});
-      if(this.browserHandoffPending(pending.context)||(pending.context.browserHandoffEpoch||0)!==handoffEpoch||this.approvals.get(id)!==pending||!this.approvalCurrent(pending)||pending.server.inputLive?.(pending.request.id)===false)throw new Error('파일 소유권 확인 중 실행 요청이 만료되거나 브라우저 사용자 인계가 시작됐습니다.');
+      const scope={conversationId:pending.context.conversation.id,agentId:pending.context.agent.id,expectedProjectRoot:pending.context.agent.projectRoot,messageIds:[...pending.context.messages],files:preview.changes.map(change=>change.path)};
+      const signature=JSON.stringify(preview),turnId=pending.context.turnId;
+      await this.backend.request('workspace.runtime.files.check',scope);
+      if(turnId!==pending.context.turnId||scope.conversationId!==pending.context.conversation.id||scope.agentId!==pending.context.agent.id||scope.expectedProjectRoot!==pending.context.agent.projectRoot||scope.messageIds.length!==pending.context.messages.size||scope.messageIds.some(identity=>!pending.context.messages.has(identity))||signature!==JSON.stringify(pending.request.params.preview)||this.browserHandoffPending(pending.context)||(pending.context.browserHandoffEpoch||0)!==handoffEpoch||this.approvals.get(id)!==pending||!this.approvalCurrent(pending)||pending.server.inputLive?.(pending.request.id)===false)throw new Error('파일 소유권 확인 중 요청이 만료·중단되거나 실행 범위·프로젝트·변경 목록이 바뀌었습니다. 사용자 인계 상태와 함께 다시 확인해주세요.');
       pending.ownershipChecked=true;
       return this.resolveApproval(id,{approved:true});
     }finally{delete pending.ownershipChecked;delete pending.checkingOwnership;}
@@ -1298,6 +1317,7 @@ class WorkspaceRuntime {
 
   approvalCurrent(pending){
     const {server,context,request}=pending;
+    if((pending.accountEpoch??0)!==(this.accountEpoch||0))return false;
     if(this.closed||server!==this.connection||!server.ready||this.invalidated.has(server)||context.server!==server||context.threadId!==request.params.threadId||context.cancelRequested||context.finishing)return false;
     if(pending.preparation)return context.preparingMessage===pending.preparation&&context.preparingEpoch===(this.stopEpochs.get(context.conversation.id)||0);
     if(request.params.turnId&&(context.endedTurns?.has(request.params.turnId)||context.turnId&&context.turnId!==request.params.turnId))return false;
@@ -1323,11 +1343,11 @@ class WorkspaceRuntime {
     });
   }
 
-  clearInputRequests(context,{preparationOnly=false,messageId}={}){
+  clearInputRequests(context,{preparationOnly=false,messageId,reason='사용자가 작업을 중단했거나 실행 준비가 종료됐습니다. 입력 요청을 취소합니다.'}={}){
     for(const [id,pending]of this.approvals)if(pending.context===context&&(!preparationOnly||pending.preparation&&(!messageId||pending.preparation===messageId))){
       this.revokeBrowserHandoff(pending);
       this.approvals.delete(id);
-      try{if(pending.server.ready)pending.server.reject(pending.request.id,'사용자가 작업을 중단했거나 실행 준비가 종료됐습니다. 입력 요청을 취소합니다.');}
+      try{if(pending.server.ready)pending.server.reject(pending.request.id,reason);}
       catch{this.publish({type:'workspace.error',message:'입력 요청의 취소 응답을 전달하지 못했습니다. 해당 승인 카드는 만료 처리합니다.'});}
       finally{pending.server.discard?.(pending.request.id);this.publish({type:'workspace.approval.resolved',id});}
     }

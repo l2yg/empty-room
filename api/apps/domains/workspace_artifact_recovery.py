@@ -36,12 +36,12 @@ class WorkspaceArtifactRecovery:
     def restore_record(self, params):
         w = self.workspace
         identity = w.text(params.get("id"), "복구 실행 기록 ID", 240)
-        conversation = w.get("conversation", params.get("conversationId"))
-        if params.get("senderId") not in conversation["members"]:
-            raise ValueError("원래 대화 참여자의 보관 기록만 복구할 수 있습니다.")
         with w.db:
             if not w.db.in_transaction:
                 w.db.execute("BEGIN IMMEDIATE")
+            conversation = w.get("conversation", params.get("conversationId"))
+            if params.get("senderId") not in conversation["members"]:
+                raise ValueError("원래 대화 참여자의 보관 기록만 복구할 수 있습니다.")
             row = w.db.execute("SELECT data FROM workspace_objects WHERE kind='message' AND id=?", (identity,)).fetchone()
             if row:
                 item = json.loads(row[0])

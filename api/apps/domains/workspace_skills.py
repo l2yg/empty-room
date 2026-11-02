@@ -77,6 +77,15 @@ class WorkspaceSkills:
         materials = validate_attachments(params.get("materials", []))
         if len(materials) > 4 or any(item["kind"] != "image" for item in materials):
             raise ValueError("시연 화면 자료는 등록된 이미지 최대 4개를 선택해주세요.")
+        material_steps = params.get("materialSteps", [])
+        material_ids = {item["id"] for item in materials if isinstance(item.get("id"), str)}
+        if not isinstance(material_steps, list) or len(material_steps) > 4:
+            raise ValueError("이미지에 연결할 시연 단계를 확인해주세요.")
+        linked = set()
+        for link in material_steps:
+            if not isinstance(link, dict) or set(link) != {"id", "step", "stepText"} or not isinstance(link["id"], str) or link["id"] not in material_ids or link["id"] in linked or type(link["step"]) is not int or not 1 <= link["step"] <= len(actions) or link["stepText"] != actions[link["step"] - 1]:
+                raise ValueError("이미지의 연결 단계가 변경됐습니다. 현재 행동 단계를 다시 선택해주세요.")
+            linked.add(link["id"])
         variables = params.get("variables", [])
         if not isinstance(variables, list) or len(variables) > 10:
             raise ValueError("시연 변수는 최대 10개 입력해주세요.")
@@ -109,11 +118,16 @@ class WorkspaceSkills:
             "반환 형식:\n수행한 단계·실제 결과·미완료 항목을 구분해 보고합니다."
         )
         instructions = w.text(instructions, "스킬 초안", 12000)
-        if len(w.all("skill_demonstration")) >= 1000:
-            raise ValueError("보존된 시연 자료가 1000개에 도달했습니다. 새 시연 자료 저장을 진행할 수 없습니다.")
         draft = {"name": "시연에서 만든 스킬", "description": generalize(goal)[:500], "instructions": instructions, "enabledAgentIds": [], "inputVariables": sorted(names)}
         source = {"id": uuid.uuid4().hex, "goal": goal, "steps": actions, "expected": expected, "materials": materials, "variables": variables, "draft": draft, "createdAt": time.time()}
+        if material_steps:
+            source["materialSteps"] = [dict(link) for link in material_steps]
         with w.db:
+            if not w.db.in_transaction:
+                w.db.execute("BEGIN IMMEDIATE")
+            count = w.db.execute("SELECT COUNT(*) FROM workspace_objects WHERE kind='skill_demonstration'").fetchone()[0]
+            if count >= 1000:
+                raise ValueError("보존된 시연 자료가 1000개에 도달했습니다. 새 시연 자료 저장을 진행할 수 없습니다.")
             w.put("skill_demonstration", source)
         return {**draft, "demonstrationId": source["id"]}
 

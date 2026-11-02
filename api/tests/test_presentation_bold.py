@@ -121,6 +121,22 @@ class PresentationBoldTests(unittest.TestCase):
                 set_run_property(nodes[index], 'small', parents, 'cap')
                 self.assertEqual(run_property(nodes[index], parents, 'strike'), 'dblStrike')
                 self.assertEqual(run_property(nodes[index], parents, 'cap'), 'small')
+                self.assertIsNone(fields[index]['baseline'])
+                set_run_property(nodes[index], -25000, parents, 'baseline')
+                self.assertEqual(run_property(nodes[index], parents, 'baseline'), -25000)
+                self.assertEqual(run_property(nodes[index], parents, 'sz'), 2400)
+
+    def test_baseline_omission_and_explicit_zero_have_different_xml_contracts(self):
+        paragraph, text, parents = self.fixture('<a:rPr baseline="+30000" sz="1850"/>')
+        set_run_bold(text, False, parents)
+        properties = paragraph.find('.//{' + A + '}rPr')
+        self.assertEqual(properties.get('baseline'), '+30000')
+        set_run_property(text, 0, parents, 'baseline')
+        self.assertEqual(properties.get('baseline'), '0')
+        set_run_property(text, None, parents, 'baseline')
+        self.assertNotIn('baseline', properties.attrib)
+        self.assertEqual(properties.get('sz'), '1850')
+        self.assertEqual(properties.get('b'), '0')
 
     def test_baseline_preserves_text_size_links_and_multiline_properties(self):
         paragraph, text, parents = self.fixture('<a:rPr b="1" sz="1850" baseline="+30000"><a:hlinkClick tooltip="keep"/></a:rPr>')
