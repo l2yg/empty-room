@@ -29,6 +29,7 @@ function fixture() {
     if(method==='workspace.conversation.get')return structuredClone(conversation);
     if(method==='workspace.runtime.agent')return structuredClone(agents[params.id]);
     if(method==='workspace.runtime.delivery.claim')return {claimed:true};
+    if(method==='workspace.runtime.files.check')return {allowed:true};
     if(method==='workspace.memory.search')return [];
     if(method==='workspace.runtime.session'){conversation.threadIds[params.agentId]=params.threadId;(conversation.threadToolVersions||={})[params.agentId]=params.toolVersion;(conversation.threadToolSignatures||={})[params.agentId]=params.toolSignature;return structuredClone(conversation);}
     return {};
@@ -38,6 +39,58 @@ function fixture() {
 }
 const message=(id,targets=['research'])=>({id,conversationId:'chat',senderId:'user',body:'자료 조사',targets});
 const settle=()=>new Promise(resolve=>setImmediate(resolve));
+
+test('DOCX model read and proposals use the active request scope and registered file identifiers',async()=>{
+  const f=fixture();await f.runtime.execute(message('office-model'));
+  try{
+    const tools=f.calls.find(call=>call.method==='thread/start').params.dynamicTools;
+    assert.ok(tools.find(tool=>tool.name==='workspace_office_read'));assert.ok(tools.find(tool=>tool.name==='draft_office'));
+    const argumentsByTool={workspace_office_read:{fileId:'file',offset:50,revision:'a'.repeat(64)},draft_office:{fileId:'file',revision:'a'.repeat(64),title:'본문 변경',edits:[{index:0,original:'원문',text:'변경'}]}};
+    for(const [tool,args]of Object.entries(argumentsByTool)){
+      await f.runtime.serverRequest({id:tool,method:'item/tool/call',params:{threadId:'thread-1',callId:tool,tool,arguments:args}});
+      const method=tool==='draft_office'?'workspace.runtime.officeEdit.propose':'workspace.runtime.officeEdit.model.read',request=f.writes.find(call=>call.method===method);
+      assert.deepEqual(request.params,{...args,conversationId:'chat',agentId:'research',rootId:'office-model',sourceMessageId:'office-model',operationId:tool});
+      assert.equal(f.responses.find(response=>response.id===tool).result.success,true);
+    }
+  }finally{await f.runtime.close();}
+});
+
+test('file and write permission approvals require an explicit ownership allow response',async()=>{
+  for(const method of ['item/fileChange/requestApproval','item/permissions/requestApproval','item/commandExecution/requestApproval']){
+    for(const result of [undefined,null,{},false,{allowed:false},{allowed:1},{allowed:'true'},[]]){
+      const f=fixture();await f.runtime.execute(message('ownership-response'));
+      const permissions={fileSystem:{write:['C:/work/a.py']}};
+      if(method==='item/fileChange/requestApproval')f.server.emit('notification',{method:'item/started',params:{threadId:'thread-1',item:{id:'ownership-patch',type:'fileChange',changes:[{path:'a.py',kind:'update'}]}}});
+      const params={threadId:'thread-1',turnId:'turn-1',itemId:'ownership-patch',...(method==='item/permissions/requestApproval'?{permissions}:method==='item/commandExecution/requestApproval'?{additionalPermissions:permissions}:{})};
+      const request=f.runtime.backend.request.bind(f.runtime.backend);
+      try{
+        await f.runtime.serverRequest({id:'ownership-approval',method,params});
+        const id=f.runtime.pendingApprovals()[0].id,pending=f.runtime.approvals.get(id);
+        f.runtime.backend.request=async(method,params)=>method==='workspace.runtime.files.check'?result:request(method,params);
+        await assert.rejects(f.runtime.resolveApproval(id,{approved:true,permissions,scope:'turn'}),/명시적인 허용/);
+        assert.equal(f.responses.some(response=>response.id==='ownership-approval'),false);
+        assert.equal(f.runtime.approvals.has(id),true);assert.equal(pending.checkingOwnership,undefined);assert.equal(pending.ownershipChecked,undefined);assert.equal(pending.permissionsOwnershipSignature,undefined);
+        f.runtime.backend.request=request;
+        await f.runtime.resolveApproval(id,{approved:true,permissions,scope:'turn'});
+        assert.equal(f.runtime.approvals.has(id),false);assert.ok(f.responses.find(response=>response.id==='ownership-approval').result);
+      }finally{await f.runtime.close();}
+    }
+  }
+});
+
+test('post-write ownership checks treat missing or denied allow responses as violations',async()=>{
+  for(const result of [null,{}, {allowed:false}]){
+    const f=fixture();await f.runtime.execute(message('ownership-post-write'));
+    const context=f.runtime.threads.get('thread-1'),request=f.runtime.backend.request.bind(f.runtime.backend);
+    f.runtime.backend.request=async(method,params)=>method==='workspace.runtime.files.check'?result:request(method,params);
+    try{
+      f.runtime.checkFiles(context,'post-write',[{path:'a.py'}]);await Promise.all([...context.fileChecks]);
+      assert.equal(context.cancelRequested,true);assert.match(context.fileViolation,/명시적인 허용/);
+      assert.ok(f.writes.find(call=>call.method==='workspace.runtime.message'&&call.params.details?.type==='ownershipViolation'));
+      assert.ok(f.calls.find(call=>call.method==='turn/interrupt'));
+    }finally{await f.runtime.close();}
+  }
+});
 
 test('async workspace tool results do not return prior-account text or images after account or connection changes',async()=>{
   for(const tool of ['workspace_documents','workspace_files'])for(const change of ['account','replacement','invalidated']){

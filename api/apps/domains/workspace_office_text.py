@@ -40,7 +40,7 @@ def note_references(body, part):
     return references
 
 
-def header_footer_parts(archive, body, part):
+def header_footer_parts(archive, body, part, *, include_sources=False):
     kind = "header" if part == "headers" else "footer"
     references, stack, sections = [], [body], 0
     excluded = {"{" + W + "}del", "{" + W + "}moveFrom", "{" + W + "}sectPrChange", "{http://schemas.openxmlformats.org/markup-compatibility/2006}AlternateContent"}
@@ -95,7 +95,10 @@ def header_footer_parts(archive, body, part):
         if root.tag != "{" + W + "}" + ("hdr" if kind == "header" else "ftr"):
             raise ValueError("DOCX 머리말/꼬리말 XML 루트를 확인해주세요.")
         label = ("머리말" if kind == "header" else "꼬리말") + " · " + ", ".join(str(section) + "구역 " + variants[variant] for section, variant in owners)
-        wrapper = ET.SubElement(result, "officePart", {"label": label})
+        attributes = {"label": label}
+        if include_sources:
+            attributes.update(source=filename, referenceCount=str(len(owners)))
+        wrapper = ET.SubElement(result, "officePart", attributes)
         wrapper.append(root)
     return result
 

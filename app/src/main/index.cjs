@@ -1,6 +1,8 @@
 const { app, BrowserWindow, ipcMain, dialog, shell, Menu, clipboard, nativeImage, protocol, safeStorage } = require('electron');
 const { installMediaProtocol } = require('./workspace-media.cjs');
 const { AudioAnalysis,writeAudioCopy } = require('./workspace-audio-trim.cjs');
+const { WorkspaceVideoEdits } = require('./workspace-video-edits.cjs');
+const { exportOfficeText } = require('./workspace-office-export.cjs');
 const { captureToolResult } = require('./workspace-tool-results.cjs');
 const { WorkspaceVault } = require('./workspace-vault.cjs');
 const { WorkspaceVaultAuditOutbox } = require('./workspace-vault-audit-outbox.cjs');
@@ -89,6 +91,7 @@ let workspaceWebhookSignatures;
 let workspaceSpeech;
 let workspaceSpeechWav;
 let audioAnalysis;
+let workspaceVideoEdits;
 let mainWindowReady=false,focusRequested=false;
 
 function focusMainWindow(){
@@ -184,6 +187,7 @@ app.whenReady().then(async () => {
   workspaceSpeech=new WorkspaceSpeech();
   workspaceSpeechWav=new WorkspaceSpeechWav();
   audioAnalysis=new AudioAnalysis();
+  workspaceVideoEdits=new WorkspaceVideoEdits();
   workspaceWebhooks=new WorkspaceWebhooks({backend,signatures:workspaceWebhookSignatures,publish:event=>publishRoom('room:event',event)});
   agentRegistry ||= new AgentRegistry(app, findCodex);
   embeddedBrowsers = new EmbeddedBrowsers(app);
@@ -390,6 +394,38 @@ app.whenReady().then(async () => {
       const {id,...selection}=params,result=await backend.request('workspace.runtime.officeText.read',{...selection,path:source.path});trusted(event);
       if(chatAttachments.metadata(id).path!==source.path)throw new Error('DOCX 첨부 연결이 변경됐습니다. 미리보기를 다시 열어주세요.');return result;
     }
+    if(method==='workspace.officeEdit.read'){
+      if(!params||Array.isArray(params)||Object.keys(params).some(key=>!['id','revision','offset'].includes(key))||typeof params.id!=='string')throw new Error('DOCX 편집 첨부·구간을 확인해주세요.');
+      const source=chatAttachments.metadata(params.id);if(!/\.docx$/i.test(source.name))throw new Error('등록된 DOCX를 선택해주세요.');
+      await starting;if(startupError)throw new Error(startupError);trusted(event);
+      const {id,...selection}=params,result=await backend.request('workspace.runtime.officeEdit.read',{...selection,path:source.path});trusted(event);
+      if(chatAttachments.metadata(id).path!==source.path)throw new Error('DOCX 첨부 연결이 변경됐습니다.');return result;
+    }
+    if(['workspace.officeEdit.draft.get','workspace.officeEdit.draft.save','workspace.officeEdit.draft.list','workspace.officeEdit.draft.discard'].includes(method)){
+      const allowed=method.endsWith('.get')?['id','revision']:method.endsWith('.list')?['id','revision','cursor']:method.endsWith('.discard')?['id','revision','expectedRevision','requestId']:['id','revision','expectedRevision','requestId','edits','offset','unsaved'];
+      if(!params||Array.isArray(params)||Object.keys(params).some(key=>!allowed.includes(key))||typeof params.id!=='string')throw new Error('DOCX 초안 첨부와 저장 항목을 확인해주세요.');
+      const source=chatAttachments.metadata(params.id);if(!/\.docx$/i.test(source.name))throw new Error('등록된 DOCX를 선택해주세요.');
+      await starting;if(startupError)throw new Error(startupError);trusted(event);
+      const {id,...data}=params,result=await backend.request(method.replace('workspace.officeEdit.','workspace.runtime.officeEdit.'),{...data,attachmentId:id});trusted(event);return result;
+    }
+    if(method==='workspace.officeEdit.download'){
+      await starting;if(startupError)throw new Error(startupError);trusted(event);
+      return exportOfficeText({attachments:chatAttachments,backend,showSaveDialog:options=>nativeDialog(event,parent=>dialog.showSaveDialog(parent,options)),active:()=>!closing&&!event.sender.isDestroyed()},params);
+    }
+    if(['workspace.officeEdit.proposals','workspace.officeEdit.proposal.get','workspace.officeEdit.proposal.resolve'].includes(method)){
+      const allowed=method.endsWith('.resolve')?['id','revision','proposalId','approved','expectedRevision','selectedIndexes']:method.endsWith('.get')?['id','revision','proposalId']:['id','revision'];
+      if(!params||Array.isArray(params)||Object.keys(params).some(key=>!allowed.includes(key))||typeof params.id!=='string')throw new Error('DOCX 편집 제안 요청을 확인해주세요.');
+      const source=chatAttachments.metadata(params.id);if(!/\.docx$/i.test(source.name))throw new Error('등록된 DOCX를 선택해주세요.');
+      await starting;if(startupError)throw new Error(startupError);trusted(event);
+      const {id,...data}=params,result=await backend.request(method.replace('workspace.officeEdit.','workspace.runtime.officeEdit.'),{...data,attachmentId:id});trusted(event);return result;
+    }
+    if(method==='workspace.officeEdit.review'){
+      if(!params||Array.isArray(params)||Object.keys(params).some(key=>!['id','revision','edits'].includes(key))||typeof params.id!=='string'||JSON.stringify(params).length>2000000)throw new Error('DOCX 검토 원본·편집 한도를 확인해주세요.');
+      const source=chatAttachments.metadata(params.id);if(!/\.docx$/i.test(source.name))throw new Error('등록된 DOCX를 선택해주세요.');
+      await starting;if(startupError)throw new Error(startupError);trusted(event);
+      const {id,...data}=params,result=await backend.request('workspace.runtime.officeEdit.review',{...data,path:source.path});trusted(event);
+      if(chatAttachments.metadata(id).path!==source.path)throw new Error('DOCX 검토 중 첨부 연결이 변경됐습니다.');return result;
+    }
     if(method==='workspace.presentation.read'){
       if(!params||Object.keys(params).some(key=>!['id','revision','slideIndex'].includes(key))||typeof params.id!=='string'||params.revision!==undefined&&(typeof params.revision!=='string'||!/^[a-f0-9]{64}$/.test(params.revision))||params.slideIndex!==undefined&&(!Number.isSafeInteger(params.slideIndex)||params.slideIndex<1||params.slideIndex>200))throw new Error('PPTX 첨부·원본 버전·슬라이드를 확인해주세요.');
       const source=chatAttachments.metadata(params.id);if(!/\.pptx$/i.test(source.name))throw new Error('PPTX 첨부를 선택해주세요.');
@@ -590,6 +626,11 @@ app.whenReady().then(async () => {
     if(method==='workspace.audio.inspect')return audioAnalysis.inspect(event.sender,chatAttachments,params);
     if(method==='workspace.audio.cancel'){if(Object.keys(params).some(key=>key!=='analysisId'))throw new Error('취소할 오디오 분석 식별자만 지정해주세요.');return audioAnalysis.cancel(event.sender,params.analysisId);}
     if(method==='workspace.audio.download')return audioAnalysis.download(event.sender,{attachments:chatAttachments,showSaveDialog:options=>nativeDialog(event,parent=>dialog.showSaveDialog(parent,options)),writeFile:writeAudioCopy},params);
+    if(method==='workspace.video.cancel'){if(Object.keys(params).some(key=>key!=='jobId'))throw new Error('취소할 영상 요청 식별자만 지정해주세요.');return workspaceVideoEdits.cancel(event.sender,params.jobId);}
+    if(method==='workspace.video.inspect'||method==='workspace.video.download'){
+      if(Object.hasOwn(params,'action'))throw new Error('영상 처리 동작은 호출 메서드로 지정해주세요.');
+      return workspaceVideoEdits.run(event.sender,{...params,action:method==='workspace.video.inspect'?'inspect':'trim'},{attachments:chatAttachments,showSaveDialog:options=>nativeDialog(event,parent=>dialog.showSaveDialog(parent,options))});
+    }
     if(method==='workspace.provider.status')return workspaceRuntime.status();
     if(method==='workspace.provider.models')return workspaceRuntime.models();
     if(method==='workspace.mcp.list')return workspaceRuntime.mcpServers(params);
@@ -763,7 +804,7 @@ app.on('before-quit', event => {
   workspaceSpeechWav?.close();
   (async () => {
     const failures = [];
-    for (const stop of [() => workspaceRemote?.stop(), () => workspaceRemoteUploadBridge?workspaceRemoteUploadBridge.close():workspaceRemoteUploads?.close(), () => workspaceWebhooks?.stop(), () => workspaceWebhookSignatures?.flush(), () => workspaceSpeech?.close(), () => vaultAuditOutbox?.close(), () => workspaceRuntime?.close(), () => embeddedBrowsers?.close(), () => orchestrator?.close({ terminate: false }), () => terminals?.close(), () => backend?.close()]) {
+    for (const stop of [() => workspaceVideoEdits?.close(), () => workspaceRemote?.stop(), () => workspaceRemoteUploadBridge?workspaceRemoteUploadBridge.close():workspaceRemoteUploads?.close(), () => workspaceWebhooks?.stop(), () => workspaceWebhookSignatures?.flush(), () => workspaceSpeech?.close(), () => vaultAuditOutbox?.close(), () => workspaceRuntime?.close(), () => embeddedBrowsers?.close(), () => orchestrator?.close({ terminate: false }), () => terminals?.close(), () => backend?.close()]) {
       try { await stop(); } catch (error) { failures.push(error.message); }
     }
     if (failures.length) console.error('앱 종료 정리 실패:', failures.join('\n'));

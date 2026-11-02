@@ -8,6 +8,10 @@ for(const method of ['workspace.rules.list','workspace.rules.save','workspace.ru
 workspaceMethods.add('workspace.rules.reload');
 workspaceMethods.add('workspace.spreadsheet.read');
 workspaceMethods.add('workspace.officeText.read');
+for(const action of ['read','download'])workspaceMethods.add('workspace.officeEdit.'+action);
+for(const action of ['get','save','list','discard'])workspaceMethods.add('workspace.officeEdit.draft.'+action);
+for(const action of ['proposals','proposal.get','proposal.resolve'])workspaceMethods.add('workspace.officeEdit.'+action);
+workspaceMethods.add('workspace.officeEdit.review');
 workspaceMethods.add('workspace.pdfText.read');
 workspaceMethods.add('workspace.spreadsheet.download');
 for(const action of ['read','download','draft.get','draft.save','draft.list','draft.export','draft.import','proposals','proposal.get','proposal.resolve'])workspaceMethods.add('workspace.presentation.'+action);
@@ -44,6 +48,7 @@ for(const method of ['workspace.routine.list','workspace.routine.save','workspac
 workspaceMethods.add('workspace.routine.retry');
 workspaceMethods.add('workspace.routine.history');
 for(const action of ['inspect','download','cancel'])workspaceMethods.add('workspace.audio.'+action);
+for(const action of ['inspect','download','cancel'])workspaceMethods.add('workspace.video.'+action);
 workspaceMethods.add('workspace.document.shares');
 workspaceMethods.add('workspace.document.share');
 workspaceMethods.add('workspace.document.share-history');

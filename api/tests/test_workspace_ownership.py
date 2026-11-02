@@ -52,6 +52,27 @@ class WorkspaceOwnershipTests(unittest.TestCase):
             self.w.ownership.claim(self.scope(files=files[:101]))
         self.assertEqual(len(self.w.ownership.list(self.scope())), 200)
 
+    def test_check_does_not_commit_or_rollback_a_callers_transaction(self):
+        self.w.ownership.claim(self.scope(files=['owned.py']))
+        self.db.execute('CREATE TABLE ownership_pending (value TEXT)')
+        for permitted in (True, False):
+            self.db.execute('INSERT INTO ownership_pending VALUES (?)', ('pending',))
+            if permitted:
+                result = self.w.ownership.check(self.scope(files=['owned.py'], messageIds=[self.message['id']]))
+                self.assertEqual(result, {'allowed': True})
+            else:
+                with self.assertRaisesRegex(ValueError, '미배정'):
+                    self.w.ownership.check(self.scope(files=['unowned.py'], messageIds=[self.message['id']]))
+            self.assertTrue(self.db.in_transaction)
+            self.assertEqual(self.db.execute('SELECT COUNT(*) FROM ownership_pending').fetchone()[0], 1)
+            self.db.rollback()
+            self.assertEqual(self.db.execute('SELECT COUNT(*) FROM ownership_pending').fetchone()[0], 0)
+
+    def test_standalone_failed_check_closes_its_transaction(self):
+        with self.assertRaisesRegex(ValueError, '미배정'):
+            self.w.ownership.check(self.scope(files=['unowned.py'], messageIds=[self.message['id']]))
+        self.assertFalse(self.db.in_transaction)
+
     def test_claim_conflicts_are_atomic_and_project_scoped(self):
         self.w.ownership.claim(self.scope(files=["src/a.py"]))
         with self.assertRaisesRegex(ValueError, "소유한 파일"):
@@ -65,6 +86,102 @@ class WorkspaceOwnershipTests(unittest.TestCase):
         self.assertEqual(self.w.ownership.release(self.scope(messageIds=["old-message"]))["released"], 0)
         self.assertEqual(self.w.ownership.release(self.scope(messageIds=[self.message["id"]]))["released"], 1)
         self.w.ownership.claim(self.scope(self.b, files=["src/a.py"]))
+
+    def test_claim_rechecks_original_paths_after_conflict_lookup(self):
+        original = self.w.all
+        changed = False
+
+        def owners(kind):
+            nonlocal changed
+            result = original(kind)
+            if kind == 'file_owner':
+                changed = True
+            return result
+
+        def canonical(root, value):
+            return 'changed.py' if changed and value == 'requested.py' else value
+
+        self.events.clear()
+        with patch.object(self.w, 'all', side_effect=owners), patch('apps.domains.workspace_ownership.canonical_file', side_effect=canonical):
+            with self.assertRaisesRegex(ValueError, '배정 확인 중 파일'):
+                self.w.ownership.claim(self.scope(files=['requested.py']))
+        self.assertEqual(self.w.ownership.list(self.scope()), [])
+        self.assertFalse(self.events)
+        self.assertFalse(self.db.in_transaction)
+
+    def test_claim_rejects_file_creation_or_replacement_during_owner_lookup(self):
+        original = self.w.all
+        target = Path(self.directory.name) / 'requested.py'
+        for existed in (False, True):
+            if existed:
+                target.write_text('before', encoding='utf-8')
+            replacement = Path(self.directory.name) / 'replacement.py'
+            replacement.write_text('after', encoding='utf-8')
+
+            def owners(kind):
+                result = original(kind)
+                if kind == 'file_owner':
+                    replacement.replace(target)
+                return result
+
+            self.events.clear()
+            with patch.object(self.w, 'all', side_effect=owners):
+                with self.assertRaisesRegex(ValueError, '배정 확인 중 파일'):
+                    self.w.ownership.claim(self.scope(files=['requested.py']))
+            self.assertEqual(self.w.ownership.list(self.scope()), [])
+            self.assertFalse(self.events)
+            self.assertFalse(self.db.in_transaction)
+            target.unlink()
+
+    def test_claim_write_failure_rolls_back_every_assignment_without_publishing(self):
+        original = self.w.put
+
+        def put(kind, item):
+            if kind == 'file_owner' and item['path'] == 'second.py':
+                raise sqlite3.OperationalError('storage failure')
+            return original(kind, item)
+
+        self.events.clear()
+        with patch.object(self.w, 'put', side_effect=put):
+            with self.assertRaises(sqlite3.OperationalError):
+                self.w.ownership.claim(self.scope(files=['first.py', 'second.py']))
+        self.assertEqual(self.w.ownership.list(self.scope()), [])
+        self.assertFalse(self.events)
+        self.assertFalse(self.db.in_transaction)
+
+    def test_claim_and_release_publish_only_after_transaction_completion(self):
+        events = []
+
+        def committed(event):
+            self.assertFalse(self.db.in_transaction)
+            events.append(event)
+
+        with patch.object(self.w, 'emit', side_effect=committed):
+            self.w.ownership.claim(self.scope(files=['owned.py']))
+            result = self.w.ownership.release(self.scope(messageIds=[self.message['id']]))
+        self.assertEqual(result, {'released': 1})
+        self.assertEqual([event['type'] for event in events], ['workspace.updated', 'workspace.file_owner.released'])
+
+    def test_release_failure_rolls_back_all_deletions_without_publishing(self):
+        self.w.ownership.claim(self.scope(files=['first.py', 'second.py']))
+        self.db.execute("CREATE TRIGGER reject_release BEFORE DELETE ON workspace_objects WHEN OLD.kind='file_owner' AND json_extract(OLD.data,'$.path')='second.py' BEGIN SELECT RAISE(ABORT,'release failure'); END")
+        self.events.clear()
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.w.ownership.release(self.scope(messageIds=[self.message['id']]))
+        self.assertEqual([item['path'] for item in self.w.ownership.list(self.scope())], ['first.py', 'second.py'])
+        self.assertFalse(self.events)
+        self.assertFalse(self.db.in_transaction)
+
+    def test_late_release_of_previous_message_preserves_a_new_assignment(self):
+        self.w.ownership.claim(self.scope(files=['owned.py']))
+        newer = self.w.message_send({'conversationId': self.chat['id'], 'targets': [self.a['id']], 'body': '다음 작업', 'clientOperationId': 'new-assignment'})
+        asyncio.run(self.w.call('workspace.runtime.delivery', {'id': newer['id'], 'agentId': self.a['id'], 'status': 'running'}))
+        self.w.ownership.claim(self.scope(files=['owned.py'], messageId=newer['id']))
+        self.events.clear()
+        self.assertEqual(self.w.ownership.release(self.scope(messageIds=[self.message['id']])), {'released': 0})
+        self.assertEqual(self.w.ownership.list(self.scope())[0]['messageId'], newer['id'])
+        self.assertFalse(self.events)
+        self.assertEqual(self.w.ownership.check(self.scope(files=['owned.py'], messageIds=[newer['id']])), {'allowed': True})
 
     def test_paths_permissions_cancel_and_restart_do_not_leave_stale_claims(self):
         for files in (["../outside.py"], ["C:/outside.py"], ["src/a.py", "src/A.py"], ["."]):

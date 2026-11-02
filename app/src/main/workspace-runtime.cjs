@@ -106,6 +106,15 @@ const externalActionTool=workspaceTools.find(tool=>tool.name==='draft_external_a
 externalActionTool.inputSchema.properties.execution={type:'object',properties:{server:{type:'string',maxLength:200},tool:{type:'string',maxLength:200},arguments:{type:'object',additionalProperties:true}},required:['server','tool','arguments'],additionalProperties:false};
 externalActionTool.description='메시지·게시·구매의 사용자 검토 초안을 만듭니다. 서비스·계정 표시·대상·제목·본문과 구매 총액/통화를 지정하세요. execution은 현재 스레드에 연결된 실제 MCP server/tool/arguments를 사용한 선택적 실행 계획입니다. 정확한 수신자·본문·금액 등 모든 인수를 먼저 확인하고, 인수에 비밀/인증정보를 넣지 마세요. 표시 설명과 실제 인수가 다르면 실행할 수 있도록 제안하지 마세요. 생성/검토 승인만으로 실행하지 않으며 사용자가 별도 네이티브 확인 후 한 번 실행합니다. 호출 결과 미확인 시 같은 작업을 재제안/재전송하지 말고 실제 서비스에서 먼저 확인하도록 안내하세요. execution을 생략하면 사용자 직접 처리용 초안입니다.';
 for(const tool of workspaceTools)if(requestScopedTools.has(tool.name)&&tool.name!=='send_message'){tool.inputSchema.properties.rootId={type:'string',maxLength:240};tool.description+=' 여러 요청을 함께 처리할 때는 rootId에 현재 처리 중인 원래 사용자 요청 ID를 지정하세요. 생략하면 가장 최근 처리 중인 요청에 연결합니다. 요청이 달라도 사용자 금지·승인·파일 배정을 확대하지 마세요.';}
+workspaceTools.push({type:'function',name:'workspace_office_read',description:'workspace_files 검색 결과의 DOCX fileId를 사용해 본문 편집 구간을 50개씩 읽습니다. 다음 구간은 nextOffset과 같은 revision으로 읽고 editable=false/잘린 구간은 변경 제안에 사용하지 마세요. index와 원문 전체를 유지하세요. 자동 수정이나 서식/페이지 렌더링은 하지 않습니다.',inputSchema:{type:'object',properties:{fileId:{type:'string',maxLength:600},revision:{type:'string',pattern:'^[a-f0-9]{64}$'},offset:{type:'integer',minimum:0,maximum:10000}},required:['fileId'],additionalProperties:false}});
+workspaceTools.push({type:'function',name:'draft_office',description:'workspace_office_read로 확인한 DOCX의 본문 텍스트 편집을 사용자 검토 대기로 제안합니다. 같은 revision과 구간 index/원문 original을 사용하고 text에 전체 변경 텍스트를 지정하세요. 줄바꿈/탭을 지원하지만 문단 추가·서식 변경은 지원하지 않습니다. 원본과 사용자 초안을 수정하지 않으며 사용자 검토/반영·사본 저장이 별도로 필요합니다.',inputSchema:{type:'object',properties:{fileId:{type:'string',maxLength:600},revision:{type:'string',pattern:'^[a-f0-9]{64}$'},title:{type:'string',maxLength:500},edits:{type:'array',minItems:1,maxItems:1000,items:{type:'object',properties:{index:{type:'integer',minimum:0,maximum:9999},original:{type:'string',maxLength:10000},text:{type:'string',maxLength:10000}},required:['index','original','text'],additionalProperties:false}}},required:['fileId','revision','title','edits'],additionalProperties:false}});
+requestScopedTools.add('workspace_office_read');requestScopedTools.add('draft_office');
+workspaceTools.find(tool=>tool.name==='workspace_office_read').description+=' 본문 다음 각주·미주 구간도 같은 전역 index로 반환합니다. part/noteId/noteType을 확인하고 구분선·안내/읽기 전용 구간은 변경하지 마세요. noteId는 원본 내부 ID이며 화면 번호가 아닙니다.';
+workspaceTools.find(tool=>tool.name==='draft_office').description+=' 각주·미주도 조회한 전역 index와 원문으로 제안할 수 있습니다. 기존 노트 텍스트만 수정하며 노트 생성/삭제·참조 번호 변경은 하지 않습니다.';
+workspaceTools.find(tool=>tool.name==='workspace_office_read').description+=' 각주·미주 다음에는 명시적 구역 연결의 머리말·꼬리말을 파일별로 묶어 반환합니다. sectionLabel/referenceCount를 확인하세요. 표시한 연결은 전체 상속/페이지 계산이 아니며 공유 파트의 변경은 모든 참조 구역에 반영됩니다.';
+workspaceTools.find(tool=>tool.name==='draft_office').description+=' 머리말·꼬리말의 편집 가능한 기존 구간도 제안할 수 있습니다. 공유/상속 구역에 함께 반영되는 파트이며 구역 분리/새 연결·자동 페이지 번호 변경은 하지 않습니다.';
+workspaceTools.find(tool=>tool.name==='workspace_office_read').description+=' 마지막에는 기존 댓글의 일반 텍스트 구간을 반환하며 commentId로 본문 내부 참조와 대조할 수 있습니다. 작성자 신원 검증·범위/답글/해결 상태 계산은 하지 않습니다.';
+workspaceTools.find(tool=>tool.name==='draft_office').description+=' 기존 댓글도 같은 전역 index/원문으로 텍스트 변경을 제안할 수 있습니다. 댓글 생성/삭제·작성자/시각/답글/해결 상태·본문 범위는 바꾸지 않습니다.';
 const toolSignature=crypto.createHash('sha256').update(JSON.stringify(workspaceTools)).digest('hex');
 
 function validQuestions(questions,allowMultiple=false) {
@@ -996,7 +1005,7 @@ class WorkspaceRuntime {
     const scope={conversationId:context.conversation.id,agentId:context.agent.id,expectedProjectRoot:context.agent.projectRoot,messageIds:[...context.messages]};
     const paths=files.map(file=>file.path);
     const check=(async()=>{
-      for(let offset=0;offset<paths.length;offset+=100)await this.backend.request('workspace.runtime.files.check',{...scope,files:paths.slice(offset,offset+100)});
+      for(let offset=0;offset<paths.length;offset+=100){const result=await this.backend.request('workspace.runtime.files.check',{...scope,files:paths.slice(offset,offset+100)});if(result?.allowed!==true)throw new Error('파일 소유권 검사에서 명시적인 허용을 확인하지 못했습니다.');}
     })().catch(async error=>{
       context.fileViolation=error.message;context.cancelRequested=true;
       this.publish({type:'workspace.error',message:error.message});
@@ -1101,7 +1110,7 @@ class WorkspaceRuntime {
           if((context.workspaceCalls||0)>=20)throw new Error('현재 턴의 작업실 도구 한도에 도달했습니다.');
           context.workspaceCalls=(context.workspaceCalls||0)+1;
           result=await this.browserWorkspace({conversationId:context.conversation.id,agentId:context.agent.id,name:context.agent.name,action:request.params.arguments?.action});
-        }else if(['workspace_documents','workspace_files','workspace_spreadsheet_read','project_files','project_memory','workspace_catalog','workspace_history','draft_skill','draft_routine','draft_delete','draft_presentation','draft_external_action','work_checks'].includes(request.params.tool)){
+        }else if(['workspace_documents','workspace_files','workspace_spreadsheet_read','workspace_office_read','draft_office','project_files','project_memory','workspace_catalog','workspace_history','draft_skill','draft_routine','draft_delete','draft_presentation','draft_external_action','work_checks'].includes(request.params.tool)){
           if((context.workspaceCalls||0)>=20)throw new Error('현재 턴의 작업실 도구 한도에 도달했습니다.');
           context.workspaceCalls=(context.workspaceCalls||0)+1;
           if(request.params.tool==='draft_external_action'){
@@ -1122,6 +1131,9 @@ class WorkspaceRuntime {
           }else if(request.params.tool==='draft_presentation'){
             if(!request.params.arguments||JSON.stringify(request.params.arguments).length>2000000)throw new Error('PPTX 제안 한도를 확인해주세요.');
             result=await this.backend.request('workspace.runtime.presentation.propose',{...request.params.arguments,conversationId:context.conversation.id,agentId:context.agent.id,...taskScope,operationId:request.params.callId});
+          }else if(['workspace_office_read','draft_office'].includes(request.params.tool)){
+            if(!request.params.arguments||JSON.stringify(request.params.arguments).length>2000000)throw new Error('DOCX 조회/제안 한도를 확인해주세요.');
+            result=await this.backend.request(request.params.tool==='draft_office'?'workspace.runtime.officeEdit.propose':'workspace.runtime.officeEdit.model.read',{...request.params.arguments,conversationId:context.conversation.id,agentId:context.agent.id,...taskScope,operationId:request.params.callId});
           }else if(request.params.tool==='workspace_files'){
             result=await this.readLibraryFile(context,request.params.arguments);
           }else if(request.params.tool==='workspace_spreadsheet_read'){
@@ -1293,8 +1305,9 @@ class WorkspaceRuntime {
       const active=()=>turnId===pending.context.turnId&&scope.conversationId===pending.context.conversation.id&&scope.agentId===pending.context.agent.id&&scope.expectedProjectRoot===pending.context.agent.projectRoot&&scope.messageIds.length===pending.context.messages.size&&scope.messageIds.every(identity=>pending.context.messages.has(identity))&&signature===JSON.stringify(granted)&&!this.browserHandoffPending(pending.context)&&(pending.context.browserHandoffEpoch||0)===handoffEpoch&&this.approvals.get(id)===pending&&this.approvalCurrent(pending)&&(pending.server.inputLive?.(pending.request.id)!==false);
       if(files.length>200)throw new Error('한 승인에서 확인할 쓰기 파일은 최대 200개입니다.');
       if(!active())throw new Error('파일 소유권 확인 중 권한 요청이 만료됐습니다.');
-      await this.backend.request('workspace.runtime.files.check',{...scope,files});
+      const result=await this.backend.request('workspace.runtime.files.check',{...scope,files});
       if(!active())throw new Error('파일 소유권 확인 중 권한 요청이 만료됐습니다.');
+      if(result?.allowed!==true)throw new Error('파일 소유권 검사에서 명시적인 허용을 확인하지 못했습니다.');
       pending.permissionsOwnershipSignature=signature;
       return this.resolveApproval(id,answer);
     }finally{delete pending.permissionsOwnershipSignature;delete pending.checkingOwnership;}
@@ -1308,8 +1321,9 @@ class WorkspaceRuntime {
     try{
       const scope={conversationId:pending.context.conversation.id,agentId:pending.context.agent.id,expectedProjectRoot:pending.context.agent.projectRoot,messageIds:[...pending.context.messages],files:preview.changes.map(change=>change.path)};
       const signature=JSON.stringify(preview),turnId=pending.context.turnId;
-      await this.backend.request('workspace.runtime.files.check',scope);
+      const result=await this.backend.request('workspace.runtime.files.check',scope);
       if(turnId!==pending.context.turnId||scope.conversationId!==pending.context.conversation.id||scope.agentId!==pending.context.agent.id||scope.expectedProjectRoot!==pending.context.agent.projectRoot||scope.messageIds.length!==pending.context.messages.size||scope.messageIds.some(identity=>!pending.context.messages.has(identity))||signature!==JSON.stringify(pending.request.params.preview)||this.browserHandoffPending(pending.context)||(pending.context.browserHandoffEpoch||0)!==handoffEpoch||this.approvals.get(id)!==pending||!this.approvalCurrent(pending)||pending.server.inputLive?.(pending.request.id)===false)throw new Error('파일 소유권 확인 중 요청이 만료·중단되거나 실행 범위·프로젝트·변경 목록이 바뀌었습니다. 사용자 인계 상태와 함께 다시 확인해주세요.');
+      if(result?.allowed!==true)throw new Error('파일 소유권 검사에서 명시적인 허용을 확인하지 못했습니다.');
       pending.ownershipChecked=true;
       return this.resolveApproval(id,{approved:true});
     }finally{delete pending.ownershipChecked;delete pending.checkingOwnership;}

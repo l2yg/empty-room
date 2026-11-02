@@ -29,6 +29,9 @@ from apps.domains.workspace_presentation_proposals import WorkspacePresentationP
 from apps.domains.workspace_artifact_recovery import WorkspaceArtifactRecovery
 from apps.domains.workspace_tool_files import WorkspaceToolFiles
 from apps.domains.workspace_office_text import WorkspaceOfficeText
+from apps.domains.workspace_office_edits import WorkspaceOfficeEdits
+from apps.domains.workspace_office_drafts import WorkspaceOfficeDrafts
+from apps.domains.workspace_office_proposals import WorkspaceOfficeProposals
 from apps.domains.workspace_pdf_text import WorkspacePdfText
 from apps.domains.workspace_external_actions import WorkspaceExternalActions
 from apps.domains.workspace_teams import WorkspaceTeams
@@ -86,6 +89,7 @@ class AgentWorkspace:
         self.spreadsheets = WorkspaceSpreadsheets()
         self.presentations = WorkspacePresentations()
         self.office_text = WorkspaceOfficeText()
+        self.office_edits = WorkspaceOfficeEdits()
         self.pdf_text = WorkspacePdfText()
         self.external_actions = WorkspaceExternalActions(self)
         self.teams = WorkspaceTeams(self)
@@ -211,6 +215,26 @@ class AgentWorkspace:
             return await self.spreadsheets.model_read(params)
         if method == "workspace.runtime.officeText.read":
             return await self.office_text.read(params)
+        if method in {"workspace.runtime.officeEdit.read", "workspace.runtime.officeEdit.export", "workspace.runtime.officeEdit.review"}:
+            return await self.office_edits.call(method.rsplit('.', 1)[-1], params)
+        if method == "workspace.runtime.officeEdit.model.read":
+            return await WorkspaceOfficeProposals(self).read_model(params)
+        if method == "workspace.runtime.officeEdit.propose":
+            return await WorkspaceOfficeProposals(self).create(params)
+        if method == "workspace.runtime.officeEdit.proposals":
+            return WorkspaceOfficeProposals(self).list(params)
+        if method == "workspace.runtime.officeEdit.proposal.get":
+            return WorkspaceOfficeProposals(self).get(params)
+        if method == "workspace.runtime.officeEdit.proposal.resolve":
+            return WorkspaceOfficeProposals(self).resolve(params)
+        if method == "workspace.runtime.officeEdit.draft.get":
+            return WorkspaceOfficeDrafts(self).read(params)
+        if method == "workspace.runtime.officeEdit.draft.save":
+            return WorkspaceOfficeDrafts(self).save(params)
+        if method == "workspace.runtime.officeEdit.draft.list":
+            return WorkspaceOfficeDrafts(self).list_versions(params)
+        if method == "workspace.runtime.officeEdit.draft.discard":
+            return WorkspaceOfficeDrafts(self).discard(params)
         if method == "workspace.runtime.pdfText.read":
             return await self.pdf_text.read(params)
         if method == "workspace.runtime.spreadsheet.export":

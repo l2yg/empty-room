@@ -1,5 +1,6 @@
 import json
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
 from apps.domains.orchestration.policy import canonical_file, file_identity
@@ -91,7 +92,7 @@ class WorkspaceOwnership:
         return message
 
     def check(self, params):
-        with self.workspace.db:
+        with nullcontext() if self.workspace.db.in_transaction else self.workspace.db:
             if not self.workspace.db.in_transaction:
                 self.workspace.db.execute("BEGIN IMMEDIATE")
             return self.check_locked(params)
@@ -167,8 +168,10 @@ class WorkspaceOwnership:
         values = params.get("files")
         if not isinstance(values, list) or not 1 <= len(values) <= 100:
             raise ValueError("개별 파일을 1~100개 지정해주세요.")
+        resolved_root = str(Path(root).resolve())
         files = [canonical_file(root, value) for value in values]
         identities = {value: file_identity(root, value) for value in files}
+        physical = {value: self.physical_path(root, value) for value in files}
         existing_ids = [identity for identity in identities.values() if identity is not None]
         if len(set(existing_ids)) != len(existing_ids):
             raise ValueError("이름이 다른 같은 실제 파일을 중복 배정할 수 없습니다.")
@@ -182,7 +185,6 @@ class WorkspaceOwnership:
             owned_paths.setdefault(location, set()).add(scope)
             if identity is not None:
                 owned_ids.setdefault(identity, set()).add(scope)
-        physical = {value: self.physical_path(root, value) for value in files}
         for run in self.legacy_runs():
             legacy_files = {self.physical_path(run["projectRoot"], value) for worker in run.get("workers", []) for value in worker.get("ownedFiles", [])}
             legacy_ids = {identity for worker in run.get("workers", []) for value in worker.get("ownedFiles", []) if (identity := file_identity(run["projectRoot"], value)) is not None}
@@ -194,10 +196,15 @@ class WorkspaceOwnership:
                 raise ValueError("다른 실행이 소유한 파일입니다: " + value)
             if identities[value] is not None and owned_ids.get(identities[value], set()) - current_scope:
                 raise ValueError("다른 실행이 같은 실제 파일을 소유하고 있습니다: " + value)
+        if str(Path(root).resolve()) != resolved_root or w.memory.project(root) != project:
+            raise ValueError("배정 확인 중 프로젝트 경로가 변경됐습니다. 다시 배정해주세요.")
+        for original, value in zip(values, files):
+            if canonical_file(root, original) != value or self.physical_path(root, value) != physical[value] or file_identity(root, value) != identities[value]:
+                raise ValueError("배정 확인 중 파일 경로나 실제 파일이 변경됐습니다. 다시 배정해주세요.")
         items = []
         for value in files:
             identity = project + ":" + value.casefold()
-            item = {"id": identity, "project": project, "projectRoot": str(Path(root).resolve()), "physicalPath": physical[value], "path": value, "conversationId": conversation["id"], "agentId": agent["id"], "messageId": message["id"], "updatedAt": time.time()}
+            item = {"id": identity, "project": project, "projectRoot": resolved_root, "physicalPath": physical[value], "path": value, "conversationId": conversation["id"], "agentId": agent["id"], "messageId": message["id"], "updatedAt": time.time()}
             w.put("file_owner", item)
             items.append(item)
         return items

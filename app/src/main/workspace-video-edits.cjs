@@ -44,7 +44,7 @@ class WorkspaceVideoEdits{
     job.cancel=()=>{job.cancelled=true;this.processor.cancel(owner,job.id);};owner.once('destroyed',job.cancel);
     const active=()=>!this.closed&&!job.cancelled&&!owner.isDestroyed()&&this.job===job;
     const remember=(result,error)=>{if(owner.isDestroyed())return;let receipts=this.receipts.get(owner);if(!receipts){receipts=new Map();this.receipts.set(owner,receipts);}receipts.set(job.id,{fingerprint,result,error});while(receipts.size>64)receipts.delete(receipts.keys().next().value);};
-    job.promise=Promise.resolve().then(()=>this.perform(owner,params,services,active)).then(result=>{remember(result);return result;},error=>{remember(undefined,error.message);throw error;}).finally(()=>{owner.removeListener('destroyed',job.cancel);if(this.job===job)this.job=null;});
+    job.promise=Promise.resolve().then(()=>this.perform(owner,params,services,active)).then(result=>{remember(structuredClone(result));return result;},error=>{const failure=error?.code?new Error('영상 파일을 읽거나 사본을 저장하지 못했습니다. 파일 접근 권한과 저장 폴더를 확인해주세요.'):error;remember(undefined,failure.message);throw failure;}).finally(()=>{owner.removeListener('destroyed',job.cancel);if(this.job===job)this.job=null;});
     return job.promise;
   }
   async perform(owner,params,{attachments,showSaveDialog},active){
@@ -62,22 +62,24 @@ class WorkspaceVideoEdits{
     const filename=destination.filePath;if(path.extname(filename).toLowerCase()!=='.mp4')throw new Error('MP4 사본의 확장자를 사용해주세요.');
     if(sameFile(initial.filename,filename))throw new Error('원본과 다른 저장 위치를 선택해주세요.');
     const expected=await targetState(filename);check();
-    const temporary=path.join(path.dirname(filename),'.room-video-'+crypto.randomUUID()+'.mp4');let created=false,installed=false,cleanupPending=false,monitor,monitorTask=Promise.resolve(),monitorError=null;
+    const temporary=path.join(path.dirname(filename),'.room-video-'+crypto.randomUUID()+'.mp4');let created=false,installed=false,result,monitor,monitorTask=Promise.resolve(),monitorError=null;
     try{
       const reservation=await fs.open(temporary,'wx',0o600);created=true;let reserved;try{reserved=await reservation.stat();}finally{await reservation.close();}check();
       const current=await videoSnapshot(attachments,params.id,active);check();if(current.revision!==initial.revision||current.filename!==initial.filename)throw new Error('저장 준비 중 원본 영상이 변경됐습니다.');
       let monitoring=false;
       monitor=setInterval(()=>{if(monitoring||!active())return;monitoring=true;monitorTask=(async()=>{try{const info=await fs.lstat(temporary);if(active()&&(!info.isFile()||info.isSymbolicLink()||info.size>1024*1024*1024)){monitorError=new Error('영상 임시 사본이 1GiB를 넘었거나 교체됐습니다.');this.processor.cancel(owner,params.jobId);}}catch{if(active()){monitorError=new Error('영상 임시 사본 상태를 확인하지 못했습니다.');this.processor.cancel(owner,params.jobId);}}finally{monitoring=false;}})();},1000);
       await this.processor.run(owner,{jobId:params.jobId,action:'trim',input:current.filename,output:temporary,start:params.start,end:params.end,quality:params.quality});clearInterval(monitor);await monitorTask;check();if(monitorError)throw monitorError;
-      const finalSource=await videoSnapshot(attachments,params.id,active);check();if(finalSource.revision!==initial.revision||finalSource.filename!==initial.filename)throw new Error('변환 중 원본 영상이 변경돼 사본을 저장하지 않았습니다.');
       const info=await fs.lstat(temporary);if(!info.isFile()||info.isSymbolicLink()||info.dev!==reserved.dev||info.ino!==reserved.ino||info.size<24||info.size>1024*1024*1024)throw new Error('변환한 영상 사본의 파일 상태를 확인하지 못했습니다.');
+      const rendered=await this.processor.run(owner,{jobId:params.jobId,action:'inspect',input:temporary});check();
+      if(!Number.isFinite(rendered.duration)||rendered.duration<=0||Math.abs(rendered.duration-(params.end-params.start))>.25)throw new Error('변환 사본의 재생 길이가 선택 구간과 0.25초 넘게 다릅니다. 사본을 저장하지 않았습니다.');
+      const finalSource=await videoSnapshot(attachments,params.id,active);check();if(finalSource.revision!==initial.revision||finalSource.filename!==initial.filename)throw new Error('변환 중 원본 영상이 변경돼 사본을 저장하지 않았습니다.');
       const output=await fs.open(temporary,'r+');try{const header=Buffer.alloc(12),{bytesRead}=await output.read(header,0,12,0);if(bytesRead!==12||header.toString('latin1',4,8)!=='ftyp')throw new Error('변환한 MP4 헤더를 확인하지 못했습니다.');await output.sync();if(!equal(state(await output.stat()),state(info)))throw new Error('변환 사본이 확인 중 변경됐습니다.');}finally{await output.close();}check();
       if(sameFile(initial.filename,filename)||!equal(await targetState(filename),expected)||!equal(state(await fs.lstat(temporary)),state(info)))throw new Error('저장 준비 중 원본 또는 대상 파일이 변경됐습니다.');check();
       if(expected===null)await fs.link(temporary,filename);else await fs.rename(temporary,filename);installed=true;
-      return {saved:true,start:params.start,end:params.end,quality:params.quality,get cleanupPending(){return cleanupPending;}};
+      result={saved:true,start:params.start,end:params.end,quality:params.quality,cleanupPending:false};return result;
     }finally{
       clearInterval(monitor);await monitorTask;
-      if(created)try{await fs.unlink(temporary);}catch(error){if(error.code!=='ENOENT'){if(installed)cleanupPending=true;else throw new Error('영상 임시 파일 정리를 확인하지 못했습니다. 선택한 저장 폴더를 확인해주세요.');}}
+      if(created)try{await fs.unlink(temporary);}catch(error){if(error.code!=='ENOENT'){if(installed)result.cleanupPending=true;else throw new Error('영상 임시 파일 정리를 확인하지 못했습니다. 선택한 저장 폴더를 확인해주세요.');}}
     }
   }
   cancel(owner,id){if(typeof id!=='string'||!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(id))throw new Error('취소할 영상 요청을 확인해주세요.');const matched=this.job?.owner===owner&&this.job.id===id;if(matched)this.job.cancel();return {cancelRequested:matched};}

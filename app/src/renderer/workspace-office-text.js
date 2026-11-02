@@ -3,7 +3,7 @@
     const node=(tag,cls,text)=>{const value=document.createElement(tag);if(cls)value.className=cls;if(text!==undefined)value.textContent=text;return value;};
     const root=node('section','document-editor'),tools=node('div','detail-actions'),label=node('label','','읽을 부분'),part=node('select'),status=node('p','field-help'),error=node('p','form-error'),notice=node('p','field-help'),text=node('textarea');
     const names={body:'본문',footnotes:'각주',endnotes:'미주',headers:'머리말',footers:'꼬리말',comments:'댓글'};for(const [value,name]of Object.entries(names)){const option=node('option','',name);option.value=value;part.append(option);}label.append(part);text.readOnly=true;text.rows=18;text.setAttribute('aria-label','DOCX 텍스트');status.setAttribute('role','status');error.setAttribute('role','alert');
-    let revision=null,loaded=null,pending=false,closed=false,version=0;
+    let revision=null,loaded=null,pending=false,closed=false,version=0,editor=null;
     const button=(title,handler)=>{const value=node('button','secondary-button',title);value.type='button';value.onclick=handler;return value;};
     const previous=button('이전 12,000자',()=>load(loaded.part,Math.max(0,loaded.startOffset-12000))),next=button('다음 12,000자',()=>load(loaded.part,loaded.nextOffset)),refresh=button('원본 새로고침',()=>load(part.value,0,true));tools.append(label,previous,next,refresh);root.append(node('p','field-help','텍스트 보기 · 페이지 배치·서식·이미지는 표시하지 않습니다. 각주·미주의 ID는 문서 내부 연결 번호이며 화면의 자동 번호와 다릅니다.'),tools,status,error,text,notice);
     function sync(){root.setAttribute('aria-busy',String(pending));part.disabled=refresh.disabled=pending;previous.disabled=pending||!loaded||loaded.startOffset===0;next.disabled=pending||!loaded||loaded.nextOffset===null;}
@@ -19,6 +19,8 @@
       finally{if(current===version){pending=false;sync();}}
     }
     part.onchange=()=>load(part.value);sync();queueMicrotask(()=>load('body'));
-    return {element:root,dirty:()=>false,busy:()=>false,beforeClose:async()=>{closed=true;version++;return true;}};
+    const editing=node('details'),editingTitle=node('summary','','문서 텍스트 편집');editing.append(editingTitle);root.append(editing);
+    editing.addEventListener('toggle',()=>{if(editing.open&&!editor&&!closed){editor=window.WorkspaceOfficeEditor({id});editing.append(editor.element);}});
+    return {element:root,dirty:()=>editor?.dirty()||false,busy:()=>editor?.busy()||false,beforeClose:async()=>{if(editor&&!await editor.beforeClose())return false;closed=true;version++;return true;}};
   };
 })();
