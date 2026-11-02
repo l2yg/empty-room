@@ -12,11 +12,11 @@ class WorkspaceVerifications:
         if not isinstance(source, dict) or source.get("type") not in {"project_file", "project_files"}:
             raise ValueError("검증 파일 해시의 종류를 확인해주세요.")
         bundle = source["type"] == "project_files"
-        if set(source) != {"type", "path", "identity", "sha256", "size", "capturedAt"} | ({"files"} if bundle else set()) or not isinstance(source.get("path"), str) or not 1 <= len(source["path"]) <= 2000 or any(not isinstance(source.get(field), str) or len(source[field]) != 64 or any(char not in "0123456789abcdef" for char in source[field]) for field in ("identity", "sha256")) or type(source.get("size")) is not int or not 0 <= source["size"] <= (128 if bundle else 32) * 1024 * 1024 or type(source.get("capturedAt")) not in {int, float} or not 0 <= time.time() - source["capturedAt"] <= 60:
+        if set(source) != {"type", "path", "identity", "sha256", "size", "capturedAt"} | ({"files"} if bundle else set()) or not isinstance(source.get("path"), str) or not 1 <= len(source["path"]) <= 2000 or any(not isinstance(source.get(field), str) or len(source[field]) != 64 or any(char not in "0123456789abcdef" for char in source[field]) for field in ("identity", "sha256")) or type(source.get("size")) is not int or not 0 <= source["size"] <= 9007199254740991 or type(source.get("capturedAt")) not in {int, float} or not 0 <= time.time() - source["capturedAt"] <= 60:
             raise ValueError("검증 파일의 네이티브 해시 정보와 확인 시각을 확인해주세요.")
         if bundle:
             files = source["files"]
-            if not isinstance(files, list) or not 1 <= len(files) <= 16 or any(not isinstance(file, dict) or file.get("type") != "project_file" for file in files):
+            if not isinstance(files, list) or not 1 <= len(files) <= 100 or any(not isinstance(file, dict) or file.get("type") != "project_file" for file in files):
                 raise ValueError("검증 파일 묶음의 개수와 항목을 확인해주세요.")
             for file in files:
                 WorkspaceVerifications.validate_files(file)
@@ -35,13 +35,15 @@ class WorkspaceVerifications:
         return {"type": "document", "documentId": document["id"], "documentRevision": document["revision"], "path": document["title"], "identity": hashlib.sha256(document["id"].encode("utf-8")).hexdigest(), "sha256": hashlib.sha256(content).hexdigest(), "size": len(content), "capturedAt": time.time()}
 
     def source_set(self, document_ids, conversation_id, files=None):
-        if not isinstance(document_ids, list) or not 1 <= len(document_ids) <= 16 or any(not isinstance(value, str) for value in document_ids) or len(set(document_ids)) != len(document_ids):
-            raise ValueError("검증 문서 묶음은 중복 없이 1~16개 지정해주세요.")
+        if not isinstance(document_ids, list) or not 1 <= len(document_ids) <= 100 or any(not isinstance(value, str) for value in document_ids) or len(set(document_ids)) != len(document_ids):
+            raise ValueError("검증 문서 묶음은 중복 없이 1~100개 지정해주세요.")
         items = []
         if files is not None:
             self.validate_files(files)
             items.extend(files["files"] if files["type"] == "project_files" else [files])
         items.extend(self.document_source(identity, conversation_id) for identity in document_ids)
+        if sum(item["size"] for item in items) > 9007199254740991:
+            raise ValueError("검증 묶음의 전체 크기를 정확하게 표시할 수 없습니다.")
         items.sort(key=lambda item: (item["type"], item["identity"]))
         identities = [[item["type"], item["identity"]] for item in items]
         versions = [[item["type"], item["identity"], item["sha256"], item["size"], item.get("documentRevision")] for item in items]

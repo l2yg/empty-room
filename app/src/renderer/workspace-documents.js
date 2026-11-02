@@ -44,7 +44,7 @@
   const main = node('div'); main.append(empty, editor); layout.append(sidebar, main); content.append(heading, label('대화', scope), layout, error); dialog.append(content); document.body.append(dialog);
   const markdown = window.markdownit({ html: false, linkify: true, breaks: true });
   let conversations = [], conversationId = '', record = null, baseline = null, proposal = null, busy = false, epoch = 0, listing = 0, historyEpoch = 0, chosenVersion = null, deleted = false;
-  let listOffset=0,listNext=null,listBusy=false,listSignature=null;
+  let listOffset=0,listNext=null,listBusy=false,listSignature=null,listSnapshot=null;
   function dirty() { return baseline && (name.value !== baseline.title || body.value !== baseline.body); }
   function archived() { return conversations.find(item => item.id === conversationId)?.archived === true; }
   function canLeave() { return !busy && (!dirty() || confirm('저장하지 않은 변경을 버릴까요?')); }
@@ -89,12 +89,12 @@
   async function refreshList(offset=0) {
     if(offset!==0&&listBusy)return;
     const token = ++listing, id = conversationId,searchText=query.value,pinned=pinnedOnly.checked,signature=JSON.stringify([id,searchText,pinned]);
-    if(listSignature!==signature){listOffset=0;listNext=null;pending.replaceChildren();list.replaceChildren();}
+    if(listSignature!==signature){offset=0;listOffset=0;listNext=null;listSnapshot=null;pending.replaceChildren();list.replaceChildren();}
     if (!id) { listBusy=false;update();pageStatus.textContent='';pending.replaceChildren(); list.replaceChildren(node('p', 'detail-path', '에이전트와 대화를 만든 뒤 문서를 작성하세요.')); return; }
     listBusy=true;pageStatus.textContent='문서 목록 조회 중…';update();
     try {
-      const [page, proposals] = await Promise.all([api('page', { conversationId: id, query: searchText,offset,pinnedOnly:pinned }), api('proposals', { conversationId: id })]); if (token !== listing || id !== conversationId || !dialog.open||searchText!==query.value||pinned!==pinnedOnly.checked) return;
-      const visible=page.items;listOffset=offset;listNext=page.nextOffset;listSignature=signature;pageStatus.textContent=(Math.floor(offset/50)+1)+'페이지 · '+visible.length+'개 문서';
+      const [page, proposals] = await Promise.all([api('page', { conversationId: id, query: searchText,offset,pinnedOnly:pinned,...(offset?{expectedSnapshot:listSnapshot}:{}) }), api('proposals', { conversationId: id })]); if (token !== listing || id !== conversationId || !dialog.open||searchText!==query.value||pinned!==pinnedOnly.checked) return;
+      const visible=page.items;listOffset=offset;listNext=page.nextOffset;listSnapshot=page.snapshot;listSignature=signature;pageStatus.textContent=(Math.floor(offset/50)+1)+'페이지 · '+visible.length+'개 문서';
       list.replaceChildren(...visible.map(item => { const row = button('', () => { if (canLeave()) loadDocument(item.id); }, 'document-row'); row.dataset.id = item.id; row.append(node('strong', '', item.title), node('small', '', '버전 ' + item.revision + ' · ' + new Date(item.updatedAt * 1000).toLocaleString('ko-KR'))); if (query.value) row.append(node('small', '', item.excerpt));const pin=button(item.pinned?'고정 해제':'고정',async()=>{pin.disabled=true;try{await api('pin',{id:item.id,pinned:!item.pinned});await refreshList();}catch(reason){error.textContent=reason.message;}finally{pin.disabled=false;}});pin.setAttribute('aria-label',item.title+' '+(item.pinned?'고정 해제':'고정'));pin.setAttribute('aria-pressed',String(!!item.pinned));const wrapper=node('div','document-list-item');wrapper.append(row,pin);return wrapper; }));
       pending.replaceChildren(...(proposals.length ? [node('h3', '', '검토할 문서 초안')] : []), ...proposals.map(item => button(item.title + ' · ' + (item.targetId ? '수정 제안' : '새 문서'), () => { if (canLeave()) reviewProposal(item.id); }, 'document-row')));
       if (!visible.length) list.append(node('p', 'detail-path',pinnedOnly.checked?'이 범위에 고정한 문서가 없습니다.':query.value ? '검색 조건에 맞는 문서가 없습니다.' : '아직 문서가 없습니다. 새 문서로 내용을 정리하세요.')); renderSelection();
@@ -202,17 +202,22 @@
   window.addEventListener('beforeunload', event => { if (dialog.open && (dirty() || busy)) { event.preventDefault(); event.returnValue = ''; } });
   dialog.addEventListener('keydown', event => { if ((event.ctrlKey || event.metaKey) && ['s', 'k', 'n'].includes(event.key.toLowerCase())) { event.preventDefault(); event.stopPropagation(); if (event.key.toLowerCase() === 's') saveDocument(); } });
   preview.addEventListener('click', event => { const link = event.target.closest('a'); if (link) { event.preventDefault(); window.room.request('workspace.link.open', { url: link.href }).catch(reason => { error.textContent = reason.message; }); } });
+  function refreshChangedList() {
+    if(listOffset===0){refreshList();return;}
+    listing++;listBusy=false;update();
+    pageStatus.textContent='문서 목록이 변경됐습니다. 현재 페이지는 유지합니다. 처음부터 새로고침해주세요.';
+  }
   window.room.subscribe(event => {
     if (!dialog.open) return;
-    if(record?.readOnlyShared&&event.type==='workspace.document.deleted'&&event.id===record.id){reset();name.value=body.value='';preview.replaceChildren();refreshList();return;}
-    if(record?.readOnlyShared&&event.type==='workspace.updated'&&event.kind==='conversation'&&event.item.id===record.conversationId&&event.item.archived){loadDocument(record.id);refreshList();}
-    if(event.type==='workspace.updated'&&event.kind==='document_share'){refreshList();if(record?.readOnlyShared&&record.id===event.item.documentId&&conversationId===event.item.targetConversationId&&!busy)loadDocument(record.id);}
+    if(record?.readOnlyShared&&event.type==='workspace.document.deleted'&&event.id===record.id){reset();name.value=body.value='';preview.replaceChildren();refreshChangedList();return;}
+    if(record?.readOnlyShared&&event.type==='workspace.updated'&&event.kind==='conversation'&&event.item.id===record.conversationId&&event.item.archived){loadDocument(record.id);}
+    if(event.type==='workspace.updated'&&event.kind==='document_share'&&event.item.targetConversationId===conversationId){refreshChangedList();if(record?.readOnlyShared&&record.id===event.item.documentId&&!busy)loadDocument(record.id);}
     if(event.type==='workspace.updated'&&event.kind==='document'&&record?.readOnlyShared&&record.id===event.item.id&&!busy)loadDocument(record.id);
-    if(event.type==='workspace.updated'&&event.kind==='document_pin'&&event.item.conversationId===conversationId)refreshList();
-    if (event.type === 'workspace.updated' && event.kind === 'document_proposal' && event.item.conversationId === conversationId) refreshList();
-    if (event.type === 'workspace.updated' && event.kind === 'document' && event.item.conversationId === conversationId) { refreshList(); if (!busy && event.item.id === record?.id && event.item.revision !== record.revision) error.textContent = '다른 곳에서 문서가 변경됐습니다. 저장 시 최신 버전을 확인합니다.'; }
-    if (event.type === 'workspace.updated' && event.kind === 'conversation') { const index = conversations.findIndex(item => item.id === event.item.id); if (index >= 0) conversations[index] = event.item; update(); }
+    if(event.type==='workspace.updated'&&event.kind==='document_pin')refreshChangedList();
+    if (event.type === 'workspace.updated' && event.kind === 'document_proposal' && event.item.conversationId === conversationId) refreshChangedList();
+    if (event.type === 'workspace.updated' && event.kind === 'document') { refreshChangedList(); if (event.item.conversationId === conversationId && !busy && event.item.id === record?.id && event.item.revision !== record.revision) error.textContent = '다른 곳에서 문서가 변경됐습니다. 저장 시 최신 버전을 확인합니다.'; }
+    if (event.type === 'workspace.updated' && event.kind === 'conversation') { const index = conversations.findIndex(item => item.id === event.item.id); const previous=index>=0?conversations[index]:null;if (index >= 0) conversations[index] = event.item; update();if(previous&&previous.archived!==event.item.archived)refreshChangedList(); }
     if (event.type === 'workspace.document.deleted' && event.id === record?.id && !busy) { deleted = true; conflict.hidden = false; conflictText.textContent = '다른 곳에서 삭제됐습니다. 내 초안을 새 문서로 저장할 수 있습니다.'; latestTitle.textContent = latestBody.textContent = ''; reload.hidden = true; update(); }
-    if (event.type === 'workspace.document.deleted' && event.conversationId === conversationId) refreshList();
+    if (event.type === 'workspace.document.deleted') refreshChangedList();
   });
 })();

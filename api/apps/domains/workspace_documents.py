@@ -1,3 +1,4 @@
+import hashlib
 import json
 import time
 import uuid
@@ -60,9 +61,44 @@ class WorkspaceDocuments:
         return result
 
     def page(self, params):
-        if set(params) - {"query", "conversationId", "offset", "pinnedOnly"}:
+        if set(params) - {"query", "conversationId", "offset", "pinnedOnly", "expectedSnapshot"}:
             raise ValueError("문서 검색어·대화·조회 위치·고정 필터만 지정해주세요.")
-        return self.search(params.get("query", ""), params.get("conversationId"), offset=params.get("offset", 0), pinned_only=params.get("pinnedOnly", False), with_next=True)
+        query, conversation_id = params.get("query", ""), params.get("conversationId")
+        offset, pinned = params.get("offset", 0), params.get("pinnedOnly", False)
+        if not isinstance(query, str) or len(query) > 500:
+            raise ValueError("문서 검색어는 500자 이내로 입력해주세요.")
+        if type(offset) is not int or not 0 <= offset <= 9007199254740941 or type(pinned) is not bool:
+            raise ValueError("문서 조회 위치와 고정 필터를 확인해주세요.")
+        if conversation_id is not None and (not isinstance(conversation_id, str) or not conversation_id):
+            raise ValueError("문서를 조회할 대화를 확인해주세요.")
+        expected = params.get("expectedSnapshot")
+        if expected is not None and (not isinstance(expected, str) or len(expected) != 64 or any(char not in "0123456789abcdef" for char in expected)):
+            raise ValueError("문서 목록 확인 정보를 확인해주세요.")
+        if offset and expected is None:
+            raise ValueError("문서 목록을 처음부터 새로고침해주세요.")
+        w = self.workspace
+        with w.db:
+            if not w.db.in_transaction:
+                w.db.execute("BEGIN")
+            conditions, values = ["d.kind='document'"], []
+            if pinned:
+                conditions.append("p.id IS NOT NULL")
+            if conversation_id:
+                conditions.append("(json_extract(d.data,'$.conversationId')=? OR (EXISTS (SELECT 1 FROM workspace_objects c WHERE c.kind='conversation' AND c.id=json_extract(d.data,'$.conversationId') AND json_extract(c.data,'$.archived')=0) AND EXISTS (SELECT 1 FROM workspace_objects s WHERE s.kind='document_share' AND s.id=d.id||':'||?)))")
+                values.extend((conversation_id, conversation_id))
+            digest = hashlib.sha256(json.dumps([query, conversation_id, pinned], ensure_ascii=True).encode("utf-8"))
+            rows = w.db.execute("SELECT d.id,d.rowid,json_extract(d.data,'$.revision'),json_extract(d.data,'$.updatedAt'),p.id,json_extract(p.data,'$.updatedAt') FROM workspace_objects d LEFT JOIN workspace_objects p ON p.kind='document_pin' AND p.id=d.id WHERE " + " AND ".join(conditions) + " ORDER BY d.rowid", values)
+            try:
+                for row in rows:
+                    digest.update(json.dumps(tuple(row), ensure_ascii=True, separators=(",", ":")).encode("utf-8"))
+                    digest.update(b"\n")
+            finally:
+                rows.close()
+            snapshot = digest.hexdigest()
+            if expected is not None and expected != snapshot:
+                raise ValueError("문서 목록이 변경됐습니다. 처음부터 새로고침해주세요.")
+            result = self.search(query, conversation_id, offset=offset, pinned_only=pinned, with_next=True)
+            return {**result, "snapshot": snapshot}
 
     def runtime(self, params):
         w = self.workspace

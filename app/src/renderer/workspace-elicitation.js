@@ -14,9 +14,51 @@
       if(form.title)root.append(node('h5','',form.title));if(form.description)root.append(node('p','field-help',form.description));
       root.append(node('p','field-help','전송하면 입력 내용이 '+form.serverName+'에 전달됩니다.'));
       if(form.minProperties!==undefined)root.append(node('p','field-help','전송할 전체 항목은 '+form.minProperties+'~'+form.maxProperties+'개입니다. 선택하지 않은 항목은 개수에 포함하지 않습니다.'));
-      const cost=schema=>1+(schema.nullable?1:0)+(['union','choice'].includes(schema.type)?schema.variants.reduce((total,variant)=>total+(variant.type==='null'?0:cost(variant)),0):schema.type==='object'?schema.fields.reduce((total,child)=>total+cost(child),0):0);
+      const cost=schema=>1+(schema.nullable?1:0)+(['not','conditional'].includes(schema.type)?cost(schema.base):schema.type==='all'?cost(schema.variants[0]):['union','choice'].includes(schema.type)?schema.variants.reduce((total,variant)=>total+(variant.type==='null'?0:cost(variant)),0):schema.type==='object'?schema.fields.reduce((total,child)=>total+cost(child),0):0);
       function renderFields(schemas,parent,readers){for(const field of schemas){
         const title=field.label+(field.required?' · 필수':' · 선택'),id='elicitation-'+item.id+'-'+fieldSequence++;
+        if(field.type==='json'){
+          const label=node('label','',title),input=node('textarea'),help=node('p','field-help','JSON 값으로 입력하세요. 예: "문자열", null, false, [1, 2], {"이름":"값"}. 선택 항목은 비우면 보내지 않습니다. 전체 전송 128KiB·깊이/항목 제한을 적용하며 문자열은 10,000자 이내여야 합니다.');
+          input.id=id;input.required=field.required;input.maxLength=131072;input.rows=5;input.spellcheck=false;input.autocomplete='off';input.dataset.elicitationField='';help.id=id+'-help';input.setAttribute('aria-describedby',help.id);label.append(input);parent.append(label,help);
+          readers.push({key:field.key,value:()=>{if(!input.value.trim()){if(field.required)throw new Error(field.label+'의 JSON 값을 입력해주세요.');return undefined;}try{return window.WorkspaceElicitationJSON.parse(input.value);}catch(reason){throw new Error(field.label+' · '+reason.message+' 입력 내용은 유지합니다.');}}});continue;
+        }
+        if(field.type==='forbidden'){
+          parent.append(node('p','field-help',title+' · 이 항목은 전송할 수 없습니다.'));
+          readers.push({key:field.key,value:()=>{if(field.required)throw new Error(field.label+'에는 허용된 값이 없습니다. 요청을 거절하거나 취소해주세요.');return undefined;}});continue;
+        }
+        if(['not','all','conditional'].includes(field.type)){
+          const all=field.type==='all',conditional=field.type==='conditional',group=node('fieldset'),legend=node('legend','',title);group.append(legend,node('p','field-help',conditional?'입력값에 따라 아래 한쪽 조건이 적용됩니다. 값을 자동으로 바꾸지 않으며 호스트에서 확인합니다.':all?'같은 입력이 아래 모든 조건을 만족해야 합니다. 입력은 한 번만 작성하며 호스트에서 각 조건을 확인합니다.':'입력은 아래 제외 조건에 해당하지 않아야 합니다. 전송 전 호스트에서 다시 확인합니다.'));
+          const describe=schema=>{
+            const names={string:'문자열',number:'숫자',integer:'정수',boolean:'예/아니요',null:'값 없음',array:'목록',object:'객체',enum:'선택값',choice:'조건 분기',union:'허용 타입',not:'제외 조건'};
+            const parts=[schema.label,schema.description,names[schema.type]||'입력 조건'];
+            if(schema.type==='booleanSchema')parts.push(schema.accept?'기본 입력 범위에서 항상 만족':'항상 불만족 · 이 조건에서는 값 허용 안 함');
+            if(schema.type==='json')parts.push('전송 한도 안의 JSON 값');
+            if(schema.type==='forbidden')parts.push('전송 불가');
+            if(schema.type==='all')parts.push('모든 조건 만족');
+            if(schema.type==='choice')parts.push(schema.operation==='oneOf'?'정확히 한 조건 만족':'하나 이상의 조건 만족');
+            if(schema.choices)parts.push(schema.choices.map(choice=>JSON.stringify(choice.value)).join(', '));
+            for(const [key,label]of Object.entries({minLength:'최소 글자 수',maxLength:'최대 글자 수',minimum:'최솟값',maximum:'최댓값',exclusiveMinimum:'초과',exclusiveMaximum:'미만',multipleOf:'배수',minItems:'최소 항목 수',maxItems:'최대 항목 수',minProperties:'최소 필드 수',maxProperties:'최대 필드 수',format:'형식'}))if(schema[key]!==undefined)parts.push(label+' '+schema[key]);
+            if(schema.nullable)parts.push('값 없음도 해당');
+            if(schema.requiredKeys?.length)parts.push('필수 키: '+schema.requiredKeys.join(', '));
+            if(schema.type==='objectCondition'&&!schema.allowOther)parts.push('선언하지 않은 추가 키 불허');
+            if(schema.uniqueItems)parts.push('중복 항목 불허');
+            if(schema.prefix?.length)parts.push(...schema.prefix.map((condition,index)=>(index+1)+'번째 항목: '+describe(condition)));
+            if(schema.item)parts.push('나머지 항목: '+describe(schema.item));
+            if(schema.type==='arrayCondition'&&!schema.allowRest)parts.push('추가 위치 불허');
+            if(schema.contains)parts.push('포함 조건에 맞는 항목 '+schema.minContains+'~'+schema.maxContains+'개: '+describe(schema.contains));
+            for(const [name,required]of Object.entries(schema.dependentRequired||{}))if(required.length)parts.push(name+'가 있으면 '+required.join(', ')+'도 필요');
+            for(const [name,condition]of Object.entries(schema.dependentSchemas||{}))parts.push(name+' 키가 있으면: '+describe(condition));
+            if(schema.fields)parts.push(...schema.fields.map(child=>(child.required?'필수 ':'선택 ')+describe(child)));
+            if(schema.variants)parts.push(...schema.variants.map(describe));
+            if(schema.type==='not')parts.push('다음 조건의 반대: '+describe(schema.excluded));
+            if(schema.type==='conditional'){parts.push('조건: '+describe(schema.when));if(schema.then)parts.push('조건이 맞을 때: '+describe(schema.then));if(schema.otherwise)parts.push('조건이 맞지 않을 때: '+describe(schema.otherwise));}
+            return parts.filter(Boolean).join(' · ');
+          };
+          const details=node('details');details.append(node('summary','',conditional?'적용 조건 보기':all?'모든 조건 보기':'제외 조건 보기'));
+          if(conditional){for(const [label,condition]of [['판정 조건',field.when],['조건이 맞을 때',field.then],['조건이 맞지 않을 때',field.otherwise]])details.append(node('p','detail-path',label+' · '+(condition?describe(condition):'추가 제한 없음')));}
+          else for(const condition of all?field.variants:[field.excluded])details.append(node('p','detail-path',describe(condition)));
+          group.append(details);parent.append(group);renderFields([all?{...field.variants[0],required:field.required}:field.base],group,readers);continue;
+        }
         if(field.type==='enum'){
           const label=node('label','',title),select=node('select');label.dataset.elicitationField='';select.required=field.required;select.id=id;label.append(select);parent.append(label);const empty=node('option','','선택하세요');empty.value='';select.append(empty);
           for(const [index,choice]of field.choices.entries()){const option=node('option','',choice.label);option.value=String(index);select.append(option);}

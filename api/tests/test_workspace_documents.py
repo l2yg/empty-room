@@ -67,7 +67,7 @@ class WorkspaceDocumentTests(unittest.TestCase):
         self.w.documents.pin(targets[-1]["id"], True)
         params = {"conversationId": self.chat["id"], "query": "ALPHA beta"}
         first = self.w.documents.page(params)
-        second = self.w.documents.page({**params, "offset": first["nextOffset"]})
+        second = self.w.documents.page({**params, "offset": first["nextOffset"], "expectedSnapshot": first["snapshot"]})
         expected = [targets[-1]["id"], *[item["id"] for item in targets[:-1]]]
         self.assertEqual([item["id"] for item in first["items"]], expected[:50])
         self.assertEqual(first["nextOffset"], 50)
@@ -81,6 +81,50 @@ class WorkspaceDocumentTests(unittest.TestCase):
         for invalid in ({"offset": -1}, {"offset": True}, {"offset": "50"}, {"pinnedOnly": 1}, {"unknown": True}):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 self.w.documents.page({**params, **invalid})
+
+    def test_document_page_rejects_changed_scope_and_pin_state(self):
+        item = self.create(title="목록 변경 확인", body="본문")
+        params = {"conversationId": self.chat["id"]}
+        first = self.w.documents.page(params)
+        for changed in ({"offset": 50}, {"expectedSnapshot": "invalid"}, {"query": "다른 검색", "expectedSnapshot": first["snapshot"]}):
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                self.w.documents.page({**params, **changed})
+        self.w.documents.pin(item["id"], True)
+        with self.assertRaisesRegex(ValueError, "목록이 변경"):
+            self.w.documents.page({**params, "offset": 50, "expectedSnapshot": first["snapshot"]})
+        refreshed = self.w.documents.page(params)
+        self.assertNotEqual(first["snapshot"], refreshed["snapshot"])
+        self.assertEqual(refreshed["items"][0]["id"], item["id"])
+
+    def test_document_page_snapshot_tracks_save_share_revoke_and_source_archive(self):
+        other = self.w.agent_save({"name": "원본 담당"})
+        origin = self.w.conversation_create({"members": [other["id"]]})
+        document = self.w.documents.save({"conversationId": origin["id"], "title": "공유 원본", "body": "처음"})
+        params = {"conversationId": self.chat["id"]}
+        request = {"id": document["id"], "targetConversationId": self.chat["id"], "expectedRevision": document["revision"], "enabled": True}
+        before_share = self.w.documents.page(params)
+        self.w.documents.share(request)
+        with self.assertRaisesRegex(ValueError, "목록이 변경"):
+            self.w.documents.page({**params, "offset": 50, "expectedSnapshot": before_share["snapshot"]})
+        before_save = self.w.documents.page(params)
+        document = self.w.documents.save({"id": document["id"], "conversationId": origin["id"], "expectedRevision": document["revision"], "title": "공유 원본", "body": "수정"})
+        with self.assertRaisesRegex(ValueError, "목록이 변경"):
+            self.w.documents.page({**params, "offset": 50, "expectedSnapshot": before_save["snapshot"]})
+        before_revoke = self.w.documents.page(params)
+        self.w.documents.share({**request, "enabled": False})
+        with self.assertRaisesRegex(ValueError, "목록이 변경"):
+            self.w.documents.page({**params, "offset": 50, "expectedSnapshot": before_revoke["snapshot"]})
+        self.w.documents.share({**request, "expectedRevision": document["revision"]})
+        before_archive = self.w.documents.page(params)
+        self.w.conversation_update({"id": origin["id"], "archived": True})
+        with self.assertRaisesRegex(ValueError, "목록이 변경"):
+            self.w.documents.page({**params, "offset": 50, "expectedSnapshot": before_archive["snapshot"]})
+        self.assertEqual(self.w.documents.page(params)["items"], [])
+
+    def test_document_page_validates_before_reading_candidates(self):
+        for params in ({"query": []}, {"query": "x" * 501}, {"offset": True}, {"offset": -1}, {"pinnedOnly": 1}, {"conversationId": []}, {"conversationId": ""}):
+            with self.subTest(params=params), self.assertRaises(ValueError):
+                self.w.documents.page(params)
 
     def test_search_streams_past_first_term_only_candidates_and_keeps_excerpt(self):
         target = self.create(title="Straße", body="x" * 150 + "alpha beta")

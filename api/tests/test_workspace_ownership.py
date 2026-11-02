@@ -5,6 +5,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -79,6 +80,32 @@ class WorkspaceOwnershipTests(unittest.TestCase):
         for params in (self.scope(files=["unowned.py"]), self.scope(self.b, files=["src/a.py"]), self.scope(files=[str(Path(self.directory.name).parent / "outside.py")])):
             with self.assertRaises(ValueError):
                 self.w.ownership.check(params)
+
+    def test_invalid_or_cancelled_check_does_not_inspect_other_file_owners(self):
+        def no_owner_scan(kind):
+            raise AssertionError("거절할 요청에서 전체 소유권을 조회했습니다.")
+
+        original = self.w.all
+        self.w.all = no_owner_scan
+        try:
+            for values in ({"files": [None]}, {"files": ["../outside.py"]}, {"files": [str(Path(self.directory.name).parent / "outside.py")]}, {"files": ["."]}, {"files": ["owned.py"], "messageIds": []}, {"files": ["owned.py"], "messageIds": [False]}):
+                with self.subTest(values=values), self.assertRaises(ValueError):
+                    self.w.ownership.check(self.scope(**values))
+        finally:
+            self.w.all = original
+        self.w.cancel_messages(self.chat["id"])
+        self.w.all = no_owner_scan
+        try:
+            with self.assertRaisesRegex(ValueError, "중단"):
+                self.w.ownership.check(self.scope(files=["owned.py"], messageIds=[self.message["id"]]))
+        finally:
+            self.w.all = original
+
+    def test_path_target_change_during_other_owner_lookup_is_rejected(self):
+        with patch("apps.domains.workspace_ownership.canonical_file", side_effect=["owned.py", "changed.py"]) as canonical:
+            with self.assertRaisesRegex(ValueError, "확인 중 파일 경로"):
+                self.w.ownership.check(self.scope(files=["link.py"], messageIds=[self.message["id"]]))
+        self.assertEqual(canonical.call_count, 2)
 
     def test_preapproval_checks_require_current_delivery_and_current_message_ownership(self):
         self.w.ownership.claim(self.scope(files=["owned.py"]))

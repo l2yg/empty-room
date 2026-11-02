@@ -48,6 +48,8 @@ class WorkspacePresentationDrafts:
                 raise ValueError("취소선은 noStrike/sngStrike/dblStrike 또는 상속 null을 지정해주세요.")
             if "caps" in item and item["caps"] is not None and item["caps"] not in CAPS_VALUES:
                 raise ValueError("대문자 표시는 none/small/all 또는 상속 null을 지정해주세요.")
+            if "baseline" in item and item["baseline"] is not None and (type(item["baseline"]) is not int or not -2147483648 <= item["baseline"] <= 2147483647):
+                raise ValueError("문자 기준선은 1/1000% 단위의 32비트 정수 또는 상속 null이어야 합니다.")
             if "fontFamily" in item and item["fontFamily"] is not None and not font_family_name(item["fontFamily"]):
                 raise ValueError("직접 지정할 글꼴 이름 또는 상속 null을 확인해주세요.")
             if "color" in item and item["color"] is not None and not rgb_color(item["color"]):

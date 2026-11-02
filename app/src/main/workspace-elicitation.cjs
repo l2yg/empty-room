@@ -4,6 +4,7 @@ const allowed=(value,keys)=>object(value)&&Object.keys(value).every(key=>keys.in
 const keyName=value=>text(value,200)&&!!value&&!/[\u0000-\u001f\uD800-\uDFFF\uFFFE\uFFFF]/u.test(value);
 const fail=()=>{throw new Error('지원하지 않거나 잘못된 외부 도구 입력 형식입니다.');};
 const selectionItems=source=>allowed(source,['type','enum'])&&source.type==='string'&&Array.isArray(source.enum)&&source.enum.every(value=>text(value,10000))||allowed(source,['type','anyOf'])&&[undefined,'string'].includes(source.type)&&Array.isArray(source.anyOf)&&source.anyOf.every(item=>allowed(item,['const','title'])&&text(item.const,10000)&&text(item.title,1000));
+const scalarConstraint=(schema,type)=>object(schema)&&!Object.hasOwn(schema,'type')&&Object.keys(schema).some(key=>!['title','description','default'].includes(key))&&(Array.isArray(type)?type.length&&type.every(value=>['string','number','integer','boolean','null'].includes(value)):['string','number','integer','boolean','null'].includes(type))?{type,...schema}:schema;
 
 function options(schema,multiple){
   const source=multiple?schema.items:schema,variants=multiple?source?.anyOf:source?.oneOf;
@@ -19,7 +20,8 @@ function resolveLocalDefinitions(root){
   if(!object(definitions)||Object.keys(definitions).length>100||Object.keys(definitions).some(key=>!key||key.length>200))fail();
   let remaining=1000;
   function visit(schema,depth=0,stack=new Set()){
-    if(--remaining<0||depth>12||!object(schema)||depth>0&&Object.hasOwn(schema,'$defs'))fail();
+    if(--remaining<0||depth>12)fail();if(typeof schema==='boolean')return schema;
+    if(!object(schema)||depth>0&&Object.hasOwn(schema,'$defs'))fail();
     if(Object.hasOwn(schema,'$ref')){
       if(!allowed(schema,['$ref','title','description'])||typeof schema.$ref!=='string'||schema.$ref.length>1000||!schema.$ref.startsWith('#/$defs/'))fail();
       let pointer;try{pointer=decodeURIComponent(schema.$ref.slice(8));}catch{fail();}
@@ -27,6 +29,7 @@ function resolveLocalDefinitions(root){
       const key=pointer.replace(/~1/g,'/').replace(/~0/g,'~');
       if(!Object.hasOwn(definitions,key)||stack.has(key))fail();
       const next=new Set(stack);next.add(key);const resolved=visit(definitions[key],depth+1,next);
+      if(typeof resolved==='boolean')return resolved;
       return {...resolved,...(schema.title!==undefined?{title:schema.title}:{}),...(schema.description!==undefined?{description:schema.description}:{})};
     }
     const result=Object.fromEntries(Object.entries(schema).filter(([key])=>key!=='$defs'));
@@ -37,7 +40,11 @@ function resolveLocalDefinitions(root){
     if(Object.hasOwn(schema,'items'))result.items=schema.items===false?false:visit(schema.items,depth+1,stack);
     if(Object.hasOwn(schema,'prefixItems')){if(!Array.isArray(schema.prefixItems)||!schema.prefixItems.length||schema.prefixItems.length>20)fail();result.prefixItems=schema.prefixItems.map(item=>visit(item,depth+1,stack));}
     if(object(schema.additionalProperties))result.additionalProperties=visit(schema.additionalProperties,depth+1,stack);
-    for(const name of ['anyOf','oneOf'])if(Object.hasOwn(schema,name)){if(!Array.isArray(schema[name])||!schema[name].length||schema[name].length>100)fail();result[name]=schema[name].map(item=>visit(item,depth+1,stack));}
+    if(Object.hasOwn(schema,'dependentSchemas')){if(!object(schema.dependentSchemas)||Object.keys(schema.dependentSchemas).length>20||Object.keys(schema.dependentSchemas).some(key=>!keyName(key)))fail();result.dependentSchemas=Object.fromEntries(Object.entries(schema.dependentSchemas).map(([key,value])=>[key,visit(value,depth+1,stack)]));}
+    if(Object.hasOwn(schema,'not'))result.not=visit(schema.not,depth+1,stack);
+    if(Object.hasOwn(schema,'contains'))result.contains=visit(schema.contains,depth+1,stack);
+    for(const name of ['if','then','else'])if(Object.hasOwn(schema,name))result[name]=visit(schema[name],depth+1,stack);
+    for(const name of ['anyOf','oneOf','allOf'])if(Object.hasOwn(schema,name)){if(!Array.isArray(schema[name])||!schema[name].length||schema[name].length>100)fail();result[name]=schema[name].map(item=>visit(item,depth+1,stack));}
     return result;
   }
   const resolved=visit(root);if(Buffer.byteLength(JSON.stringify(resolved),'utf8')>512*1024)fail();return resolved;
@@ -57,13 +64,15 @@ function normalizeElicitation(params){
   }
   if(!['form','openai/form'].includes(params.mode))fail();
   const schema=params.mode==='openai/form'?resolveLocalDefinitions(params.requestedSchema):params.requestedSchema;
-  const composed=params.mode==='openai/form'&&(Object.hasOwn(schema,'anyOf')||Object.hasOwn(schema,'oneOf'));
-  if(params.mode==='openai/form'&&(composed||object(schema.additionalProperties)||Object.hasOwn(schema,'dependentRequired'))){
+  const composed=params.mode==='openai/form'&&['anyOf','oneOf','allOf'].some(key=>Object.hasOwn(schema,key));
+  if(params.mode==='openai/form'&&(composed||schema.additionalProperties===true||object(schema.additionalProperties)||Object.hasOwn(schema,'dependentRequired')||Object.hasOwn(schema,'dependentSchemas')||Object.hasOwn(schema,'not')||Object.hasOwn(schema,'if'))){
     let {$schema,...root}=schema;
     if(composed){
-      if(schema.type!==undefined&&schema.type!=='object')fail();const variants=schema.anyOf??schema.oneOf;
-      if(!Array.isArray(variants)||variants.some(variant=>!object(variant)||variant.type!=='object'))fail();
-      const {type,...composition}=root;root=composition;
+      if(schema.type!==undefined&&schema.type!=='object')fail();const variants=schema.anyOf??schema.oneOf??schema.allOf;
+      if(!Array.isArray(variants))fail();
+      const commonObject=schema.type==='object'&&(object(schema.properties)||schema.additionalProperties===true||object(schema.additionalProperties)),requiredObject=Array.isArray(schema.allOf)&&schema.allOf.some(variant=>object(variant)&&variant.type==='object');
+      if(variants.some(variant=>typeof variant==='boolean'?!(commonObject||requiredObject):!object(variant)||!(commonObject||requiredObject)&&variant.type!=='object'))fail();
+      if(Object.keys(root).every(key=>['type','anyOf','oneOf','allOf','title','description','default'].includes(key))){const {type,...composition}=root;root=composition;}
     }else if(schema.type!=='object')fail();
     const fields=normalizeFields({type:'object',properties:{value:{...root,title:root.title||'입력 항목'}},required:['value']},true,-1,{remaining:101});
     return {mode:params.mode,serverName:params.serverName,message:params.message,title:schema.title||'',description:schema.description||'',fields,rootObject:true};
@@ -78,8 +87,75 @@ function normalizeFields(schema,extended,depth=0,budget={remaining:100}){
   if(depth>5||!allowed(schema,['$schema','type','title','description','default','properties','required','additionalProperties'])||schema.type!=='object'||!object(schema.properties)||Object.keys(schema.properties).length>40||schema.title!=null&&!text(schema.title,1000)||schema.description!=null&&!text(schema.description,4000)||schema.additionalProperties!==undefined&&schema.additionalProperties!==false)fail();
   const required=schema.required??[];if(!Array.isArray(required)||!required.every(key=>typeof key==='string'&&Object.hasOwn(schema.properties,key))||new Set(required).size!==required.length)fail();
   return Object.entries(schema.properties).map(([key,original])=>{
+    if(extended&&(typeof original==='boolean'||object(original)&&!Object.keys(original).length)){
+      if(--budget.remaining<0||!keyName(key))fail();
+      return {key,type:original===false?'forbidden':'json',label:key,description:'',required:required.includes(key)};
+    }
     if(!object(original))fail();let source=original,nullable=false;
+    if(extended&&Object.hasOwn(source,'if')){
+      if(--budget.remaining<0||!keyName(key))fail();
+      const {if:condition,then:consequent,else:alternative,...base}=source;
+      const input=normalizeFields({type:'object',properties:{[key]:base},required:required.includes(key)?[key]:[]},true,depth+1,budget)[0];
+      const normalize=branch=>normalizeCondition(key,branch,base,depth+1,budget);
+      return {key,type:'conditional',label:input.label,description:input.description,required:input.required,base:input,when:normalize(condition),...(Object.hasOwn(source,'then')?{then:normalize(consequent)}:{}),...(Object.hasOwn(source,'else')?{otherwise:normalize(alternative)}:{})};
+    }
+    if(extended&&Object.hasOwn(source,'not')){
+      if(--budget.remaining<0||!keyName(key)||typeof source.not!=='boolean'&&!object(source.not))fail();
+      const {not:excluded,...base}=source;
+      const input=normalizeFields({type:'object',properties:{[key]:base},required:required.includes(key)?[key]:[]},true,depth+1,budget)[0];
+      const rejected=normalizeCondition(key,excluded,base,depth+1,budget);
+      return {key,type:'not',label:input.label,description:input.description,required:input.required,base:input,excluded:rejected};
+    }
+    if(extended&&source.type==='object'&&Object.hasOwn(source,'dependentSchemas')){
+      if(--budget.remaining<0||!keyName(key))fail();
+      const {dependentSchemas,...base}=source;
+      const input=normalizeFields({type:'object',properties:{[key]:base},required:[key]},true,depth+1,budget)[0];
+      const condition=normalizeCondition(key,{dependentSchemas},base,depth+1,budget);
+      return {key,type:'all',label:input.label,description:input.description,required:required.includes(key),variants:[input,condition]};
+    }
+    if(extended&&source.type==='array'&&Object.hasOwn(source,'contains')){
+      if(--budget.remaining<0||!keyName(key))fail();
+      const {contains,minContains,maxContains,...base}=source;
+      const input=normalizeFields({type:'object',properties:{[key]:base},required:[key]},true,depth+1,budget)[0];
+      const condition=normalizeCondition(key,{contains,...(Object.hasOwn(source,'minContains')?{minContains}:{}),...(Object.hasOwn(source,'maxContains')?{maxContains}:{})},base,depth+1,budget);
+      return {key,type:'all',label:input.label,description:input.description,required:required.includes(key),variants:[input,condition]};
+    }
     const legacyChoices=source.type==='string'&&Array.isArray(source.oneOf)&&source.oneOf.every(item=>allowed(item,['const','title'])&&text(item.const,10000)&&text(item.title,1000));
+    const operations=['allOf','anyOf','oneOf'].filter(name=>Object.hasOwn(source,name)&&!(name==='oneOf'&&legacyChoices));
+    if(extended&&operations.length>1){
+      if(--budget.remaining<0||!keyName(key))fail();
+      let base=Object.fromEntries(Object.entries(source).filter(([name])=>!operations.includes(name)));
+      if(!Object.hasOwn(base,'type')){
+        if(Object.keys(base).some(name=>!['title','description','default'].includes(name)))fail();
+        const input=Array.isArray(source.allOf)?source.allOf.find(variant=>object(variant)&&Object.hasOwn(variant,'type')):null;
+        if(!input)fail();base={...input,...base};
+      }
+      if(base.type==='object'&&!object(base.properties)&&base.additionalProperties!==true&&!object(base.additionalProperties))fail();
+      const common=normalizeFields({type:'object',properties:{[key]:base},required:[key]},true,depth+1,budget)[0];
+      const conditions=operations.map(operation=>normalizeCondition(key,{[operation]:source[operation]},base,depth+1,budget));
+      return {key,type:'all',label:common.label,description:common.description,required:required.includes(key),variants:[common,...conditions]};
+    }
+    if(extended&&operations.length===1){
+      const operation=operations[0],annotations=[operation,'title','description','default'];
+      if(Object.keys(source).some(name=>!annotations.includes(name))){
+        if(--budget.remaining<0||!Object.hasOwn(source,'type')||source.type==='object'&&!object(source.properties)&&source.additionalProperties!==true&&!object(source.additionalProperties))fail();
+        const {[operation]:variants,...base}=source;
+        if(!Array.isArray(variants))fail();
+        const common=normalizeFields({type:'object',properties:{[key]:base},required:[key]},true,depth+1,budget)[0];
+        const composition=normalizeCondition(key,{[operation]:variants},base,depth+1,budget);
+        return {key,type:'all',label:common.label,description:common.description,required:required.includes(key),variants:[common,composition]};
+      }
+    }
+    if(extended&&Object.hasOwn(source,'allOf')){
+      const variants=source.allOf;
+      if(--budget.remaining<0||!keyName(key)||!allowed(source,['allOf','title','description','default'])||!Array.isArray(variants)||!variants.length||variants.length>10||source.title!==undefined&&!text(source.title,1000)||source.description!==undefined&&!text(source.description,4000))fail();
+      const inputIndex=variants.findIndex(variant=>object(variant)&&Object.hasOwn(variant,'type')),base=inputIndex>=0?variants[inputIndex]:{};
+      const ordered=inputIndex>0?[base,...variants.filter((_,index)=>index!==inputIndex)]:variants;
+      const normalized=ordered.map(variant=>normalizeCondition(key,variant,base,depth+1,budget));
+      if(normalized.every(field=>field.type==='booleanSchema'))normalized.unshift(normalizeFields({type:'object',properties:{[key]:true},required:[key]},true,depth+1,budget)[0]);
+      if(['booleanSchema','objectCondition','arrayCondition'].includes(normalized[0].type))fail();
+      return {key,type:'all',label:source.title||key,description:source.description||'',required:required.includes(key),variants:normalized};
+    }
     if(extended&&(Object.hasOwn(source,'anyOf')||Object.hasOwn(source,'oneOf')&&!legacyChoices)){
       const operation=Object.hasOwn(source,'anyOf')?'anyOf':'oneOf',variants=source[operation];
       if(--budget.remaining<0||!keyName(key)||!allowed(source,[operation,'title','description','default'])||!Array.isArray(variants)||!variants.length||variants.length>10||source.title!==undefined&&!text(source.title,1000)||source.description!==undefined&&!text(source.description,4000))fail();
@@ -118,30 +194,31 @@ function normalizeFields(schema,extended,depth=0,budget={remaining:100}){
     const field={key,type:source.type,label:source.title||key,description:source.description||'',required:required.includes(key),...(nullable?{nullable:true}:{})};
     if(source.type==='object'){
       if(source.properties!==undefined&&!object(source.properties))fail();
-      if(source.additionalProperties!==undefined&&source.additionalProperties!==false&&!object(source.additionalProperties))fail();
+      if(source.additionalProperties!==undefined&&typeof source.additionalProperties!=='boolean'&&!object(source.additionalProperties))fail();
+      const hasAdditional=source.additionalProperties===true||object(source.additionalProperties);
       const properties=source.properties??{},required=source.required??[];
       if(!Array.isArray(required)||required.length>60||required.some(key=>typeof key!=='string'||!key||key.length>200||/[\u0000-\u001f\uD800-\uDFFF\uFFFE\uFFFF]/u.test(key))||new Set(required).size!==required.length)fail();
       field.requiredAdditional=required.filter(key=>!Object.hasOwn(properties,key));
-      if(field.requiredAdditional.length>20||field.requiredAdditional.length&&!object(source.additionalProperties))fail();
-      Object.assign(field,objectLimits(source,Object.keys(properties).length+(object(source.additionalProperties)?20:0),required.length));
+      if(field.requiredAdditional.length>20||field.requiredAdditional.length&&!hasAdditional)fail();
+      Object.assign(field,objectLimits(source,Object.keys(properties).length+(hasAdditional?20:0),required.length));
       const dependencies=source.dependentRequired??{};
       if(!object(dependencies)||Object.keys(dependencies).length>20||Object.entries(dependencies).some(([key,names])=>!keyName(key)||!Array.isArray(names)||names.length>20||names.some(name=>!keyName(name))||new Set(names).size!==names.length))fail();
       if(source.dependentRequired===null)fail();field.dependentRequired=Object.fromEntries(Object.entries(dependencies).map(([key,names])=>[key,[...names]]));
       const closure=new Set(required),queue=[...required];for(let index=0;index<queue.length;index++)for(const name of Object.hasOwn(dependencies,queue[index])?dependencies[queue[index]]:[])if(!closure.has(name)){closure.add(name);queue.push(name);}
-      if(closure.size>field.maxProperties||[...closure].filter(name=>!Object.hasOwn(properties,name)).length>(object(source.additionalProperties)?20:0))fail();
+      if(closure.size>field.maxProperties||[...closure].filter(name=>!Object.hasOwn(properties,name)).length>(hasAdditional?20:0))fail();
       const {minProperties,maxProperties,dependentRequired,...fixedSource}=source;
       field.fields=normalizeFields({...fixedSource,properties,required:required.filter(key=>Object.hasOwn(properties,key)),additionalProperties:false},true,depth+1,budget);
-      if(object(source.additionalProperties))field.additional=normalizeFields({type:'object',properties:{item:source.additionalProperties},required:['item']},true,depth+1,budget)[0];return field;
+      if(hasAdditional)field.additional=normalizeFields({type:'object',properties:{item:source.additionalProperties},required:['item']},true,depth+1,budget)[0];return field;
     }
     if(source.type==='array'&&extended&&source.prefixItems!==undefined){
-      if(!Array.isArray(source.prefixItems)||!source.prefixItems.length||source.prefixItems.length>20||source.items!==false&&!object(source.items))fail();
+      if(!Array.isArray(source.prefixItems)||!source.prefixItems.length||source.prefixItems.length>20||typeof source.items!=='boolean'&&!object(source.items))fail();
       for(const name of ['minItems','maxItems'])if(source[name]!==undefined&&(!Number.isSafeInteger(source[name])||source[name]<0||source[name]>20))fail();
       field.minItems=source.minItems??0;field.maxItems=Math.min(source.maxItems??20,source.items===false?source.prefixItems.length:20);
       if(field.minItems>field.maxItems||source.uniqueItems!==undefined&&typeof source.uniqueItems!=='boolean')fail();field.uniqueItems=source.uniqueItems===true;
       const normalize=item=>normalizeFields({type:'object',properties:{item},required:['item']},true,depth+1,budget)[0];
       field.prefix=source.prefixItems.map(normalize);if(source.items!==false)field.item=normalize(source.items);return field;
     }
-    if(source.type==='array'&&extended&&object(source.items)&&!selectionItems(source.items)){
+    if(source.type==='array'&&extended&&(typeof source.items==='boolean'||object(source.items)&&!selectionItems(source.items))){
       for(const name of ['minItems','maxItems'])if(source[name]!==undefined&&(!Number.isSafeInteger(source[name])||source[name]<0||source[name]>20))fail();
       if((source.minItems??0)>(source.maxItems??20)||source.uniqueItems!==undefined&&typeof source.uniqueItems!=='boolean')fail();
       field.minItems=source.minItems??0;field.maxItems=source.maxItems??20;field.uniqueItems=source.uniqueItems===true;
@@ -165,6 +242,70 @@ function normalizeFields(schema,extended,depth=0,budget={remaining:100}){
     }
     if((field.minimum??-Infinity)>(field.maximum??Infinity))fail();return field;
   });
+}
+
+function normalizeCondition(key,source,base,depth,budget){
+  base=base||{};
+  if(typeof source==='boolean'||object(source)&&!Object.keys(source).length){
+    if(depth>5||--budget.remaining<0||!keyName(key))fail();
+    return {key,type:'booleanSchema',label:key,description:'',required:true,accept:source!==false};
+  }
+  const operations=object(source)?['allOf','anyOf','oneOf'].filter(name=>Object.hasOwn(source,name)):[];
+  if(operations.length>1&&!Object.hasOwn(source,'type')&&base.type!==undefined){
+    if(depth>5||--budget.remaining<0||!keyName(key)||!allowed(source,[...operations,'title','description','default'])||source.title!=null&&!text(source.title,1000)||source.description!=null&&!text(source.description,4000))fail();
+    return {key,type:'all',label:source.title||key,description:source.description||'',required:true,variants:operations.map(operation=>normalizeCondition(key,{[operation]:source[operation]},base,depth+1,budget))};
+  }
+  if(operations.length===1&&!Object.hasOwn(source,'type')&&base.type!==undefined){
+    const operation=operations[0],variants=source[operation];
+    if(depth>5||--budget.remaining<0||!keyName(key)||!allowed(source,[operation,'title','description','default'])||!Array.isArray(variants)||!variants.length||variants.length>10||source.title!=null&&!text(source.title,1000)||source.description!=null&&!text(source.description,4000))fail();
+    return {key,type:operation==='allOf'?'all':'choice',operation,label:source.title||key,description:source.description||'',required:true,variants:variants.map(variant=>normalizeCondition(key,variant,base,depth+1,budget))};
+  }
+  if(object(source)&&!Object.hasOwn(source,'type')&&base.type==='array'&&Object.keys(source).some(name=>!['title','description','default'].includes(name))){
+    if(depth>5||--budget.remaining<0||!keyName(key)||!allowed(source,['title','description','default','minItems','maxItems','uniqueItems','items','prefixItems','contains','minContains','maxContains'])||source.title!=null&&!text(source.title,1000)||source.description!=null&&!text(source.description,4000))fail();
+    for(const name of ['minItems','maxItems'])if(source[name]!==undefined&&(!Number.isSafeInteger(source[name])||source[name]<0))fail();
+    const minItems=source.minItems??0,maxItems=Math.min(source.maxItems??100,100);
+    if(minItems>maxItems||source.uniqueItems!==undefined&&typeof source.uniqueItems!=='boolean'||source.items!==undefined&&typeof source.items!=='boolean'&&!object(source.items)||source.prefixItems!==undefined&&(!Array.isArray(source.prefixItems)||source.prefixItems.length>20))fail();
+    const baseItem=selectionItems(base.items)?{type:'string'}:base.items;
+    const prefix=(source.prefixItems||[]).map((child,index)=>normalizeCondition('item',child,base.prefixItems?.[index]||baseItem,depth+1,budget));
+    const field={key,type:'arrayCondition',label:source.title||key,description:source.description||'',required:true,minItems,maxItems,uniqueItems:source.uniqueItems===true,prefix,allowRest:source.items!==false};
+    if(object(source.items))field.item=normalizeCondition('item',source.items,base.prefixItems?{}:baseItem,depth+1,budget);
+    if(Object.hasOwn(source,'contains')){
+      for(const name of ['minContains','maxContains'])if(source[name]!==undefined&&(!Number.isSafeInteger(source[name])||source[name]<0))fail();
+      field.minContains=source.minContains??1;field.maxContains=Math.min(source.maxContains??100,100);
+      if(field.minContains>field.maxContains)fail();
+      field.contains=normalizeCondition('item',source.contains,base.prefixItems?{}:baseItem,depth+1,budget);
+    }else if(Object.hasOwn(source,'minContains')||Object.hasOwn(source,'maxContains'))fail();
+    return field;
+  }
+  if(object(source)&&!Object.hasOwn(source,'type')&&base.type==='object'&&Object.keys(source).some(name=>!['title','description','default'].includes(name))){
+    if(depth>5||--budget.remaining<0||!keyName(key)||!allowed(source,['title','description','default','properties','required','additionalProperties','minProperties','maxProperties','dependentRequired','dependentSchemas'])||source.title!=null&&!text(source.title,1000)||source.description!=null&&!text(source.description,4000))fail();
+    const properties=source.properties===undefined?{}:source.properties,required=source.required===undefined?[]:source.required,dependencies=source.dependentRequired===undefined?{}:source.dependentRequired;
+    if(!object(properties)||Object.keys(properties).length>40||Object.keys(properties).some(name=>!keyName(name))||!Array.isArray(required)||required.length>60||required.some(name=>!keyName(name))||new Set(required).size!==required.length)fail();
+    if(!object(dependencies)||Object.keys(dependencies).length>20||Object.entries(dependencies).some(([name,values])=>!keyName(name)||!Array.isArray(values)||values.length>20||values.some(value=>!keyName(value))||new Set(values).size!==values.length))fail();
+    if(source.additionalProperties!==undefined&&typeof source.additionalProperties!=='boolean'&&!object(source.additionalProperties))fail();
+    if(source.additionalProperties===false&&required.some(name=>!Object.hasOwn(properties,name)))fail();
+    const fields=Object.entries(properties).map(([name,child])=>({...normalizeCondition(name,child,Object.hasOwn(base.properties||{},name)?base.properties[name]:base.additionalProperties,depth+1,budget),required:false}));
+    const field={key,type:'objectCondition',label:source.title||key,description:source.description||'',required:true,fields,requiredKeys:[...required],dependentRequired:dependencies,allowOther:source.additionalProperties!==false,...objectLimits(source,60,required.length)};
+    if(object(source.additionalProperties))field.additional=normalizeFields({type:'object',properties:{item:source.additionalProperties},required:['item']},true,depth+1,budget)[0];
+    const schemas=source.dependentSchemas===undefined?{}:source.dependentSchemas;
+    if(!object(schemas)||Object.keys(schemas).length>20||Object.keys(schemas).some(name=>!keyName(name)))fail();
+    field.dependentSchemas=Object.fromEntries(Object.entries(schemas).map(([name,condition])=>[name,normalizeCondition(key,condition,base,depth+1,budget)]));
+    return field;
+  }
+  return normalizeFields({type:'object',properties:{[key]:scalarConstraint(source,base.type)},required:[key]},true,depth,budget)[0];
+}
+
+function readJSONValue(value,budget,depth=0){
+  if(depth>5||--budget.remaining<0)throw new Error('JSON 값의 깊이와 전체 항목 한도를 확인해주세요.');
+  if(value===null||typeof value==='boolean')return value;
+  if(typeof value==='string'&&value.length<=10000)return value;
+  if(typeof value==='number'&&Number.isFinite(value)&&(!Number.isInteger(value)||Number.isSafeInteger(value)))return value;
+  if(Array.isArray(value))return Array.from(value,item=>readJSONValue(item,budget,depth+1));
+  if(object(value)&&[Object.prototype,null].includes(Object.getPrototypeOf(value))){
+    if(Object.keys(value).some(key=>key.length>200))throw new Error('JSON 값의 키 이름은 200자 이내여야 합니다.');
+    return Object.fromEntries(Object.entries(value).map(([key,item])=>[key,readJSONValue(item,budget,depth+1)]));
+  }
+  throw new Error('JSON 값의 형식·문자열 길이·정확한 숫자 범위를 확인해주세요.');
 }
 
 function validFormat(format,value){
@@ -196,6 +337,55 @@ function readFields(fields,content,budget){
     if(!Object.hasOwn(content,field.key)){if(field.required)throw new Error(field.label+' 항목을 입력해주세요.');continue;}
     if(--budget.remaining<0)throw new Error('입력 항목의 전체 개수 한도를 넘었습니다.');
     const value=content[field.key];let valid=true;
+    if(field.type==='json'){entries.push([field.key,readJSONValue(value,budget)]);continue;}
+    if(field.type==='forbidden')throw new Error(field.label+' 항목은 전송할 수 없습니다.');
+    if(field.type==='booleanSchema'){
+      if(!field.accept)throw new Error(field.label+' 항목은 이 조건에서 허용되지 않습니다.');
+      entries.push([field.key,structuredClone(value)]);continue;
+    }
+    if(field.type==='arrayCondition'){
+      if(!Array.isArray(value)||value.length<field.minItems||value.length>field.maxItems)throw new Error(field.label+' 항목의 목록 길이 조건을 확인해주세요.');
+      for(const [index,item]of value.entries()){
+        const condition=field.prefix[index]||field.item;
+        if(index>=field.prefix.length&&!field.allowRest)throw new Error(field.label+' 항목의 추가 위치는 허용되지 않습니다.');
+        if(condition)readFields([condition],{item},budget);
+      }
+      const stable=item=>Array.isArray(item)?item.map(stable):object(item)?Object.fromEntries(Object.keys(item).sort().map(key=>[key,stable(item[key])])):item;
+      if(field.uniqueItems&&new Set(value.map(item=>JSON.stringify(stable(item)))).size!==value.length)throw new Error(field.label+' 항목은 중복 값을 허용하지 않습니다.');
+      if(field.contains){
+        let matches=0;for(const item of value){try{readFields([field.contains],{item},budget);matches++;}catch(error){if(budget.remaining<0)throw error;}}
+        if(matches<field.minContains||matches>field.maxContains)throw new Error(field.label+' 항목에서 포함 조건에 맞는 값을 '+field.minContains+'~'+field.maxContains+'개 입력해주세요.');
+      }
+      entries.push([field.key,structuredClone(value)]);continue;
+    }
+    if(field.type==='objectCondition'){
+      if(!object(value))throw new Error(field.label+' 항목의 객체 조건을 확인해주세요.');
+      const keys=Object.keys(value),known=new Set(field.fields.map(child=>child.key)),extra=keys.filter(name=>!known.has(name));
+      if(keys.length<field.minProperties||keys.length>field.maxProperties||field.requiredKeys.some(name=>!Object.hasOwn(value,name)))throw new Error(field.label+' 항목의 필수 키와 개수 조건을 확인해주세요.');
+      for(const [name,required]of Object.entries(field.dependentRequired))if(Object.hasOwn(value,name)&&required.some(key=>!Object.hasOwn(value,key)))throw new Error(field.label+' 항목의 함께 필요한 키를 확인해주세요.');
+      if(extra.length&&!field.allowOther&&!field.additional)throw new Error(field.label+' 항목의 추가 키 조건을 확인해주세요.');
+      readFields(field.fields,Object.fromEntries(Object.entries(value).filter(([name])=>known.has(name))),budget);
+      if(field.additional)for(const name of extra)readFields([field.additional],{item:value[name]},budget);
+      for(const [name,condition]of Object.entries(field.dependentSchemas))if(Object.hasOwn(value,name))readFields([condition],{[field.key]:value},budget);
+      entries.push([field.key,structuredClone(value)]);continue;
+    }
+    if(field.type==='conditional'){
+      const result=readFields([field.base],{[field.key]:value},budget);let matches=false;
+      try{readFields([field.when],{[field.key]:value},budget);matches=true;}catch(error){if(budget.remaining<0)throw error;}
+      const branch=matches?field.then:field.otherwise;if(branch)readFields([branch],{[field.key]:value},budget);
+      entries.push([field.key,result[field.key]]);continue;
+    }
+    if(field.type==='all'){
+      let result;
+      for(const variant of field.variants){const candidate=readFields([variant],{[field.key]:value},budget);result??=candidate;}
+      entries.push([field.key,result[field.key]]);continue;
+    }
+    if(field.type==='not'){
+      const result=readFields([field.base],{[field.key]:value},budget);let rejected=false;
+      try{readFields([field.excluded],{[field.key]:value},budget);rejected=true;}catch(error){if(budget.remaining<0)throw error;}
+      if(rejected)throw new Error(field.label+' 항목이 허용하지 않는 제외 조건에 해당합니다.');
+      entries.push([field.key,result[field.key]]);continue;
+    }
     if(field.type==='choice'){
       let matches=0,result;
       for(const variant of field.variants){try{const candidate=readFields([variant],{[field.key]:value},budget);matches++;result??=candidate;if(field.operation==='anyOf'||matches>1)break;}catch(error){if(budget.remaining<0)throw error;}}

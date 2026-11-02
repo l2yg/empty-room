@@ -51,13 +51,13 @@ verificationTool.description+=' list는 20개씩 요약하며 nextCursor가 있�
 verificationTool.inputSchema.properties.attempt={type:'integer',minimum:1,maximum:3};
 verificationTool.inputSchema.properties.reason={type:'string',maxLength:1000};
 verificationTool.inputSchema.properties.filePath={type:'string',maxLength:2000};
-verificationTool.inputSchema.properties.filePaths={type:'array',minItems:1,maxItems:16,items:{type:'string',maxLength:2000}};
-verificationTool.description+=' 여러 파일은 filePath/documentId 대신 filePaths 1~16개로 묶습니다. 파일당 32MiB/전체 128MiB/전체 읽기 루프 10초 한도이며 입력 순서와 무관하게 같은 묶음으로 식별합니다. 보고/재배정에도 같은 목록과 배정 revision을 지정하세요. 파일별 해시는 순차 수집한 확인 시점의 값이며 OS 전체의 원자적 스냅샷은 아닙니다.';
+verificationTool.inputSchema.properties.filePaths={type:'array',minItems:1,maxItems:100,items:{type:'string',maxLength:2000}};
+verificationTool.description+=' 여러 파일은 filePath/documentId 대신 filePaths 1~100개로 묶습니다. 64KiB씩 순차 읽으며 전체 읽기/재확인 루프는 10초 이내여야 합니다. 크기는 정확한 안전 정수 범위에서만 처리하고 입력 순서와 무관하게 같은 묶음으로 식별합니다. 보고/재배정에도 같은 목록과 배정 revision을 지정하세요. 파일별 해시는 순차 수집한 확인 시점의 값이며 OS 전체의 원자적 스냅샷은 아닙니다.';
 verificationTool.inputSchema.properties.documentId={type:'string',maxLength:240};
-verificationTool.inputSchema.properties.documentIds={type:'array',minItems:1,maxItems:16,items:{type:'string',maxLength:240}};
-verificationTool.description+=' 여러 문서는 documentIds 1~16개로 지정하며 filePaths와 함께 사용해 파일·문서를 하나의 검증 묶음으로 만들 수 있습니다. 단일 documentId와 documentIds는 함께 지정하지 마세요. claim의 subject/revision은 생략하고 report/reclaim에는 같은 목록과 묶음 revision을 지정하세요. 문서 버전이나 파일 내용이 하나라도 달라지면 새 버전으로 배정합니다.';
+verificationTool.inputSchema.properties.documentIds={type:'array',minItems:1,maxItems:100,items:{type:'string',maxLength:240}};
+verificationTool.description+=' 여러 문서는 documentIds 1~100개로 지정하며 filePaths와 함께 사용해 파일·문서를 최대 200개 항목의 하나의 검증 묶음으로 만들 수 있습니다. 단일 documentId와 documentIds는 함께 지정하지 마세요. claim의 subject/revision은 생략하고 report/reclaim에는 같은 목록과 묶음 revision을 지정하세요. 문서 버전이나 파일 내용이 하나라도 달라지면 새 버전으로 배정합니다.';
 verificationTool.description+=' 저장 문서 검증은 filePath 대신 documentId를 지정하세요. 현재 대화에서 읽기 허용된 최신 문서의 저장 버전과 제목/본문 해시를 고정합니다. claim에서 subject/revision은 생략할 수 있으며 report/reclaim은 배정된 revision과 같은 documentId를 지정하세요. 저장 버전 변경/삭제/공유 철회 시 보고하지 말고 새 배정이나 미확인 범위를 정리하세요.';
-verificationTool.description+=' 프로젝트 파일 검증은 claim/report/reclaim에 같은 filePath 상대 경로를 지정하세요. 앱이 32MiB 이하 일반 파일의 SHA-256을 확인하고 대상/버전을 고정합니다. claim에서 revision은 생략할 수 있고 report/reclaim은 배정의 revision을 그대로 지정하세요. 내용 변경 시 보고/재배정을 거절하므로 새 버전으로 배정하세요. 파일 해시는 검증 명령 실행이나 보고 내용의 사실 확인을 뜻하지 않습니다.';
+verificationTool.description+=' 프로젝트 파일 검증은 claim/report/reclaim에 같은 filePath 상대 경로를 지정하세요. 앱이 프로젝트 내부 일반 파일의 SHA-256을 64KiB씩 수집하고 대상/버전을 고정합니다. 큰 파일도 같은 10초 읽기 기한과 중단/원본 변경 검사를 적용합니다. claim에서 revision은 생략할 수 있고 report/reclaim은 배정의 revision을 그대로 지정하세요. 내용 변경 시 보고/재배정을 거절하므로 새 버전으로 배정하세요. 파일 해시는 검증 명령 실행이나 보고 내용의 사실 확인을 뜻하지 않습니다.';
 verificationTool.description+=' report에는 최신 attempt를 지정하세요. reclaim은 실패/미확인/담당 종료된 같은 검증을 명시적으로 다시 배정합니다. 최신 attempt와 reason이 필요하며 이력을 유지하고 최대 3회 시도로 제한합니다. 진행 중/통과 보고된 검증은 재배정하지 않으며 사용자 실행 금지를 바꾸지 않습니다.';
 const fileReadTool=workspaceTools.find(item=>item.name==='workspace_files');
 const presentationDraftTool=workspaceTools.find(item=>item.name==='draft_presentation');
@@ -85,6 +85,8 @@ presentationDraftTool.description+=' fontFamilyEditable=true인 구간은 fontFa
 presentationDraftTool.inputSchema.properties.edits.items.properties.underline={anyOf:[{type:'string',enum:['none','words','sng','dbl','heavy','dotted','dottedHeavy','dash','dashHeavy','dashLong','dashLongHeavy','dotDash','dotDashHeavy','dotDotDash','dotDotDashHeavy','wavy','wavyHeavy','wavyDbl']},{type:'null'}]};
 presentationDraftTool.inputSchema.properties.edits.items.properties.strike={anyOf:[{type:'string',enum:['noStrike','sngStrike','dblStrike']},{type:'null'}]};
 presentationDraftTool.inputSchema.properties.edits.items.properties.caps={anyOf:[{type:'string',enum:['none','small','all']},{type:'null'}]};
+presentationDraftTool.inputSchema.properties.edits.items.properties.baseline={anyOf:[{type:'integer',minimum:-2147483648,maximum:2147483647},{type:'null'}]};
+presentationDraftTool.description+=' baselineEditable=true인 구간의 baseline은 1/1000% 단위 32비트 정수(예: 30000=30%, -25000=-25%) 또는 null(직접 속성 제거·상위 상속)입니다. 0은 기준선 이동 없음이며 생략은 원본 유지입니다. 글자 크기와 실제 문자를 자동 변경하지 않습니다.';
 presentationDraftTool.description+=' capsEditable=true인 본문/노트 구간의 caps는 none(대문자 효과 없음)/small(작은 대문자)/all(모두 대문자 표시) 또는 null(직접 속성 제거·상위 상속)입니다. 원래 텍스트는 변환하지 않습니다. 생략은 원본 유지입니다.';
 presentationDraftTool.description+=' strikeEditable=true인 본문/노트 구간의 strike는 noStrike(없음)/sngStrike(한 줄)/dblStrike(두 줄) 또는 null(직접 속성 제거·상위 상속)입니다. 생략은 원본 유지이며 noStrike와 null은 다릅니다.';
 presentationDraftTool.description+=' underlineEditable=true인 본문/노트 구간의 underline은 DrawingML 밑줄 종류(none/words/sng/dbl/heavy/dotted/dottedHeavy/dash/dashHeavy/dashLong/dashLongHeavy/dotDash/dotDashHeavy/dotDotDash/dotDotDashHeavy/wavy/wavyHeavy/wavyDbl) 또는 null(직접 속성 제거·상위 상속)로 지정합니다. none과 null은 다릅니다. 생략하면 원본 속성을 유지합니다.';

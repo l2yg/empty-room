@@ -26,6 +26,29 @@ class WorkspaceRoutineTests(unittest.TestCase):
     def routine(self, **values):
         return self.workspace.routines.save({"title": "정기 확인", "instructions": "변경 없이 현재 상태만 요약하세요.", "conversationId": self.chat["id"], "nextAt": 2000, "enabled": True, **values}, now=1000)
 
+    def test_webhook_receipt_scope_does_not_treat_routine_ids_as_sql_patterns(self):
+        original = self.routine()
+        identity = "legacy_%"
+        own = {"id": identity + ":own", "routineId": identity, "status": "skipped", "createdAt": 1}
+        foreign = []
+        with self.db:
+            self.workspace.put("routine", {**original, "id": identity})
+            self.workspace.put("webhook_receipt", own)
+            for index in range(55):
+                item = {"id": "legacy_X:foreign-" + str(index), "routineId": "legacy_X", "status": "skipped", "createdAt": 2}
+                self.workspace.put("webhook_receipt", item)
+                foreign.append(item["id"])
+            nested = {"id": identity + ":nested:receipt", "routineId": identity + ":nested", "status": "skipped", "createdAt": 3}
+            self.workspace.put("webhook_receipt", nested)
+            self.workspace.put("webhook_receipt", {"id": identity + ":unknown", "status": "skipped", "createdAt": 4})
+        receipts = self.workspace.routines.events.receipts(identity)
+        self.assertEqual(len(receipts), 1)
+        self.assertEqual(receipts[0]["createdAt"], 1)
+        self.workspace.routines.delete(identity)
+        self.assertIsNone(self.db.execute("SELECT 1 FROM workspace_objects WHERE kind='webhook_receipt' AND id=?", (own["id"],)).fetchone())
+        for receipt_id in [*foreign, nested["id"], identity + ":unknown"]:
+            self.assertIsNotNone(self.db.execute("SELECT 1 FROM workspace_objects WHERE kind='webhook_receipt' AND id=?", (receipt_id,)).fetchone())
+
     def test_calendar_exclusions_follow_local_dates_and_keep_dst_behavior(self):
         stamp = lambda value: datetime.fromisoformat(value).timestamp()
         weekly = weekly_schedule({"weekdays": [6], "time": "09:00", "timeZone": "America/New_York", "excludeDates": ["2026-03-08"]})

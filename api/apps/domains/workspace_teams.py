@@ -5,6 +5,7 @@ import re
 import secrets
 import time
 import uuid
+from contextlib import nullcontext
 
 from apps.domains.workspace_team_uploads import WorkspaceTeamUploads
 from apps.domains.workspace_team_vault import WorkspaceTeamVault
@@ -102,9 +103,16 @@ class WorkspaceTeams:
         w.publish("team_member", self.public_member(member))
         return {"token": token, "member": self.public_member(member)}
 
-    def resource(self, kind, identity):
+    def resource(self, kind, identity, *, metadata_only=False):
         w = self.workspace
         if kind == "document":
+            if metadata_only:
+                row = w.db.execute("SELECT id,json_extract(data,'$.title'),json_extract(data,'$.conversationId') FROM workspace_objects WHERE kind='document' AND id=?", (identity,)).fetchone()
+                if not row:
+                    raise ValueError("대상을 찾을 수 없습니다.")
+                if w.get("conversation", row[2])["archived"]:
+                    raise ValueError("보관된 대화의 문서는 공유할 수 없습니다.")
+                return {"id": row[0], "title": row[1]}
             item = w.documents.get(identity)
             if w.get("conversation", item["conversationId"])["archived"]:
                 raise ValueError("보관된 대화의 문서는 공유할 수 없습니다.")
@@ -161,7 +169,30 @@ class WorkspaceTeams:
 
     def history(self, team_id):
         self.workspace.get("team", team_id)
-        return self.objects("team_audit", team_id)[:100]
+        rows = self.workspace.db.execute("SELECT data FROM workspace_objects WHERE kind='team_audit' AND json_extract(data,'$.teamId')=? ORDER BY rowid DESC LIMIT 100", (team_id,)).fetchall()
+        return [json.loads(row[0]) for row in rows]
+
+    def history_page(self, params):
+        if set(params) - {"teamId", "cursor"}:
+            raise ValueError("조회할 팀과 기록 위치만 지정해주세요.")
+        cursor = params.get("cursor")
+        if cursor is not None and (not isinstance(cursor, dict) or set(cursor) != {"id", "row"} or not isinstance(cursor["id"], str) or not re.fullmatch(r"[a-f0-9]{32}", cursor["id"]) or type(cursor["row"]) is not int or not 0 < cursor["row"] <= 2**63 - 1):
+            raise ValueError("팀 기록의 조회 위치를 확인해주세요.")
+        w = self.workspace
+        with nullcontext() if w.db.in_transaction else w.db:
+            if not w.db.in_transaction:
+                w.db.execute("BEGIN")
+            team = w.get("team", params.get("teamId"))
+            condition, values = "", [team["id"]]
+            if cursor is not None:
+                anchor = w.db.execute("SELECT rowid FROM workspace_objects WHERE kind='team_audit' AND id=? AND json_extract(data,'$.teamId')=?", (cursor["id"], team["id"])).fetchone()
+                if not anchor or anchor[0] != cursor["row"]:
+                    raise ValueError("팀 기록이 변경됐습니다. 처음부터 다시 조회해주세요.")
+                condition = " AND rowid<?"
+                values.append(cursor["row"])
+            rows = w.db.execute("SELECT data,rowid FROM workspace_objects WHERE kind='team_audit' AND json_extract(data,'$.teamId')=?" + condition + " ORDER BY rowid DESC LIMIT 51", values).fetchall()
+            items = [json.loads(row[0]) for row in rows[:50]]
+            return {"items": items, "nextCursor": {"id": items[-1]["id"], "row": rows[49][1]} if len(rows) > 50 else None}
 
     def authenticate(self, token):
         if not isinstance(token, str) or not re.fullmatch(r"ert_[a-f0-9]{32}\.[A-Za-z0-9_-]{43}", token):
@@ -253,6 +284,7 @@ class WorkspaceTeams:
             fields = {"session": set(), "list": set(), "audit": set(), "read": {"shareId", "beforeId"}, "watch": {"shareId", "cursor"}, "message": {"shareId", "messageId", "revision", "offset"}, "send": {"shareId", "body", "operationId"}, "document.save": {"shareId", "title", "body", "expectedRevision", "operationId"}, "template.export": {"shareId"}, "file.source": {"shareId", "purpose"}, "upload.prepare": {"shareId", "operationId", "name", "size", "sha256"}, "upload.finish": {"shareId", "operationId", "attachment"}, "upload.cancel": {"shareId", "operationId"}, "upload.status": {"shareId", "operationId"}}
             fields["send"].add("uploadOperationIds")
             fields["upload.list"] = {"beforeId"}
+            fields["audit.page"] = {"beforeId"}
             if action not in fields or set(params) - fields[action]:
                 raise ValueError("팀 요청 항목을 확인해주세요.")
             if action == "watch" and params.get("cursor") is not None and (not isinstance(params["cursor"], str) or not re.fullmatch(r"[a-f0-9]{64}", params["cursor"])):
@@ -265,16 +297,29 @@ class WorkspaceTeams:
                     if share["access"] == "none":
                         continue
                     try:
-                        resource = self.resource(share["kind"], share["resourceId"])
+                        resource = self.resource(share["kind"], share["resourceId"], metadata_only=True)
                         if share["kind"] == "file" and share.get("fileAttachmentId") != resource["attachmentId"]:
                             continue
                     except ValueError:
                         continue
                     result.append({"id": share["id"], "kind": share["kind"], "resourceId": share["resourceId"], "access": share["access"], "name": resource.get("title") or resource.get("name") or resource.get("template", {}).get("name", "자료")})
-            elif action == "audit":
+            elif action in {"audit", "audit.page"}:
                 if member["role"] != "admin":
                     raise PermissionError("관리자만 팀 기록을 조회할 수 있습니다.")
-                result = self.history(team["id"])
+                if action == "audit":
+                    result = self.history(team["id"])
+                else:
+                    before = params.get("beforeId")
+                    position = None
+                    if before is not None:
+                        if not isinstance(before, str) or not re.fullmatch(r"[a-f0-9]{32}", before):
+                            raise ValueError("팀 기록의 조회 위치를 확인해주세요.")
+                        anchor = w.db.execute("SELECT rowid FROM workspace_objects WHERE kind='team_audit' AND id=? AND json_extract(data,'$.teamId')=?", (before, team["id"])).fetchone()
+                        if not anchor:
+                            raise ValueError("팀 기록이 변경됐습니다. 처음부터 다시 조회해주세요.")
+                        position = {"id": before, "row": anchor[0]}
+                    page = self.history_page({"teamId": team["id"], "cursor": position})
+                    result = {"items": page["items"], "beforeId": page["nextCursor"]["id"] if page["nextCursor"] else None}
             elif action == "upload.cancel":
                 result = self.uploads.cancel(team, member, params)
             elif action == "upload.status":

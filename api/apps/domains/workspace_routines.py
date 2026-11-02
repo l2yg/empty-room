@@ -520,5 +520,5 @@ class WorkspaceRoutines:
         w.db.execute("DELETE FROM workspace_objects WHERE kind='routine' AND id=?", (identity,))
         w.db.execute("DELETE FROM workspace_objects WHERE kind='routine_event_state' AND id=?", (identity,))
         w.db.execute("DELETE FROM workspace_objects WHERE kind='webhook_key' AND id=?", (identity,))
-        w.db.execute("DELETE FROM workspace_objects WHERE kind='webhook_receipt' AND id LIKE ?", (identity + ":%",))
+        w.db.execute("DELETE FROM workspace_objects WHERE kind='webhook_receipt' AND json_extract(data,'$.routineId')=?", (identity,))
         w.db.execute("DELETE FROM workspace_objects WHERE kind='routine_run' AND json_extract(data,'$.routineId')=?", (identity,))

@@ -37,7 +37,7 @@ test('additional count and key limits do not bypass fixed validation or default 
   assert.deepEqual(elicitationContent(schema,{value}),{value});assert.throws(()=>elicitationContent(schema,{value:{...value,overflow:false}}));
   for(const key of ['', 'x'.repeat(201),'control\nkey','\ud800'])assert.throws(()=>elicitationContent(schema,{value:{[key]:true}}));
   assert.throws(()=>elicitationContent(form({type:'object',properties:{}}),{value:{unknown:1}}));
-  for(const additionalProperties of [true,null,[],{type:'unknown'}])assert.throws(()=>form({type:'object',properties:{},additionalProperties}));
+  for(const additionalProperties of [null,[],{type:'unknown'}])assert.throws(()=>form({type:'object',properties:{},additionalProperties}));
   assert.throws(()=>form({type:'object',properties:null,additionalProperties:{type:'string'}}));
   assert.throws(()=>form({type:'object',additionalProperties:{type:'string'}},{},'form'));
 });

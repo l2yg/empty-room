@@ -58,7 +58,70 @@ test('root composition resolves object references and rejects nonobject branches
   for(const source of [{oneOf:[{type:'string'}]},{type:'array',oneOf:[branch]},{oneOf:[branch],maxProperties:0},{oneOf:[branch],properties:{name:{type:'string'}}}])assert.throws(()=>normalize(source));
 });
 test('unsupported siblings malformed variants and expansion limits fail closed',()=>{
-  for(const source of [{anyOf:[]},{anyOf:{}},{oneOf:[false]},{oneOf:[{type:'unknown'}]},{anyOf:[{type:'string'}],oneOf:[{type:'string'}]},{type:'string',anyOf:[{type:'string'}]},{oneOf:Array.from({length:11},()=>({type:'string'}))}])assert.throws(()=>form(source));
+  for(const source of [{anyOf:[]},{anyOf:{}},{oneOf:[1]},{oneOf:[{type:'unknown'}]},{anyOf:[{type:'string'}],oneOf:[{type:'string'}]},{type:'string',unsupported:true,anyOf:[{type:'string'}]},{oneOf:Array.from({length:11},()=>({type:'string'}))}])assert.throws(()=>form(source));
   assert.throws(()=>form({anyOf:[{type:'string'}]},{},'form'));
   assert.throws(()=>form({oneOf:[{$ref:'#/$defs/cycle'}]},{$defs:{cycle:{$ref:'#/$defs/cycle'}}}));
+});
+
+test('typed common siblings remain independent from anyOf oneOf and allOf branches',()=>{
+  for(const operation of ['anyOf','oneOf','allOf']){
+    const schema=form({type:'integer',minimum:2,maximum:8,[operation]:[{type:'integer',minimum:0,maximum:5}]});
+    for(const value of [2,3,5])assert.deepEqual(elicitationContent(schema,{value}),{value});
+    for(const value of [0,1,6,9,2.5,'2',null])assert.throws(()=>elicitationContent(schema,{value}));
+  }
+  const overlap=form({type:'integer',minimum:1,oneOf:[{type:'integer',maximum:5},{type:'integer',minimum:3}]});
+  for(const value of [1,2,6])assert.deepEqual(elicitationContent(overlap,{value}),{value});
+  for(const value of [0,3,4,5])assert.throws(()=>elicitationContent(overlap,{value}));
+});
+
+test('root object common fields and limits are checked alongside every intersection',()=>{
+  const schema=normalizeElicitation({serverName:'fixture',message:'common root conditions',mode:'openai/form',requestedSchema:{type:'object',properties:{count:{type:'integer',minimum:2}},required:['count'],additionalProperties:false,allOf:[{type:'object',properties:{count:{type:'integer',maximum:5}},required:['count'],additionalProperties:false}]}});
+  assert.deepEqual(elicitationContent(schema,{count:2}),{count:2});
+  for(const content of [{count:1},{count:6},{},{count:2,other:true}])assert.throws(()=>elicitationContent(schema,content));
+});
+
+test('common scalar type constrains partial anyOf and oneOf branches without changing overlap rules',()=>{
+  const schema=form({type:'integer',minimum:0,anyOf:[{maximum:2},{minimum:5}]});
+  for(const value of [0,2,5,10])assert.deepEqual(elicitationContent(schema,{value}),{value});
+  for(const value of [-1,3,4,'1',null])assert.throws(()=>elicitationContent(schema,{value}));
+  const exclusive=form({type:'integer',oneOf:[{minimum:0},{maximum:2}]});
+  for(const value of [-1,3])assert.deepEqual(elicitationContent(exclusive,{value}),{value});
+  for(const value of [0,1,2])assert.throws(()=>elicitationContent(exclusive,{value}));
+  assert.throws(()=>form({anyOf:[{type:'integer'},{minimum:0}]}));
+});
+
+test('object common inputs support partial branches without merging or dropping other fields',()=>{
+  const base={type:'object',properties:{a:{type:'boolean'},b:{type:'boolean'},name:{type:'string'}},required:['name'],additionalProperties:false};
+  const branches=[{required:['a']},{required:['b']}],any=form({...base,anyOf:branches}),one=form({...base,oneOf:branches}),all=form({...base,allOf:branches});
+  for(const value of [{a:false,name:'kept'},{b:false,name:'kept'}]){assert.deepEqual(elicitationContent(any,{value}),{value});assert.deepEqual(elicitationContent(one,{value}),{value});assert.throws(()=>elicitationContent(all,{value}));}
+  const both={a:false,b:true,name:'kept'};assert.deepEqual(elicitationContent(any,{value:both}),{value:both});assert.deepEqual(elicitationContent(all,{value:both}),{value:both});assert.throws(()=>elicitationContent(one,{value:both}));
+  for(const schema of [any,one,all])assert.throws(()=>elicitationContent(schema,{value:{name:'kept'}}));
+});
+
+test('array common inputs apply partial length and contains alternatives',()=>{
+  const schema=form({type:'array',items:{type:'integer'},anyOf:[{maxItems:0},{minItems:2,contains:{minimum:1}}]});
+  for(const value of [[],[-1,2]])assert.deepEqual(elicitationContent(schema,{value}),{value});
+  for(const value of [[1],[-1,0]])assert.throws(()=>elicitationContent(schema,{value}));
+});
+
+test('multiple composition keywords all apply independently to the same scalar value',()=>{
+  const schema=form({type:'integer',minimum:0,maximum:10,allOf:[{multipleOf:2}],anyOf:[{maximum:2},{minimum:6}],oneOf:[{maximum:8},{minimum:10}]});
+  for(const value of [0,2,6,8,10])assert.deepEqual(elicitationContent(schema,{value}),{value});
+  for(const value of [-2,4,9,12,'2'])assert.throws(()=>elicitationContent(schema,{value}));
+  const overlap=form({type:'integer',allOf:[{minimum:0}],anyOf:[true],oneOf:[{maximum:5},{minimum:3}]});
+  assert.deepEqual(elicitationContent(overlap,{value:2}),{value:2});assert.throws(()=>elicitationContent(overlap,{value:4}));
+});
+
+test('a required allOf input can supply the type for sibling composition keywords',()=>{
+  const schema=form({allOf:[{type:'integer',minimum:0}],anyOf:[{maximum:1},{minimum:3}]});
+  for(const value of [0,1,3])assert.deepEqual(elicitationContent(schema,{value}),{value});
+  for(const value of [-1,2,'1'])assert.throws(()=>elicitationContent(schema,{value}));
+});
+
+test('root object multiple compositions keep the required input and enforce oneOf overlap',()=>{
+  const input={type:'object',properties:{count:{type:'integer'},flag:{type:'boolean'},name:{type:'string'}},required:['name'],additionalProperties:false};
+  const branches=[{required:['count']},{required:['flag']}];
+  const schema=normalizeElicitation({serverName:'fixture',message:'root multiple compositions',mode:'openai/form',requestedSchema:{type:'object',allOf:[input],anyOf:branches,oneOf:branches}});
+  for(const value of [{count:0,name:'kept'},{flag:false,name:'kept'}])assert.deepEqual(elicitationContent(schema,value),value);
+  for(const value of [{name:'kept'},{count:0,flag:false,name:'kept'}])assert.throws(()=>elicitationContent(schema,value));
 });

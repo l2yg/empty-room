@@ -108,7 +108,7 @@ class PresentationBoldTests(unittest.TestCase):
             parents = {child: parent for parent in root.iter() for child in parent}
             self.assertGreaterEqual(len(fields), 2)
             for index in (0, 1):
-                self.assertTrue(all(fields[index][name + 'Editable'] for name in ('bold', 'italic', 'fontSize', 'strike', 'caps')))
+                self.assertTrue(all(fields[index][name + 'Editable'] for name in ('bold', 'italic', 'fontSize', 'strike', 'caps', 'baseline')))
                 self.assertEqual(nodes[index].text or '', '')
                 self.assertIn(nodes[index], parents)
                 set_run_bold(nodes[index], True, parents)
@@ -121,6 +121,41 @@ class PresentationBoldTests(unittest.TestCase):
                 set_run_property(nodes[index], 'small', parents, 'cap')
                 self.assertEqual(run_property(nodes[index], parents, 'strike'), 'dblStrike')
                 self.assertEqual(run_property(nodes[index], parents, 'cap'), 'small')
+
+    def test_baseline_preserves_text_size_links_and_multiline_properties(self):
+        paragraph, text, parents = self.fixture('<a:rPr b="1" sz="1850" baseline="+30000"><a:hlinkClick tooltip="keep"/></a:rPr>')
+        self.assertEqual(run_property(text, parents, 'baseline'), 30000)
+        for value in (-2147483648, -25000, 0, 30000, 2147483647, None):
+            with self.subTest(value=value):
+                set_run_property(text, value, parents, 'baseline')
+                self.assertEqual(run_property(text, parents, 'baseline'), value)
+                properties = parents[text].find('{' + A + '}rPr')
+                self.assertEqual(properties.get('sz'), '1850')
+                self.assertEqual(properties.find('{' + A + '}hlinkClick').get('tooltip'), 'keep')
+                self.assertEqual(text.text, '원문')
+                for target in ('slide', 'notes'):
+                    WorkspacePresentationDrafts.validate([{'slideIndex': 1, 'textIndex': 0, 'text': '원문', 'target': target, 'baseline': value}], 1)
+        set_run_property(text, -25000, parents, 'baseline')
+        replace_text(text, '첫 줄\n두 번째 줄', parents)
+        reopened = ET.fromstring(ET.tostring(paragraph))
+        self.assertEqual([node.text for node in reopened.iter('{' + A + '}t')], ['첫 줄', '두 번째 줄'])
+        self.assertTrue(all(properties.get('baseline') == '-25000' for properties in reopened.iter('{' + A + '}rPr')))
+
+    def test_baseline_rejects_bad_values_originals_and_paragraph_removal(self):
+        paragraph, text, parents = self.fixture('<a:rPr baseline="30000" sz="1850"/>')
+        original = ET.tostring(paragraph)
+        for value in (True, False, 1.5, '30000', -2147483649, 2147483648):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                set_run_property(text, value, parents, 'baseline')
+            self.assertEqual(ET.tostring(paragraph), original)
+            with self.assertRaises(ValueError):
+                WorkspacePresentationDrafts.validate([{'slideIndex': 1, 'textIndex': 0, 'text': '원문', 'baseline': value}], 1)
+        for value in ('--1', '+', '1.5', '2147483648', '-2147483649'):
+            _, node, mapping = self.fixture('<a:rPr baseline="' + value + '"/>')
+            with self.subTest(original=value), self.assertRaises(ValueError):
+                run_property(node, mapping, 'baseline')
+        with self.assertRaises(ValueError):
+            WorkspacePresentationDrafts.validate([{'slideIndex': 1, 'textIndex': 0, 'text': '', 'target': 'notes', 'removeParagraph': True, 'baseline': 0}], 1)
 
     def test_strike_and_caps_preserve_text_other_styles_and_multiline_xml(self):
         paragraph, text, parents = self.fixture('<a:rPr b="1" i="0" u="wavy" sz="1850" lang="ko-KR"><a:latin typeface="Arial"/><a:hlinkClick tooltip="keep"/></a:rPr>')

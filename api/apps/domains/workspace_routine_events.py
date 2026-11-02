@@ -108,7 +108,7 @@ class WorkspaceRoutineEvents:
                 receipt = json.loads(current[0])
                 receipt["status"] = status
                 w.put("webhook_receipt", receipt)
-                old = w.db.execute("SELECT id FROM workspace_objects WHERE kind='webhook_receipt' AND id LIKE ? ORDER BY rowid DESC LIMIT -1 OFFSET 1000", (identity + ":%",)).fetchall()
+                old = w.db.execute("SELECT id FROM workspace_objects WHERE kind='webhook_receipt' AND json_extract(data,'$.routineId')=? ORDER BY rowid DESC LIMIT -1 OFFSET 1000", (identity,)).fetchall()
                 for (old_id,) in old:
                     w.db.execute("DELETE FROM workspace_objects WHERE kind='webhook_receipt' AND id=?", (old_id,))
         return {"accepted": status not in {"skipped", "failed"}, "duplicate": False, "status": status}
@@ -205,7 +205,7 @@ class WorkspaceRoutineEvents:
     def receipts(self, identity):
         w = self.workspace
         w.get("routine", identity)
-        rows = w.db.execute("SELECT data FROM workspace_objects WHERE kind='webhook_receipt' AND id LIKE ? ORDER BY rowid DESC LIMIT 50", (identity + ":%",)).fetchall()
+        rows = w.db.execute("SELECT data FROM workspace_objects WHERE kind='webhook_receipt' AND json_extract(data,'$.routineId')=? ORDER BY rowid DESC LIMIT 50", (identity,)).fetchall()
         result = []
         for row in rows:
             receipt = json.loads(row[0])

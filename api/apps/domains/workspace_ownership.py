@@ -101,6 +101,23 @@ class WorkspaceOwnership:
         values = params.get("files")
         if not isinstance(values, list) or not values or len(values) > 100:
             raise ValueError("변경 파일 목록을 확인해주세요.")
+        if any(not isinstance(value, str) for value in values):
+            raise ValueError("변경 파일 경로를 확인해주세요.")
+        active_ids = params.get("messageIds")
+        if active_ids is not None:
+            if not isinstance(active_ids, list) or not active_ids or any(not isinstance(identity, str) for identity in active_ids):
+                raise ValueError("진행 중인 담당 작업을 확인해주세요.")
+            for identity in dict.fromkeys(active_ids):
+                self.active_message(conversation, agent, identity)
+        files = []
+        for value in values:
+            target = Path(value)
+            if target.is_absolute():
+                try:
+                    value = target.resolve().relative_to(Path(root).resolve()).as_posix()
+                except ValueError as error:
+                    raise ValueError("프로젝트 밖 파일 변경을 감지했습니다.") from error
+            files.append((value, canonical_file(root, value)))
         all_owners = self.workspace.all("file_owner")
         owners = {item["path"].casefold(): item for item in all_owners if item["project"] == project}
         owner_ids = {}
@@ -116,22 +133,9 @@ class WorkspaceOwnership:
                     identity = file_identity(run["projectRoot"], value)
                     if identity is not None:
                         legacy_ids.add(identity)
-        active_ids = params.get("messageIds")
-        if active_ids is not None:
-            if not isinstance(active_ids, list) or not active_ids or any(not isinstance(identity, str) for identity in active_ids):
-                raise ValueError("진행 중인 담당 작업을 확인해주세요.")
-            for identity in active_ids:
-                self.active_message(conversation, agent, identity)
-        for value in values:
-            if not isinstance(value, str):
-                raise ValueError("변경 파일 경로를 확인해주세요.")
-            target = Path(value)
-            if target.is_absolute():
-                try:
-                    value = target.resolve().relative_to(Path(root).resolve()).as_posix()
-                except ValueError as error:
-                    raise ValueError("프로젝트 밖 파일 변경을 감지했습니다.") from error
-            canonical = canonical_file(root, value)
+        for value, canonical in files:
+            if canonical_file(root, value) != canonical:
+                raise ValueError("확인 중 파일 경로의 연결 대상이 바뀌었습니다. 다시 확인해주세요.")
             owner = owners.get(canonical.casefold())
             if not owner or (owner["conversationId"], owner["agentId"]) != (conversation["id"], agent["id"]):
                 raise ValueError("미배정 또는 다른 실행 소유 파일 변경을 감지했습니다: " + canonical)

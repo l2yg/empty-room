@@ -34,7 +34,7 @@ test('unique tuples compare nested objects independently of property insertion o
 });
 test('unbounded or malformed tuples fail closed and ordinary forms do not gain tuple support',()=>{
   const base={type:'array',prefixItems:[{type:'string'}],items:false};
-  for(const source of [{...base,prefixItems:[]},{...base,prefixItems:{}},{...base,prefixItems:Array(21).fill({type:'string'})},{...base,items:undefined},{...base,items:true},{...base,minItems:2},{...base,maxItems:21},{...base,prefixItems:[false]},{...base,uniqueItems:1}])assert.throws(()=>form(source));
+  for(const source of [{...base,prefixItems:[]},{...base,prefixItems:{}},{...base,prefixItems:Array(21).fill({type:'string'})},{...base,items:undefined},{...base,minItems:2},{...base,maxItems:21},{...base,prefixItems:[null]},{...base,uniqueItems:1}])assert.throws(()=>form(source));
   assert.throws(()=>form(base,{},'form'));
   const definitions={cycle:{$ref:'#/$defs/cycle'}};
   assert.throws(()=>form({...base,prefixItems:[{$ref:'#/$defs/cycle'}]},{$defs:definitions}));

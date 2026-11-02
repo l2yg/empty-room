@@ -46,6 +46,8 @@ class AgentWorkspace:
         self.db.execute("CREATE INDEX IF NOT EXISTS workspace_file_share_target ON workspace_objects(json_extract(data,'$.targetId'),json_extract(data,'$.fileId')) WHERE kind='file_share'")
         self.db.execute("CREATE INDEX IF NOT EXISTS workspace_document_share_source ON workspace_objects(json_extract(data,'$.documentId')) WHERE kind='document_share'")
         self.db.execute("CREATE INDEX IF NOT EXISTS workspace_document_share_history ON workspace_objects(json_extract(data,'$.documentId')) WHERE kind='document_share_audit'")
+        self.db.execute("CREATE INDEX IF NOT EXISTS workspace_team_audit_scope ON workspace_objects(json_extract(data,'$.teamId')) WHERE kind='team_audit'")
+        self.db.execute("CREATE INDEX IF NOT EXISTS workspace_webhook_receipt_scope ON workspace_objects(json_extract(data,'$.routineId')) WHERE kind='webhook_receipt'")
         self.db.execute("CREATE INDEX IF NOT EXISTS workspace_document_history_source ON workspace_objects(json_extract(data,'$.documentId')) WHERE kind='document_revision'")
         self.db.execute("CREATE INDEX IF NOT EXISTS workspace_file_owner_project ON workspace_objects(json_extract(data,'$.project')) WHERE kind='file_owner'")
         self.db.execute("CREATE INDEX IF NOT EXISTS workspace_file_owner_release ON workspace_objects(json_extract(data,'$.conversationId'),json_extract(data,'$.agentId'),json_extract(data,'$.messageId')) WHERE kind='file_owner'")
@@ -149,6 +151,8 @@ class AgentWorkspace:
             return self.teams.share(params)
         if method == "workspace.team.audit":
             return self.teams.history(params.get("teamId"))
+        if method == "workspace.team.audit.page":
+            return self.teams.history_page(params)
         if method == "workspace.runtime.team.remote":
             try:
                 return {"ok": True, "result": self.teams.remote(params)}

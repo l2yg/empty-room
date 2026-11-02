@@ -42,6 +42,68 @@ class WorkspaceTeamSecurityTests(unittest.TestCase):
     def save_request(self, share, **changes):
         return {"shareId": share["id"], "title": "수정", "body": "수정 본문", "expectedRevision": 1, "operationId": uuid.uuid4().hex, **changes}
 
+    def test_audit_pages_keep_row_order_and_reject_foreign_or_removed_anchor(self):
+        with self.db:
+            for index in range(52):
+                self.w.teams.audit(self.team["id"], {}, "test." + str(index))
+        params = {"teamId": self.team["id"]}
+        first = self.w.teams.history_page(params)
+        expected = self.w.teams.history(self.team["id"])
+        with self.db:
+            self.w.teams.audit(self.team["id"], {}, "newer.after.first.page")
+        second = self.w.teams.history_page({**params, "cursor": first["nextCursor"]})
+        self.assertEqual(first["items"] + second["items"], expected)
+        self.assertEqual(len(first["items"]), 50)
+        self.assertIsNone(second["nextCursor"])
+        foreign = self.w.teams.save({"name": "다른 기록 팀"})
+        with self.assertRaises(ValueError):
+            self.w.teams.history_page({"teamId": foreign["id"], "cursor": first["nextCursor"]})
+        with self.db:
+            self.db.execute("DELETE FROM workspace_objects WHERE kind='team_audit' AND id=?", (first["nextCursor"]["id"],))
+        with self.assertRaisesRegex(ValueError, "기록이 변경"):
+            self.w.teams.history_page({**params, "cursor": first["nextCursor"]})
+        for cursor in ({"id": "x", "row": 1}, {"id": "a" * 32, "row": True}, {"id": "a" * 32, "row": -1}, {"id": "a" * 32, "row": 2**63}):
+            with self.subTest(cursor=cursor), self.assertRaises(ValueError):
+                self.w.teams.history_page({**params, "cursor": cursor})
+
+    def test_remote_audit_pages_require_current_admin_and_same_team_anchor(self):
+        _, admin = self.create_member("admin")
+        with self.db:
+            for index in range(52):
+                self.w.teams.audit(self.team["id"], {}, "test." + str(index))
+        page = self.remote("audit.page", {}, admin)
+        self.assertEqual(len(page["items"]), 50)
+        older = self.remote("audit.page", {"beforeId": page["beforeId"]}, admin)
+        self.assertFalse({item["id"] for item in page["items"]} & {item["id"] for item in older["items"]})
+        for role in ("member", "viewer"):
+            _, credential = self.create_member(role)
+            with self.assertRaises(PermissionError):
+                self.remote("audit.page", {}, credential)
+        foreign = self.w.teams.save({"name": "별도 감사 팀"})
+        _, credential = self.create_member("admin", foreign)
+        with self.assertRaises(ValueError):
+            self.remote("audit.page", {"beforeId": page["beforeId"]}, credential)
+        with self.assertRaises(ValueError):
+            self.remote("audit.page", {"teamId": self.team["id"]}, admin)
+
+    def test_audit_page_does_not_commit_the_callers_transaction(self):
+        self.db.execute("BEGIN IMMEDIATE")
+        self.w.teams.audit(self.team["id"], {}, "transaction.marker")
+        page = self.w.teams.history_page({"teamId": self.team["id"]})
+        self.assertTrue(self.db.in_transaction)
+        self.assertEqual(page["items"][0]["action"], "transaction.marker")
+        self.db.rollback()
+        self.assertFalse(any(item["action"] == "transaction.marker" for item in self.w.teams.history(self.team["id"])))
+
+    def test_remote_audit_page_and_access_audit_rollback_together(self):
+        _, admin = self.create_member("admin")
+        before = self.db.execute("SELECT COUNT(*) FROM workspace_objects WHERE kind='team_audit'").fetchone()[0]
+        self.db.execute("CREATE TEMP TRIGGER reject_remote_audit BEFORE INSERT ON workspace_objects WHEN NEW.kind='team_audit' AND json_extract(NEW.data,'$.action')='remote.audit.page' BEGIN SELECT RAISE(ABORT,'audit unavailable'); END")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.remote("audit.page", {}, admin)
+        self.assertFalse(self.db.in_transaction)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM workspace_objects WHERE kind='team_audit'").fetchone()[0], before)
+
     def test_viewer_and_foreign_team_cannot_edit_or_cross_share_boundary(self):
         share = self.share()
         _, viewer = self.create_member("viewer")
@@ -121,6 +183,20 @@ class WorkspaceTeamSecurityTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             self.remote("file.source", {"shareId": share["id"], "purpose": "download"})
         self.assertFalse(any(item["id"] == share["id"] for item in self.remote("list", {})))
+
+    def test_remote_document_listing_reads_metadata_and_preserves_current_scope(self):
+        share = self.share("document", "read")
+        with patch.object(self.w.documents, "get", side_effect=AssertionError("목록에서 문서 본문을 조회했습니다.")):
+            listing = self.remote("list", {})
+        self.assertEqual(listing, [{"id": share["id"], "kind": "document", "resourceId": self.document["id"], "access": "read", "name": self.document["title"]}])
+        self.assertEqual(self.remote("read", {"shareId": share["id"]})["body"], self.document["body"])
+        self.w.conversation_update({"id": self.chat["id"], "archived": True})
+        with patch.object(self.w.documents, "get", side_effect=AssertionError("보관 문서의 본문을 조회했습니다.")):
+            self.assertEqual(self.remote("list", {}), [])
+        self.w.conversation_update({"id": self.chat["id"], "archived": False})
+        with self.db:
+            self.db.execute("DELETE FROM workspace_objects WHERE kind='document' AND id=?", (self.document["id"],))
+        self.assertEqual(self.remote("list", {}), [])
 
     def test_shared_agent_export_preserves_shell_off_without_local_execution_context(self):
         share = self.share("agent", "read", self.agent["id"])
