@@ -45,6 +45,13 @@ test('DOCX model read and proposals use the active request scope and registered 
   try{
     const tools=f.calls.find(call=>call.method==='thread/start').params.dynamicTools;
     assert.ok(tools.find(tool=>tool.name==='workspace_office_read'));assert.ok(tools.find(tool=>tool.name==='draft_office'));
+    const officeEditsSchema=tools.find(tool=>tool.name==='draft_office').inputSchema.properties.edits.items;
+    assert.deepEqual(officeEditsSchema.properties.bold.type,['boolean','null']);assert.deepEqual(officeEditsSchema.properties.italic.type,['boolean','null']);assert.equal(officeEditsSchema.required.includes('bold'),false);
+    assert.deepEqual(officeEditsSchema.properties.fontSize,{type:['number','null'],minimum:1,maximum:400,multipleOf:0.5});
+    assert.deepEqual(officeEditsSchema.properties.underline.type,['string','null']);assert.equal(officeEditsSchema.properties.underline.enum.length,19);assert.ok(officeEditsSchema.properties.underline.enum.includes('none'));assert.ok(officeEditsSchema.properties.underline.enum.includes(null));
+    assert.deepEqual(officeEditsSchema.properties.color,{type:['string','null'],pattern:'^(?:auto|[0-9a-fA-F]{6})$'});
+    assert.deepEqual(officeEditsSchema.properties.fontFamily,{type:['string','null'],minLength:1,maxLength:128});
+    assert.deepEqual(officeEditsSchema.properties.alignment.type,['string','null']);assert.equal(officeEditsSchema.properties.alignment.enum.length,13);assert.ok(officeEditsSchema.properties.alignment.enum.includes('both'));assert.ok(officeEditsSchema.properties.alignment.enum.includes(null));
     const argumentsByTool={workspace_office_read:{fileId:'file',offset:50,revision:'a'.repeat(64)},draft_office:{fileId:'file',revision:'a'.repeat(64),title:'본문 변경',edits:[{index:0,original:'원문',text:'변경'}]}};
     for(const [tool,args]of Object.entries(argumentsByTool)){
       await f.runtime.serverRequest({id:tool,method:'item/tool/call',params:{threadId:'thread-1',callId:tool,tool,arguments:args}});

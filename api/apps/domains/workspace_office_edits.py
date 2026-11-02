@@ -14,6 +14,7 @@ from xml.etree import ElementTree as ET
 
 from apps.domains.workspace_office_text import W, document_part, note_id, header_footer_parts
 from apps.domains.workspace_xlsx_archive import REL, XML, parse_xml, xml_bytes
+from apps.domains.workspace_office_styles import UNDERLINES, STYLE_NAMES, FONT_SCRIPTS, FONT_THEMES, valid_style
 
 
 def run_style(run):
@@ -31,6 +32,39 @@ def run_style(run):
         if value not in (None, 'true', 'false', '1', '0', 'on', 'off'):
             return None
         result[name] = None if value is None else value in ('true', '1', 'on')
+    sizes = properties[0].findall('{' + W + '}sz') if properties else []
+    if len(sizes) > 1 or sizes and (len(sizes[0]) or set(sizes[0].attrib) != {'{' + W + '}val'}):
+        return None
+    value = sizes[0].get('{' + W + '}val') if sizes else None
+    if value is not None and (not re.fullmatch('[0-9]{1,8}', value) or int(value) < 1):
+        return None
+    result['fontSize'] = int(value) / 2 if value is not None else None
+    underlines = properties[0].findall('{' + W + '}u') if properties else []
+    underline_attributes = {'{' + W + '}' + key for key in ('val', 'color', 'themeColor', 'themeTint', 'themeShade')}
+    if len(underlines) > 1 or underlines and (len(underlines[0]) or set(underlines[0].attrib) - underline_attributes):
+        return None
+    value = underlines[0].get('{' + W + '}val', 'single') if underlines else None
+    if value is not None and value not in UNDERLINES:
+        return None
+    result['underline'] = value
+    colors = properties[0].findall('{' + W + '}color') if properties else []
+    color_attributes = {'{' + W + '}' + key for key in ('val', 'themeColor', 'themeTint', 'themeShade')}
+    if len(colors) > 1 or colors and (len(colors[0]) or set(colors[0].attrib) - color_attributes or any(len(attribute) > 100 for attribute in colors[0].attrib.values())):
+        return None
+    color = colors[0] if colors else None
+    value = color.get('{' + W + '}val') if color is not None else None
+    if value is not None and not valid_style('color', value):
+        return None
+    result['color'] = value
+    result['colorTheme'] = {key: color.get('{' + W + '}' + key) for key in ('themeColor', 'themeTint', 'themeShade') if color is not None and color.get('{' + W + '}' + key) is not None}
+    fonts = properties[0].findall('{' + W + '}rFonts') if properties else []
+    font_attributes = {'{' + W + '}' + key for key in (*FONT_SCRIPTS, *FONT_THEMES, 'hint')}
+    if len(fonts) > 1 or fonts and (len(fonts[0]) or set(fonts[0].attrib) - font_attributes or any(len(attribute) > 128 for attribute in fonts[0].attrib.values())):
+        return None
+    font = fonts[0] if fonts else None
+    result['fonts'] = {key: font.get('{' + W + '}' + key) for key in (*FONT_SCRIPTS, *FONT_THEMES, 'hint') if font is not None and font.get('{' + W + '}' + key) is not None}
+    direct = [result['fonts'].get(key) for key in FONT_SCRIPTS]
+    result['fontFamily'] = direct[0] if direct[0] and len(set(direct)) == 1 and not any(key in result['fonts'] for key in FONT_THEMES) else None
     return result
 
 
@@ -39,7 +73,7 @@ def apply_run_style(run, changes):
     if properties is None:
         properties = ET.Element('{' + W + '}rPr')
         run.insert(0, properties)
-    for name, tag in (('bold', 'b'), ('italic', 'i')):
+    for name, tag in (('fontFamily', 'rFonts'), ('bold', 'b'), ('italic', 'i'), ('color', 'color'), ('fontSize', 'sz'), ('underline', 'u')):
         if name not in changes:
             continue
         existing = properties.find('{' + W + '}' + tag)
@@ -50,11 +84,65 @@ def apply_run_style(run, changes):
         if existing is None:
             existing = ET.Element('{' + W + '}' + tag)
             leading = {'rStyle', 'rFonts'} | ({'b', 'bCs'} if tag == 'i' else set())
+            if tag == 'rFonts':
+                leading = {'rStyle'}
+            if tag in ('sz', 'u'):
+                leading.update(('b', 'bCs', 'i', 'iCs', 'caps', 'smallCaps', 'strike', 'dstrike', 'outline', 'shadow', 'emboss', 'imprint', 'noProof', 'snapToGrid', 'vanish', 'webHidden', 'color', 'spacing', 'w', 'kern', 'position'))
+            if tag == 'color':
+                leading.update(('b', 'bCs', 'i', 'iCs', 'caps', 'smallCaps', 'strike', 'dstrike', 'outline', 'shadow', 'emboss', 'imprint', 'noProof', 'snapToGrid', 'vanish', 'webHidden'))
+            if tag == 'u':
+                leading.update(('sz', 'szCs', 'highlight'))
             position = 0
             while position < len(properties) and properties[position].tag in {'{' + W + '}' + value for value in leading}:
                 position += 1
             properties.insert(position, existing)
-        existing.set('{' + W + '}val', '1' if changes[name] else '0')
+        if name == 'fontFamily':
+            for attribute in FONT_THEMES:
+                existing.attrib.pop('{' + W + '}' + attribute, None)
+            for attribute in FONT_SCRIPTS:
+                existing.set('{' + W + '}' + attribute, changes[name])
+            continue
+        value = changes[name] if name in ('underline', 'color') else str(int(changes[name] * 2)) if name == 'fontSize' else '1' if changes[name] else '0'
+        if name == 'color':
+            for attribute in ('themeColor', 'themeTint', 'themeShade'):
+                existing.attrib.pop('{' + W + '}' + attribute, None)
+            value = value if value == 'auto' else value.upper()
+        existing.set('{' + W + '}val', value)
+
+
+def paragraph_style(paragraph):
+    if paragraph is None:
+        return None
+    properties = paragraph.findall('{' + W + '}pPr')
+    if len(properties) > 1 or properties and list(paragraph)[0] is not properties[0]:
+        return None
+    nodes = properties[0].findall('{' + W + '}jc') if properties else []
+    if len(nodes) > 1 or nodes and (len(nodes[0]) or set(nodes[0].attrib) != {'{' + W + '}val'}):
+        return None
+    value = nodes[0].get('{' + W + '}val') if nodes else None
+    return {'alignment': value} if valid_style('alignment', value) else None
+
+
+def apply_paragraph_alignment(paragraph, value):
+    properties = paragraph.find('{' + W + '}pPr')
+    if properties is None:
+        if value is None:
+            return
+        properties = ET.Element('{' + W + '}pPr')
+        paragraph.insert(0, properties)
+    alignment = properties.find('{' + W + '}jc')
+    if value is None:
+        if alignment is not None:
+            properties.remove(alignment)
+        return
+    if alignment is None:
+        alignment = ET.Element('{' + W + '}jc')
+        leading = {'{' + W + '}' + name for name in ('pStyle', 'keepNext', 'keepLines', 'pageBreakBefore', 'framePr', 'widowControl', 'numPr', 'suppressLineNumbers', 'pBdr', 'shd', 'tabs', 'suppressAutoHyphens', 'kinsoku', 'wordWrap', 'overflowPunct', 'topLinePunct', 'autoSpaceDE', 'autoSpaceDN', 'bidi', 'adjustRightInd', 'snapToGrid', 'spacing', 'ind', 'contextualSpacing', 'mirrorIndents', 'suppressOverlap')}
+        position = 0
+        while position < len(properties) and properties[position].tag in leading:
+            position += 1
+        properties.insert(position, alignment)
+    alignment.set('{' + W + '}val', value)
 
 
 def snapshot(filename, expected=None):
@@ -150,7 +238,9 @@ def body_fields(archive):
         scopes.append((filename, comments, comment_namespaces, comments, 'comments'))
     excluded = {'{' + W + '}' + name for name in ('ins', 'del', 'moveFrom', 'moveTo', 'fldChar', 'instrText', 'fldSimple', 'sdt', 'smartTag')}
     excluded.add('{http://schemas.openxmlformats.org/markup-compatibility/2006}AlternateContent')
-    nodes, fields, locations, reasons, run_keys = [], [], {}, [], {}
+    nodes, fields, locations, reasons, run_metadata = [], [], {}, [], {}
+    paragraph_metadata = {}
+    character_count = 0
     containers = {'{' + W + '}' + name for name in ('body', 'p', 'r', 'hyperlink', 'tbl', 'tr', 'tc', 'footnote', 'endnote', 'footnotes', 'endnotes', 'hdr', 'ftr', 'comment', 'comments')}
     labels = {'body': '본문', 'footnotes': '각주', 'endnotes': '미주', 'headers': '머리말', 'footers': '꼬리말', 'comments': '댓글'}
     for filename, part_root, part_namespaces, scope, kind in scopes:
@@ -160,25 +250,36 @@ def body_fields(archive):
         parents = {child: parent for parent in scope.iter() for child in parent}
         for element in scope.iter('{' + W + '}t'):
             index = len(nodes)
+            value = element.text or ''
+            character_count += len(value)
+            if index >= 10000 or character_count > 2000000:
+                raise ValueError('DOCX 편집의 10,000구간·2,000,000자 한도를 넘었습니다.')
             nodes.append(element)
             locations[element] = filename
-            current, safe, note = element, not bool(len(element)), None
+            current, safe, note, paragraph = element, not bool(len(element)), None, None
             while current is not scope:
                 current = parents.get(current)
                 if current is None:
                     safe = False
                     break
                 safe = safe and current.tag in containers
+                if current.tag == '{' + W + '}p' and paragraph is None:
+                    paragraph = current
                 if current is not None and current.tag in {'{' + W + '}footnote', '{' + W + '}endnote', '{' + W + '}comment'}:
                     note = current
             run = parents.get(element)
             safe = safe and run is not None and run.tag == '{' + W + '}r'
-            style = run_style(run)
-            value = element.text or ''
+            if run not in run_metadata:
+                run_metadata[run] = (run_style(run), index, len(run.findall('{' + W + '}t')) if run is not None else 0)
+            style, run_first_index, run_text_count = run_metadata[run]
             fields.append({'index': index, 'part': kind, 'noteId': note_id(note) if note is not None else None, 'noteType': note.get('{' + W + '}type', 'normal') if note is not None else None, 'text': value[:10000], 'editable': safe and not blocked and len(value) <= 10000 and (note is None or note.get('{' + W + '}type', 'normal') == 'normal'), 'truncated': len(value) > 10000, **section_labels.get(filename, {})})
             if kind == 'comments':
                 fields[-1]['commentId'] = note_id(note) if note is not None else None
-            fields[-1].update(style=style, styleEditable=fields[-1]['editable'] and style is not None, runFirstIndex=run_keys.setdefault(run, index), runTextCount=len(run.findall('{' + W + '}t')) if run is not None else 0)
+            fields[-1].update(style=style, styleEditable=fields[-1]['editable'] and style is not None, runFirstIndex=run_first_index, runTextCount=run_text_count)
+            if paragraph not in paragraph_metadata:
+                paragraph_metadata[paragraph] = (paragraph_style(paragraph), index, sum(1 for _ in paragraph.iter('{' + W + '}t')) if paragraph is not None else 0)
+            p_style, first_index, count = paragraph_metadata[paragraph]
+            fields[-1].update(paragraphStyle=p_style, paragraphStyleEditable=fields[-1]['editable'] and p_style is not None, paragraphFirstIndex=first_index, paragraphTextCount=count)
     if len(nodes) > 10000 or sum(len(element.text or '') for element in nodes) > 2000000 or sum(1 for _, part_root, _, _, _ in scopes for _ in part_root.iter()) > 200000:
         raise ValueError('DOCX 편집의 10,000구간·2,000,000자 한도를 넘었습니다.')
     return [(filename, part_root, part_namespaces) for filename, part_root, part_namespaces, _, _ in scopes], nodes, fields, ' '.join(reasons) or None, locations
@@ -219,11 +320,11 @@ class WorkspaceOfficeEdits:
                 edits = params.get('edits')
                 if params.get('revision') is None or not isinstance(edits, list) or not 1 <= len(edits) <= 1000:
                     raise ValueError('원본 버전과 1~1,000개 텍스트 편집을 지정해주세요.')
-                seen, length, changed_parts, run_changes = set(), 0, set(), {}
+                seen, length, changed_parts, run_changes, paragraph_changes = set(), 0, set(), {}, {}
                 parents = {child: parent for _, root, _ in parts for parent in root.iter() for child in parent}
                 text_count, element_count = sum(1 for _, root, _ in parts for _ in root.iter('{' + W + '}t')), sum(1 for _, root, _ in parts for _ in root.iter())
                 for edit in edits:
-                    if not isinstance(edit, dict) or not {'index', 'original', 'text'} <= set(edit) or set(edit) - {'index', 'original', 'text', 'bold', 'italic'} or not isinstance(edit['original'], str):
+                    if not isinstance(edit, dict) or not {'index', 'original', 'text'} <= set(edit) or set(edit) - ({'index', 'original', 'text'} | set(STYLE_NAMES)) or not isinstance(edit['original'], str):
                         raise ValueError('DOCX 편집 구간·원문·새 텍스트를 확인해주세요.')
                     index, text = edit['index'], edit['text']
                     if type(index) is not int or not 0 <= index < len(fields) or index in seen or not fields[index]['editable'] or edit['original'] != nodes[index].text and not (edit['original'] == '' and nodes[index].text is None):
@@ -237,15 +338,29 @@ class WorkspaceOfficeEdits:
                     element = nodes[index]
                     changed_parts.add(locations[element])
                     run = parents[element]
-                    for name in ('bold', 'italic'):
+                    for name in STYLE_NAMES:
                         if name not in edit:
                             continue
-                        if edit[name] is not None and type(edit[name]) is not bool or not fields[index]['styleEditable']:
-                            raise ValueError('DOCX 굵기·기울임은 지원하는 run의 true/false/상속 null로 지정해주세요.')
+                        value = edit[name]
+                        if name == 'alignment':
+                            if not valid_style(name, value) or not fields[index]['paragraphStyleEditable']:
+                                raise ValueError('DOCX 문단 정렬 값과 수정 가능한 문단을 확인해주세요.')
+                            paragraph = run
+                            while paragraph is not None and paragraph.tag != '{' + W + '}p':
+                                paragraph = parents.get(paragraph)
+                            if paragraph is None:
+                                raise ValueError('DOCX 정렬 대상 문단을 확인하지 못했습니다.')
+                            if paragraph in paragraph_changes and paragraph_changes[paragraph] != value:
+                                raise ValueError('같은 DOCX 문단에 서로 다른 정렬을 지정할 수 없습니다.')
+                            paragraph_changes[paragraph] = value
+                            continue
+                        if not valid_style(name, value) or not fields[index]['styleEditable']:
+                            raise ValueError('DOCX 문자 서식의 굵기·기울임·크기·밑줄·글자 색 값과 수정 가능한 run을 확인해주세요. null은 상속입니다.')
+                        normalized = value.upper() if name == 'color' and value is not None and value != 'auto' else value
                         changes = run_changes.setdefault(run, {})
-                        if name in changes and changes[name] != edit[name]:
+                        if name in changes and changes[name] != normalized:
                             raise ValueError('같은 DOCX run의 여러 구간에 서로 다른 문자 서식을 지정할 수 없습니다.')
-                        changes[name] = edit[name]
+                        changes[name] = normalized
                     position, tail = list(run).index(element), element.tail
                     segments = re.split('([\n\t])', text.replace('\r\n', '\n').replace('\r', '\n'))
                     text_count += len(segments) // 2
@@ -266,6 +381,8 @@ class WorkspaceOfficeEdits:
                     (additions[-1] if additions else element).tail = tail
                 for run, changes in run_changes.items():
                     apply_run_style(run, changes)
+                for paragraph, value in paragraph_changes.items():
+                    apply_paragraph_alignment(paragraph, value)
                 rendered_nodes = [element for _, root, _ in parts for element in root.iter('{' + W + '}t')]
                 if len(rendered_nodes) > 10000 or sum(len(element.text or '') for element in rendered_nodes) > 2000000 or sum(1 for _, root, _ in parts for _ in root.iter()) > 200000:
                     raise ValueError('DOCX 편집 후 텍스트 구간·문자·XML 요소 한도를 넘었습니다.')

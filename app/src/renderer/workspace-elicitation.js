@@ -17,9 +17,14 @@
       const cost=schema=>1+(schema.nullable?1:0)+(['not','conditional'].includes(schema.type)?cost(schema.base):schema.type==='all'?cost(schema.variants[0]):['union','choice'].includes(schema.type)?schema.variants.reduce((total,variant)=>total+(variant.type==='null'?0:cost(variant)),0):schema.type==='object'?schema.fields.reduce((total,child)=>total+cost(child),0):0);
       function renderFields(schemas,parent,readers){for(const field of schemas){
         const title=field.label+(field.required?' · 필수':' · 선택'),id='elicitation-'+item.id+'-'+fieldSequence++;
-        if(field.type==='json'){
+        if(field.type==='json'||field.type==='typeConditions'){
           const label=node('label','',title),input=node('textarea'),help=node('p','field-help','JSON 값으로 입력하세요. 예: "문자열", null, false, [1, 2], {"이름":"값"}. 선택 항목은 비우면 보내지 않습니다. 전체 전송 128KiB·깊이/항목 제한을 적용하며 문자열은 10,000자 이내여야 합니다.');
           input.id=id;input.required=field.required;input.maxLength=131072;input.rows=5;input.spellcheck=false;input.autocomplete='off';input.dataset.elicitationField='';help.id=id+'-help';input.setAttribute('aria-describedby',help.id);label.append(input);parent.append(label,help);
+          if(field.description)parent.append(node('p','field-help',field.description));
+          for(const {kind,field:condition}of field.conditions||[]){
+            const limits=[];for(const name of ['minLength','maxLength','format','pattern','minimum','maximum','exclusiveMinimum','exclusiveMaximum','multipleOf','minItems','maxItems','minProperties','maxProperties'])if(condition[name]!==undefined)limits.push(name+'='+JSON.stringify(condition[name]));
+            parent.append(node('p','field-help',({string:'문자열',number:'숫자',object:'객체',array:'배열'}[kind]||kind)+' 값일 때 조건 적용'+(limits.length?' · '+limits.join(', '):' · 하위 항목 조건을 호스트에서 검사합니다.')+' 다른 타입에는 이 조건을 적용하지 않습니다.'));
+          }
           readers.push({key:field.key,value:()=>{if(!input.value.trim()){if(field.required)throw new Error(field.label+'의 JSON 값을 입력해주세요.');return undefined;}try{return window.WorkspaceElicitationJSON.parse(input.value);}catch(reason){throw new Error(field.label+' · '+reason.message+' 입력 내용은 유지합니다.');}}});continue;
         }
         if(field.type==='forbidden'){
@@ -37,6 +42,8 @@
             if(schema.type==='all')parts.push('모든 조건 만족');
             if(schema.type==='choice')parts.push(schema.operation==='oneOf'?'정확히 한 조건 만족':'하나 이상의 조건 만족');
             if(schema.choices)parts.push(schema.choices.map(choice=>JSON.stringify(choice.value)).join(', '));
+            if(schema.pattern!==undefined)parts.push('정규식 조건 '+JSON.stringify(schema.pattern));
+            if(schema.patterns?.length)parts.push('키 패턴: '+schema.patterns.map(entry=>JSON.stringify(entry.pattern)).join(', ')+' · 일치하는 모든 조건 적용');
             for(const [key,label]of Object.entries({minLength:'최소 글자 수',maxLength:'최대 글자 수',minimum:'최솟값',maximum:'최댓값',exclusiveMinimum:'초과',exclusiveMaximum:'미만',multipleOf:'배수',minItems:'최소 항목 수',maxItems:'최대 항목 수',minProperties:'최소 필드 수',maxProperties:'최대 필드 수',format:'형식'}))if(schema[key]!==undefined)parts.push(label+' '+schema[key]);
             if(schema.nullable)parts.push('값 없음도 해당');
             if(schema.requiredKeys?.length)parts.push('필수 키: '+schema.requiredKeys.join(', '));
@@ -98,14 +105,16 @@
             if(field.minProperties!==undefined)body.append(node('p','field-help','고정 항목과 추가 키를 합쳐 '+field.minProperties+'~'+field.maxProperties+'개를 입력하세요.'));
             if(field.propertyNames){const names=field.propertyNames,limits=[];if(names.minLength!==undefined)limits.push('최소 '+names.minLength+'자');if(names.maxLength!==undefined)limits.push('최대 '+names.maxLength+'자');if(names.choices)limits.push('허용 이름: '+names.choices.map(choice=>JSON.stringify(choice.value)).join(', '));body.append(node('p','field-help','모든 키 이름에 조건이 적용됩니다'+(limits.length?' · '+limits.join(' · '):'')+'. 전송 시 조건을 다시 확인합니다.'));}
             for(const [key,names]of Object.entries(field.dependentRequired||{}))if(names.length)body.append(node('p','field-help',key+' 항목을 입력하면 함께 필요합니다: '+names.join(', ')));
-            if(field.additional){
+            const dynamic=field.dynamicInput||field.additional;
+            if(field.patterns?.length)body.append(node('p','field-help','키 패턴: '+field.patterns.map(entry=>JSON.stringify(entry.pattern)).join(', ')+' · 고정 항목도 포함해 일치하는 모든 패턴의 값 조건을 확인합니다. 동적 값은 JSON으로 입력하고 전송할 때 호스트에서 검사합니다.'));
+            if(dynamic){
               if(field.requiredAdditional?.length)body.append(node('p','field-help','반드시 입력할 추가 키: '+field.requiredAdditional.join(', ')));
               const list=node('div','elicitation-list'),add=node('button','secondary-button','추가 키 입력');add.type='button';body.append(node('p','field-help','추가 키는 최대 20개이며 기존 이름과 겹치지 않게 입력하세요.'),list,add);
               const refresh=()=>{add.dataset.inputLimit=String(extra.length>=20);add.disabled=busy||extra.length>=20;};
               add.onclick=()=>{
                 if(busy||extra.length>=20)return;
-                if(root.querySelectorAll('[data-elicitation-field]').length+cost(field.additional)+1>200){error.textContent='입력 화면은 최대 200개 항목까지 펼칠 수 있습니다.';return;}
-                const row=node('fieldset','elicitation-group'),label=node('label','','추가 키 이름'),input=node('input'),readers=[],remove=node('button','secondary-button','추가 키 삭제');row.dataset.elicitationField='';input.type='text';input.maxLength=200;input.required=true;label.append(input);row.append(node('legend','','추가 항목'),label);renderFields([{...field.additional,label:'추가 값'}],row,readers);remove.type='button';row.append(remove);const entry={input,readers};extra.push(entry);list.append(row);remove.onclick=()=>{if(busy)return;extra.splice(extra.indexOf(entry),1);row.remove();refresh();add.focus();};refresh();input.focus();
+                if(root.querySelectorAll('[data-elicitation-field]').length+cost(dynamic)+1>200){error.textContent='입력 화면은 최대 200개 항목까지 펼칠 수 있습니다.';return;}
+                const row=node('fieldset','elicitation-group'),label=node('label','','추가 키 이름'),input=node('input'),readers=[],remove=node('button','secondary-button','추가 키 삭제');row.dataset.elicitationField='';input.type='text';input.maxLength=200;input.required=true;label.append(input);row.append(node('legend','','추가 항목'),label);renderFields([{...dynamic,label:'추가 값'}],row,readers);remove.type='button';row.append(remove);const entry={input,readers};extra.push(entry);list.append(row);remove.onclick=()=>{if(busy)return;extra.splice(extra.indexOf(entry),1);row.remove();refresh();add.focus();};refresh();input.focus();
               };refresh();
             }
             readers.push({key:field.key,value:()=>{
@@ -145,8 +154,19 @@
         }else{
           input.type={email:'email',uri:'url',date:'date'}[field.format]||'text';input.maxLength=10000;input.required=field.required&&(field.minLength??0)>0;if(field.format==='date-time')input.placeholder='2026-10-28T09:00:00+09:00';
           const formats={uuid:['f81d4fae-7dec-11d0-a765-00a0c91e6bf6','하이픈으로 구분한 UUID를 입력하세요. urn:uuid: 접두어는 포함하지 않습니다.'],hostname:['example.com','영문·숫자·하이픈의 호스트 이름을 입력하세요. URL이나 포트는 포함하지 않습니다.'],ipv4:['192.0.2.1','IPv4 주소만 입력하세요. 앞자리 0·포트·서브넷 길이는 포함하지 않습니다.'],ipv6:['2001:db8::1','IPv6 주소만 입력하세요. 대괄호·영역 식별자·서브넷 길이는 포함하지 않습니다.']};
+          formats['json-pointer']=['/items/0/name','JSON Pointer 문자열을 입력하세요. 빈 문자열은 문서 전체입니다. 키 안의 ~는 ~0, /는 ~1로 적으며 # URI 조각은 사용하지 않습니다.'];
+          formats['relative-json-pointer']=['1/items/0','선행 0 없는 상위 단계 수(0 허용) 뒤에 /경로 또는 #을 입력하세요. 예: 0, 1/items/0, 0#. 실제 대상의 존재 여부는 확인하지 않습니다.'];
+          formats.time=['09:00:00+09:00','시:분:초와 Z 또는 ±시:분의 시간대를 입력하세요. 소수 초를 지원하며 입력한 시간대와 표기를 그대로 전송합니다.'];
+          formats.duration=['P1DT2H30M','기간을 입력하세요. 예: P2W, P1Y2M3D, PT30M. 주는 다른 단위와 섞지 않으며 소수·부호·지수 표기는 지원하지 않습니다. 연·일 사이의 월, 시·초 사이의 분은 생략할 수 없습니다.'];
+          formats.regex=['^[A-Z][0-9]+$','ECMAScript 정규식 본문을 입력하세요. /구분자/나 별도 플래그로 해석하지 않으며 Unicode(u) 문법만 확인합니다. 입력한 식을 데이터에 실행하지 않습니다. 빈 식도 유효합니다.'];
+          formats['uri-reference']=['../items?view=all#details','절대 URI 또는 상대 경로·쿼리·조각을 입력하세요. 비ASCII 문자와 공백은 % 인코딩해야 합니다. 실제 주소를 열거나 기준 주소로 변환하지 않습니다. 빈 참조도 유효합니다.'];
+          formats.iri=['https://예시.한국/문서','Unicode 주소를 스킴과 함께 입력하세요. 실제 주소를 열거나 글자·호스트 이름을 변환하지 않습니다.'];
+          formats['iri-reference']=['../문서?검색=예시#요약','Unicode 주소 또는 상대 경로·쿼리·조각을 입력하세요. 빈 참조도 유효하며 실제 주소로 해석하거나 접속하지 않습니다.'];
           if(formats[field.format]){const [example,text]=formats[field.format],help=node('p','field-help',text);input.placeholder=example;input.spellcheck=false;help.id=id+'-format-help';input.setAttribute('aria-describedby',[input.getAttribute('aria-describedby'),help.id].filter(Boolean).join(' '));parent.append(help);}
-          readers.push({key:field.key,value:()=>input.value!==''||field.required?input.value:undefined});
+          if(field.pattern!==undefined){const help=node('p','field-help','정규식 조건: '+JSON.stringify(field.pattern)+' · Unicode 문법으로 부분 일치를 확인합니다. 전체 일치가 필요하면 ^와 $를 사용하세요. 처리 한도를 넘으면 전송하지 않고 입력을 유지합니다.');help.id=id+'-pattern-help';input.setAttribute('aria-describedby',[input.getAttribute('aria-describedby'),help.id].filter(Boolean).join(' '));parent.append(help);}
+          let includeEmpty=null;
+          if(['json-pointer','regex','uri-reference','iri-reference'].includes(field.format)&&!field.required){const label=node('label','question-choice',field.format==='regex'?'빈 정규식을 전송':field.format==='uri-reference'?'빈 URI 참조를 전송':field.format==='iri-reference'?'빈 IRI 참조를 전송':'빈 문자열을 문서 전체 포인터로 전송'),toggle=node('input');toggle.type='checkbox';label.prepend(toggle);parent.append(label);includeEmpty=toggle;}
+          readers.push({key:field.key,value:()=>input.value!==''||field.required||includeEmpty?.checked?input.value:undefined});
         }
       }}renderFields(form.fields,root,fields);
     }

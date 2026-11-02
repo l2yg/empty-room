@@ -3,6 +3,8 @@ import json
 import re
 import time
 
+from apps.domains.workspace_office_styles import STYLE_NAMES, valid_style
+
 
 class WorkspaceOfficeDrafts:
     def __init__(self, workspace):
@@ -21,10 +23,10 @@ class WorkspaceOfficeDrafts:
             raise ValueError('DOCX 초안 구간·표시 위치·저장 상태를 확인해주세요.')
         seen, size = set(), 0
         for item in edits:
-            if not isinstance(item, dict) or not {'index', 'original', 'text'} <= set(item) or set(item) - {'index', 'original', 'text', 'bold', 'italic'} or type(item['index']) is not int or not 0 <= item['index'] < 10000 or item['index'] in seen or any(not isinstance(item[name], str) or len(item[name]) > 10000 for name in ('original', 'text')):
+            if not isinstance(item, dict) or not {'index', 'original', 'text'} <= set(item) or set(item) - ({'index', 'original', 'text'} | set(STYLE_NAMES)) or type(item['index']) is not int or not 0 <= item['index'] < 10000 or item['index'] in seen or any(not isinstance(item[name], str) or len(item[name]) > 10000 for name in ('original', 'text')):
                 raise ValueError('DOCX 초안의 편집 번호·원문·텍스트를 확인해주세요.')
-            if any(name in item and item[name] is not None and type(item[name]) is not bool for name in ('bold', 'italic')):
-                raise ValueError('DOCX 초안의 굵기·기울임은 true/false/null로 지정해주세요.')
+            if any(name in item and not valid_style(name, item[name]) for name in STYLE_NAMES):
+                raise ValueError('DOCX 초안의 문자 서식·문단 정렬 값을 확인해주세요. null은 상속입니다.')
             if any(ord(char) < 32 and char not in '\t\r\n' or 0xD800 <= ord(char) <= 0xDFFF or ord(char) in (0xFFFE, 0xFFFF) for char in item['text']) or any(0xD800 <= ord(char) <= 0xDFFF for char in item['original']):
                 raise ValueError('DOCX 초안에 지원하지 않는 문자가 있습니다.')
             seen.add(item['index'])

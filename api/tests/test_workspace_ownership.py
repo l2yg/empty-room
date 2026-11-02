@@ -239,10 +239,107 @@ class WorkspaceOwnershipTests(unittest.TestCase):
             self.w.all = original
 
     def test_path_target_change_during_other_owner_lookup_is_rejected(self):
-        with patch("apps.domains.workspace_ownership.canonical_file", side_effect=["owned.py", "changed.py"]) as canonical:
+        changed = False
+        original = self.w.all
+
+        def owners(kind):
+            nonlocal changed
+            result = original(kind)
+            if kind == 'file_owner':
+                changed = True
+            return result
+
+        with patch.object(self.w, 'all', side_effect=owners), patch.object(self.w.ownership, 'physical_path', return_value='fixture-path'), patch("apps.domains.workspace_ownership.canonical_file", side_effect=lambda root, value: 'changed.py' if changed else 'owned.py') as canonical:
             with self.assertRaisesRegex(ValueError, "확인 중 파일 경로"):
                 self.w.ownership.check(self.scope(files=["link.py"], messageIds=[self.message["id"]]))
         self.assertEqual(canonical.call_count, 2)
+
+    def test_check_rejects_file_creation_or_replacement_during_owner_lookup(self):
+        target = Path(self.directory.name) / 'owned.py'
+        self.w.ownership.claim(self.scope(files=['owned.py']))
+        original = self.w.all
+        for existed in (False, True):
+            if existed:
+                target.write_text('before', encoding='utf-8')
+            replacement = Path(self.directory.name) / 'replacement.py'
+            replacement.write_text('after', encoding='utf-8')
+
+            def owners(kind):
+                result = original(kind)
+                if kind == 'file_owner':
+                    replacement.replace(target)
+                return result
+
+            with patch.object(self.w, 'all', side_effect=owners):
+                with self.assertRaisesRegex(ValueError, '확인 중 파일 경로나 실제 파일'):
+                    self.w.ownership.check(self.scope(files=['owned.py'], messageIds=[self.message['id']]))
+            self.assertFalse(self.db.in_transaction)
+            self.assertEqual(len(self.w.ownership.list(self.scope())), 1)
+            target.unlink()
+
+    def test_check_rechecks_earlier_files_after_later_owner_validation(self):
+        first = Path(self.directory.name) / 'first.py'
+        second = Path(self.directory.name) / 'second.py'
+        first.write_text('first', encoding='utf-8')
+        second.write_text('second', encoding='utf-8')
+        self.w.ownership.claim(self.scope(files=['first.py', 'second.py']))
+        replacement = Path(self.directory.name) / 'replacement.py'
+        replacement.write_text('replacement', encoding='utf-8')
+        original = self.w.ownership.owner_path
+        second_visits = 0
+
+        def owner_path(item):
+            nonlocal second_visits
+            result = original(item)
+            if item['path'] == 'second.py':
+                second_visits += 1
+                if second_visits == 2:
+                    replacement.replace(first)
+            return result
+
+        with patch.object(self.w.ownership, 'owner_path', side_effect=owner_path):
+            with self.assertRaisesRegex(ValueError, '확인 중 파일 경로나 실제 파일'):
+                self.w.ownership.check(self.scope(files=['first.py', 'second.py'], messageIds=[self.message['id']]))
+        self.assertEqual(second_visits, 2)
+        self.assertFalse(self.db.in_transaction)
+
+    def test_check_rechecks_the_original_absolute_alias(self):
+        self.w.ownership.claim(self.scope(files=['owned.py']))
+        entry = Path(self.directory.name) / 'alias.py'
+        original_resolve = Path.resolve
+        changed = False
+
+        def resolve(path, *args, **kwargs):
+            if path == entry:
+                return Path(self.directory.name) / ('different.py' if changed else 'owned.py')
+            return original_resolve(path, *args, **kwargs)
+
+        def legacy():
+            nonlocal changed
+            changed = True
+            return iter(())
+
+        with patch.object(Path, 'resolve', resolve), patch.object(self.w.ownership, 'legacy_runs', side_effect=legacy):
+            with self.assertRaisesRegex(ValueError, '확인 중 파일 경로나 실제 파일'):
+                self.w.ownership.check(self.scope(files=[str(entry)], messageIds=[self.message['id']]))
+
+    def test_check_revalidates_active_delivery_before_returning_permission(self):
+        self.w.ownership.claim(self.scope(files=['owned.py']))
+        original = self.w.ownership.active_message
+        count = 0
+
+        def active(*args):
+            nonlocal count
+            count += 1
+            if count == 2:
+                raise ValueError('중단된 담당 작업')
+            return original(*args)
+
+        with patch.object(self.w.ownership, 'active_message', side_effect=active):
+            with self.assertRaisesRegex(ValueError, '중단된 담당 작업'):
+                self.w.ownership.check(self.scope(files=['owned.py'], messageIds=[self.message['id']]))
+        self.assertEqual(count, 2)
+        self.assertFalse(self.db.in_transaction)
 
     def test_preapproval_checks_require_current_delivery_and_current_message_ownership(self):
         self.w.ownership.claim(self.scope(files=["owned.py"]))

@@ -1,12 +1,15 @@
 (() => {
   window.WorkspaceOfficeEditor=({id})=>{
     const node=(tag,text)=>{const element=document.createElement(tag);if(text!==undefined)element.textContent=text;return element;};
-    const root=node('section'),help=node('p','본문·각주·미주·머리말·꼬리말·댓글의 기존 텍스트를 수정합니다. 노트/댓글 ID는 내부 연결 번호이며 댓글 작성자·시각은 유지합니다. 머리말/꼬리말 수정은 같은 파트를 공유·상속한 구역에도 반영되며, 표시한 구역은 명시적 연결만 포함합니다. 글자 서식과 문단 구조를 유지한 사본으로 저장합니다. 줄바꿈·탭을 지원하며 항목/문단 추가·서식 변경은 지원하지 않습니다.'),tools=node('div'),rows=node('div'),status=node('p','문서 편집을 불러오는 중…'),error=node('p');
+    const root=node('section'),help=node('p','본문·각주·미주·머리말·꼬리말·댓글의 기존 텍스트를 수정합니다. 노트/댓글 ID는 내부 연결 번호이며 댓글 작성자·시각은 유지합니다. 머리말/꼬리말 수정은 같은 파트를 공유·상속한 구역에도 반영되며, 표시한 구역은 명시적 연결만 포함합니다. 줄바꿈·탭과 직접 지정한 굵기·기울임·글자 크기·밑줄·글자 색·글꼴·문단 정렬을 편집해 사본으로 저장합니다. 항목/문단 추가와 다른 서식 변경은 지원하지 않습니다.'),tools=node('div'),rows=node('div'),status=node('p','문서 편집을 불러오는 중…'),error=node('p');
     root.className='document-editor';tools.className='detail-actions';help.className=status.className='field-help';status.setAttribute('role','status');error.className='form-error';error.setAttribute('role','alert');
     let revision=null,page=null,pending=false,closed=false,savedKey=null,draftRevision=0,storedDraft=null,saveAttempt=null,draftReady=false,reviewState=null,autosave=null,autoReady=false,autoStamp=null;
     const edits=new Map(),inputs=[];
     const key=()=>JSON.stringify([...edits.values()].sort((first,last)=>first.index-last.index));
     const dirty=()=>edits.size>0&&key()!==savedKey;
+    const underlineOptions=[['none','없음'],['single','한 줄'],['words','단어만'],['double','두 줄'],['thick','굵은 줄'],['dotted','점선'],['dottedHeavy','굵은 점선'],['dash','파선'],['dashedHeavy','굵은 파선'],['dashLong','긴 파선'],['dashLongHeavy','굵은 긴 파선'],['dotDash','일점 쇄선'],['dashDotHeavy','굵은 일점 쇄선'],['dotDotDash','이점 쇄선'],['dashDotDotHeavy','굵은 이점 쇄선'],['wave','물결'],['wavyHeavy','굵은 물결'],['wavyDouble','두 줄 물결']];
+    const alignmentOptions=[['left','왼쪽'],['start','시작 방향 (Office 2010+)'],['center','가운데'],['right','오른쪽'],['end','끝 방향 (Office 2010+)'],['both','양쪽'],['distribute','균등 배분'],['numTab','목록 탭'],['mediumKashida','중간 카시다'],['highKashida','긴 카시다'],['lowKashida','짧은 카시다'],['thaiDistribute','태국어 배분']];
+    const styleSummary=edit=>['bold','italic','fontSize','underline','color','fontFamily','alignment'].filter(name=>Object.hasOwn(edit||{},name)).map(name=>({bold:'굵기',italic:'기울임',fontSize:'글자 크기',underline:'밑줄',color:'글자 색',fontFamily:'글꼴',alignment:'문단 정렬'}[name])+': '+(edit[name]===null?'상속':name==='alignment'?alignmentOptions.find(([value])=>value===edit[name])?.[1]??edit[name]:name==='fontFamily'?edit[name]:name==='fontSize'?edit[name]+'pt':name==='color'?edit[name]==='auto'?'자동':'#'+edit[name]:name==='underline'?underlineOptions.find(([value])=>value===edit[name])?.[1]??edit[name]:edit[name]?'켬':'끔')).join(' · ')||'서식 원본 유지';
     const button=(text,action)=>{const element=node('button',text);element.type='button';element.className='secondary-button';element.onclick=action;return element;};
     const previous=button('이전 50구간',()=>load(Math.max(0,page.offset-50))),next=button('다음 50구간',()=>load(page.nextOffset)),refresh=button('원본 다시 확인',()=>{if(pending||dirty()&&!confirm('현재 편집을 버리고 원본을 다시 확인할까요?'))return;load(0,true);}),save=button('DOCX 편집 사본 저장',download);
     const keep=button('초안 보관',keepDraft),restore=button('보관 초안 불러오기',restoreDraft),autoRetry=button('자동 보관 재시도',()=>autosave?.retry()),draftStatus=node('p','본문 편집은 잠시 입력을 멈추면 자동 보관합니다. DOCX 사본 저장은 별도입니다.');draftStatus.className='field-help';draftStatus.setAttribute('role','status');
@@ -16,14 +19,67 @@
     tools.append(previous,next,refresh,save,keep,restore,autoRetry,proposals,history);root.append(help,tools,status,error,draftStatus,proposalPanel,historyPanel,rows);
     function stamp(data){return JSON.stringify([data.revision??data.baseRevision,data.edits,data.offset,data.unsaved]);}
     function trackStored(data){autoStamp=stamp(data);autoReady=true;autosave?.reset();}
-    function sync(){const locked=pending||!!autosave?.busy;root.setAttribute('aria-busy',String(locked));previous.disabled=locked||!page||!page.offset;next.disabled=locked||!page||page.nextOffset===null;refresh.disabled=locked;save.disabled=locked||!edits.size;keep.disabled=locked||!revision||!draftReady;restore.disabled=proposals.disabled=history.disabled=locked||!revision;autoRetry.hidden=!autosave?.failed;autoRetry.disabled=locked||!revision||!draftReady;for(const input of inputs)input.disabled=pending;for(const panel of [proposalPanel,historyPanel])for(const control of panel.querySelectorAll('button,input,select'))control.disabled=locked||control.dataset.locked==='true';historyMore.disabled=locked||!historyCursor;if(!pending)autosave?.kick();}
+    function sync(){const locked=pending||!!autosave?.busy;root.setAttribute('aria-busy',String(locked));previous.disabled=locked||!page||!page.offset;next.disabled=locked||!page||page.nextOffset===null;refresh.disabled=locked;save.disabled=locked||!edits.size;keep.disabled=locked||!revision||!draftReady;restore.disabled=proposals.disabled=history.disabled=locked||!revision;autoRetry.hidden=!autosave?.failed;autoRetry.disabled=locked||!revision||!draftReady;for(const input of inputs)input.disabled=pending||input.dataset.locked==='true';for(const panel of [proposalPanel,historyPanel])for(const control of panel.querySelectorAll('button,input,select'))control.disabled=locked||control.dataset.locked==='true';historyMore.disabled=locked||!historyCursor;if(!pending)autosave?.kick();}
     function render(){
       rows.replaceChildren();inputs.length=0;
       for(const field of page.fields){
         const kind=field.part==='footnotes'?'각주 ID '+field.noteId:field.part==='endnotes'?'미주 ID '+field.noteId:field.part==='comments'?'댓글 ID '+field.commentId:field.part==='headers'||field.part==='footers'?(field.sectionLabel||(field.part==='headers'?'머리말':'꼬리말'))+(field.referenceCount>1?' · 공유 '+field.referenceCount+'개 연결':''):'본문';
         const label=node('label',kind+' · 구간 '+(field.index+1)+(field.noteType&&field.noteType!=='normal'?' · 구분선/안내':'')+(field.editable?'':' · 읽기 전용')),input=node('textarea');input.rows=2;input.maxLength=10000;input.readOnly=!field.editable;input.value=edits.get(field.index)?.text??field.text;
-        input.oninput=()=>{if(input.value===field.text)edits.delete(field.index);else edits.set(field.index,{index:field.index,original:field.text,text:input.value});error.textContent='';autosave?.request();sync();};
+        const update=change=>{const edit={index:field.index,original:field.text,text:input.value,...edits.get(field.index),...change};if(edit.text===field.text&&!['bold','italic','fontSize','underline','color','fontFamily','alignment'].some(name=>Object.hasOwn(edit,name)))edits.delete(field.index);else edits.set(field.index,edit);error.textContent='';autosave?.request();sync();};
+        input.oninput=()=>update({text:input.value});
         label.append(input);rows.append(label);inputs.push(input);
+        if(field.styleEditable){
+          const controls=node('div');controls.className='detail-actions';
+          for(const [name,title]of [['bold','굵기'],['italic','기울임']]){
+            const wrapper=node('label',title),select=node('select');
+            for(const [value,text]of [['original','원본 유지'],['true','켬'],['false','끔'],['inherit','상속']]){const option=node('option',text);option.value=value;select.append(option);}
+            const edit=edits.get(field.index);select.value=Object.hasOwn(edit||{},name)?edit[name]===null?'inherit':String(edit[name]):'original';
+            select.onchange=()=>{if(select.value==='original'){const current=edits.get(field.index);if(current)delete current[name];update({});}else update({[name]:select.value==='inherit'?null:select.value==='true'});};
+            wrapper.append(select,node('span',' · 원본 '+(field.style[name]===null?'상속':field.style[name]?'켬':'끔')));controls.append(wrapper);inputs.push(select);
+          }
+          const sizeLabel=node('label','글자 크기'),mode=node('select'),size=node('input');size.type='number';size.min='1';size.max='400';size.step='0.5';size.setAttribute('aria-label','글자 크기(pt), 1~400, 0.5 단위');
+          for(const [value,text]of [['original','원본 유지'],['custom','직접 지정'],['inherit','상속']]){const option=node('option',text);option.value=value;mode.append(option);}
+          const sizeEdit=edits.get(field.index);mode.value=Object.hasOwn(sizeEdit||{},'fontSize')?sizeEdit.fontSize===null?'inherit':'custom':'original';size.value=String(sizeEdit?.fontSize??field.style.fontSize??12);
+          const lockSize=()=>{size.dataset.locked=String(mode.value!=='custom');size.disabled=pending||mode.value!=='custom';};
+          mode.onchange=()=>{if(mode.value==='original'){const current=edits.get(field.index);if(current)delete current.fontSize;update({});}else if(mode.value==='inherit')update({fontSize:null});else{size.value=String(edits.get(field.index)?.fontSize??(field.style.fontSize>=1&&field.style.fontSize<=400?field.style.fontSize:12));update({fontSize:Number(size.value)});}lockSize();};
+          size.onchange=()=>{const value=Number(size.value);if(!Number.isFinite(value)||value<1||value>400||!Number.isInteger(value*2)){size.value=String(edits.get(field.index)?.fontSize??12);error.textContent='글자 크기는 1~400pt의 0.5pt 단위로 입력해주세요.';return;}update({fontSize:value});};
+          sizeLabel.append(mode,size,node('span','pt · 원본 '+(field.style.fontSize==null?'상속':field.style.fontSize+'pt')));controls.append(sizeLabel);inputs.push(mode,size);lockSize();
+          const underlineLabel=node('label','밑줄'),underline=node('select');
+          for(const [value,text]of [['original','원본 유지'],['inherit','상속'],...underlineOptions]){const option=node('option',text);option.value=value;underline.append(option);}
+          const underlineEdit=edits.get(field.index);underline.value=Object.hasOwn(underlineEdit||{},'underline')?underlineEdit.underline===null?'inherit':underlineEdit.underline:'original';
+          underline.onchange=()=>{if(underline.value==='original'){const current=edits.get(field.index);if(current)delete current.underline;update({});}else update({underline:underline.value==='inherit'?null:underline.value});};
+          underlineLabel.append(underline,node('span',' · 원본 '+(field.style.underline==null?'상속':underlineOptions.find(([value])=>value===field.style.underline)?.[1]??field.style.underline)));controls.append(underlineLabel);inputs.push(underline);
+          const colorLabel=node('label','글자 색'),colorMode=node('select'),color=node('input');color.type='color';color.setAttribute('aria-label','직접 지정할 글자 색');
+          for(const [value,text]of [['original','원본 유지'],['custom','직접 지정'],['auto','자동 색'],['inherit','상속']]){const option=node('option',text);option.value=value;colorMode.append(option);}
+          const colorEdit=edits.get(field.index);colorMode.value=Object.hasOwn(colorEdit||{},'color')?colorEdit.color===null?'inherit':colorEdit.color==='auto'?'auto':'custom':'original';
+          const currentColor=()=>edits.get(field.index)?.color??field.style.color;color.value='#'+(/^[0-9a-f]{6}$/i.test(currentColor()||'')?currentColor():'000000');
+          const lockColor=()=>{color.dataset.locked=String(colorMode.value!=='custom');color.disabled=pending||colorMode.value!=='custom';};
+          colorMode.onchange=()=>{if(colorMode.value==='original'){const current=edits.get(field.index);if(current)delete current.color;update({});}else update({color:colorMode.value==='inherit'?null:colorMode.value==='auto'?'auto':color.value.slice(1).toUpperCase()});lockColor();};
+          color.oninput=()=>{if(colorMode.value==='custom'&&/^#[0-9a-f]{6}$/i.test(color.value))update({color:color.value.slice(1).toUpperCase()});};
+          const theme=Object.entries(field.style.colorTheme||{}).map(([name,value])=>name+'='+value).join(', ');
+          colorLabel.append(colorMode,color,node('span',' · 원본 '+(theme?'테마 '+theme+(field.style.color?' · 대체 '+field.style.color:''):field.style.color==null?'상속':field.style.color==='auto'?'자동':'#'+field.style.color)));controls.append(colorLabel);inputs.push(colorMode,color);lockColor();
+          const fontLabel=node('label','글꼴'),fontMode=node('select'),font=node('input');font.type='text';font.maxLength=128;font.setAttribute('aria-label','네 문자권에 동일하게 적용할 글꼴 이름');
+          for(const [value,text]of [['original','원본 유지'],['custom','직접 지정'],['inherit','상속']]){const option=node('option',text);option.value=value;fontMode.append(option);}
+          const fontEdit=edits.get(field.index);fontMode.value=Object.hasOwn(fontEdit||{},'fontFamily')?fontEdit.fontFamily===null?'inherit':'custom':'original';
+          font.value=fontEdit?.fontFamily??field.style.fontFamily??field.style.fonts?.ascii??field.style.fonts?.eastAsia??'Arial';
+          const lockFont=()=>{font.dataset.locked=String(fontMode.value!=='custom');font.disabled=pending||fontMode.value!=='custom';};
+          const validFont=value=>value.length>=1&&Array.from(value).length<=128&&value===value.trim()&&!/[\u0000-\u001f\u007f-\u009f\ud800-\udfff\ufffe\uffff]/u.test(value);
+          const applyFont=()=>{if(!validFont(font.value)){font.value=edits.get(field.index)?.fontFamily??field.style.fontFamily??'Arial';error.textContent='글꼴 이름은 양끝 공백·제어 문자 없는 1~128자로 입력해주세요.';return false;}update({fontFamily:font.value});return true;};
+          fontMode.onchange=()=>{if(fontMode.value==='original'){const current=edits.get(field.index);if(current)delete current.fontFamily;update({});}else if(fontMode.value==='inherit')update({fontFamily:null});else applyFont();lockFont();};font.onchange=applyFont;font.onkeydown=event=>{if(event.key==='Enter'){event.preventDefault();applyFont();}};
+          const fontDetails=Object.entries(field.style.fonts||{}).map(([name,value])=>name+'='+value).join(', ');
+          fontLabel.append(fontMode,font,node('span',' · 원본 '+(fontDetails||'상속')));controls.append(fontLabel);inputs.push(fontMode,font);lockFont();
+          rows.append(node('p','글꼴 직접 지정은 네 문자권에 같은 이름을 적용하고 글꼴 테마 연결을 제거합니다. 설치 여부와 글리프 지원은 확인하지 않습니다. 입력 후 다른 곳으로 이동하거나 Enter를 눌러 적용하세요.'));
+          rows.append(node('p','글자 색의 직접 지정/자동 색은 기존 색 테마 속성을 제거합니다. 원본 유지는 테마를 보존하고 상속은 직접 색 요소를 제거합니다.'));
+          rows.append(controls,node('p','직접 지정한 문자 서식만 바꿉니다. 크기는 입력 후 다른 곳으로 이동하거나 Enter를 눌러 적용합니다. 스타일·테마의 실제 표시와 복합 문자용 서식은 계산하지 않습니다.'+(field.runTextCount>1?' 같은 run의 '+field.runTextCount+'개 텍스트 구간에 함께 적용됩니다. 서로 다른 서식 요청은 저장할 수 없습니다.':'')));
+          size.onkeydown=event=>{if(event.key==='Enter'){event.preventDefault();size.onchange();}};
+        }
+        if(field.paragraphStyleEditable){
+          const wrapper=node('label','문단 정렬'),alignment=node('select');
+          for(const [value,text]of [['original','원본 유지'],['inherit','상속'],...alignmentOptions]){const option=node('option',text);option.value=value;alignment.append(option);}
+          const edit=edits.get(field.index);alignment.value=Object.hasOwn(edit||{},'alignment')?edit.alignment===null?'inherit':edit.alignment:'original';
+          alignment.onchange=()=>{if(alignment.value==='original'){const current=edits.get(field.index);if(current)delete current.alignment;update({});}else update({alignment:alignment.value==='inherit'?null:alignment.value});};
+          wrapper.append(alignment,node('span',' · 원본 '+(field.paragraphStyle.alignment===null?'상속':alignmentOptions.find(([value])=>value===field.paragraphStyle.alignment)?.[1]??field.paragraphStyle.alignment)));rows.append(wrapper,node('p','구간 '+(field.paragraphFirstIndex+1)+'부터 같은 문단의 '+field.paragraphTextCount+'개 텍스트 구간에 함께 적용합니다. 서로 다른 정렬 요청은 저장할 수 없습니다.'));inputs.push(alignment);
+        }
         if(field.truncated)rows.append(node('p','긴 구간은 앞 10,000자만 표시하며 수정할 수 없습니다.'));
       }
       if(!page.fields.length)rows.append(node('p','이 본문에는 표시할 텍스트 구간이 없습니다.'));
@@ -80,6 +136,7 @@
       historyPreview.append(node('h4',(stored.baseRevision===revision?'현재 원본':'이전 원본')+' 보관 내용 · 읽기 전용'));
       for(const edit of stored.edits.slice(historyOffset,historyOffset+50)){
         const group=node('fieldset');group.append(node('legend','문서 구간 '+(edit.index+1)));
+        group.append(node('p',styleSummary(edit)));
         for(const [title,text]of [['당시 원문',edit.original],['보관한 편집',edit.text]]){const label=node('label',title),value=node('textarea');value.rows=3;value.readOnly=true;value.value=text;label.append(value);group.append(label);}
         if(stored.baseRevision!==revision)group.append(button('현재 원본으로 옮기기',()=>prepareMerge(stored,edit)));historyPreview.append(group);
       }
@@ -107,7 +164,7 @@
         const source=await window.room.request('workspace.officeEdit.draft.get',{id,revision:state.sourceRevision});if(closed||!root.isConnected)return;
         const sourceEdit=source.draft?.edits.find(edit=>edit.index===state.sourceEdit.index);
         if(!source.draft||source.draft.discarded||source.draft.draftRevision!==state.sourceDraftRevision||!sourceEdit||sourceEdit.original!==state.sourceEdit.original||sourceEdit.text!==state.sourceEdit.text)throw new Error('이전 초안이 변경되거나 삭제됐습니다. 목록을 다시 확인해주세요.');
-        const merged=new Map([...edits].map(([index,edit])=>[index,{...edit}]));merged.set(state.target.index,{...state.target,text:state.sourceEdit.text});
+        const merged=new Map([...edits].map(([index,edit])=>[index,{...edit}]));merged.set(state.target.index,{...edits.get(state.target.index),...state.target,text:state.sourceEdit.text});
         const changes=[...merged.values()].sort((first,last)=>first.index-last.index);
         await window.room.request('workspace.officeEdit.review',{id,revision,edits:changes});if(closed||!root.isConnected)return;
         const data={id,revision,expectedRevision:draftRevision,edits:changes,offset:page.offset,unsaved:true},signature=JSON.stringify(data);
@@ -158,6 +215,7 @@
       for(let index=state.offset;index<Math.min(state.offset+50,item.edits.length);index++){
         const edit=item.edits[index],field=node('fieldset'),legend=node('legend','문서 구간 '+(edit.index+1)),choice=node('input'),label=node('label','이 구간 반영');choice.type='checkbox';choice.checked=state.selected.has(index);choice.dataset.locked=String(!!state.applied);choice.onchange=()=>{if(choice.checked)state.selected.add(index);else state.selected.delete(index);};label.prepend(choice);field.append(legend,label);
         for(const [title,text]of [['원문',edit.original],['현재 편집',edits.get(edit.index)?.text??edit.original],['모델 제안',edit.text]]){const wrapper=node('label',title),value=node('textarea');value.rows=3;value.readOnly=true;value.value=text;wrapper.append(value);field.append(wrapper);}
+        field.append(node('p','현재 편집: '+styleSummary(edits.get(edit.index))),node('p','모델 제안: '+styleSummary(edit)),node('p','제안을 반영하면 해당 구간의 현재 편집과 서식 요청을 제안 내용으로 교체합니다. 같은 run의 다른 구간도 영향을 받을 수 있습니다.'));
         proposalReview.append(field);
       }
       const actions=node('div');actions.className='detail-actions';
@@ -208,9 +266,13 @@
       try{
         const result=await window.room.request('workspace.officeEdit.draft.get',{id,revision});if(closed||!root.isConnected)return;
         if(!result.draft||result.draft.discarded){draftReady=true;draftRevision=result.draft?.draftRevision||0;autoReady=false;autosave?.reset();draftStatus.textContent='이 원본 버전에는 보관 초안이 없습니다. 현재 편집은 유지합니다. 초안 보관을 누르면 자동 보관을 시작합니다.';return;}
-        const stored=result.draft,verified=await window.room.request('workspace.officeEdit.read',{id,revision,offset:stored.offset});if(closed||!root.isConnected)return;
+        const stored=result.draft;
+        if(stored.edits.length)await window.room.request('workspace.officeEdit.review',{id,revision,edits:stored.edits});if(closed||!root.isConnected)return;
+        const verified=await window.room.request('workspace.officeEdit.read',{id,revision,offset:stored.offset});if(closed||!root.isConnected)return;
         if(verified.revision!==revision)throw new Error('보관 초안의 원본 버전을 확인하지 못했습니다.');
         for(const field of verified.fields){const edit=stored.edits.find(item=>item.index===field.index);if(edit&&(!field.editable||edit.original!==field.text))throw new Error('보관 초안의 원문/편집 가능 상태가 다릅니다. 현재 입력은 유지합니다.');}
+        const current=await window.room.request('workspace.officeEdit.draft.get',{id,revision});if(closed||!root.isConnected)return;
+        if(!current.draft||current.draft.discarded||current.draft.draftRevision!==stored.draftRevision)throw new Error('확인 중 보관 초안이 변경됐습니다. 현재 입력은 유지합니다. 다시 불러와주세요.');
         edits.clear();for(const item of stored.edits)edits.set(item.index,{...item});draftReady=true;draftRevision=stored.draftRevision;storedDraft=stored;saveAttempt=null;page=verified;savedKey=stored.unsaved?null:key();trackStored(stored);render();
         draftStatus.textContent='보관 초안을 불러왔습니다. 사본 저장 시 모든 변경 구간의 원문과 원본 버전을 다시 확인합니다.';
       }catch(reason){if(!closed){error.textContent=reason.message;draftStatus.textContent='초안을 불러오지 못했습니다. 현재 편집과 기존 초안은 유지합니다.';}}

@@ -87,7 +87,7 @@ test('common scalar type constrains partial anyOf and oneOf branches without cha
   const exclusive=form({type:'integer',oneOf:[{minimum:0},{maximum:2}]});
   for(const value of [-1,3])assert.deepEqual(elicitationContent(exclusive,{value}),{value});
   for(const value of [0,1,2])assert.throws(()=>elicitationContent(exclusive,{value}));
-  assert.throws(()=>form({anyOf:[{type:'integer'},{minimum:0}]}));
+  const untyped=form({anyOf:[{type:'integer'},{minimum:0}]});assert.deepEqual(elicitationContent(untyped,{value:'text'}),{value:'text'});assert.deepEqual(elicitationContent(untyped,{value:-1}),{value:-1});assert.throws(()=>elicitationContent(untyped,{value:-1.5}));
 });
 
 test('object common inputs support partial branches without merging or dropping other fields',()=>{

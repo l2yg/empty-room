@@ -110,15 +110,22 @@ class WorkspaceOwnership:
                 raise ValueError("진행 중인 담당 작업을 확인해주세요.")
             for identity in dict.fromkeys(active_ids):
                 self.active_message(conversation, agent, identity)
-        files = []
-        for value in values:
+        resolved_root = str(Path(root).resolve())
+
+        def relative(value):
             target = Path(value)
             if target.is_absolute():
                 try:
                     value = target.resolve().relative_to(Path(root).resolve()).as_posix()
                 except ValueError as error:
                     raise ValueError("프로젝트 밖 파일 변경을 감지했습니다.") from error
-            files.append((value, canonical_file(root, value)))
+            return value
+
+        files = []
+        for requested in values:
+            value = relative(requested)
+            files.append((requested, value, canonical_file(root, value)))
+        states = {canonical: (self.physical_path(root, canonical), file_identity(root, canonical)) for _, _, canonical in files}
         all_owners = self.workspace.all("file_owner")
         owners = {item["path"].casefold(): item for item in all_owners if item["project"] == project}
         owner_ids = {}
@@ -134,7 +141,7 @@ class WorkspaceOwnership:
                     identity = file_identity(run["projectRoot"], value)
                     if identity is not None:
                         legacy_ids.add(identity)
-        for value, canonical in files:
+        for _, value, canonical in files:
             if canonical_file(root, value) != canonical:
                 raise ValueError("확인 중 파일 경로의 연결 대상이 바뀌었습니다. 다시 확인해주세요.")
             owner = owners.get(canonical.casefold())
@@ -149,6 +156,15 @@ class WorkspaceOwnership:
                 raise ValueError("기존 CLI 실행이 같은 실제 파일을 소유하고 있습니다: " + canonical)
             if identity is not None and owner_ids.get(identity, set()) - {(project, conversation["id"], agent["id"])}:
                 raise ValueError("다른 실행이 같은 실제 파일의 별칭을 소유하고 있습니다: " + canonical)
+        current_conversation, current_agent, current_root, current_project = self.scope(params)
+        if str(Path(root).resolve()) != resolved_root or str(Path(current_root).resolve()) != resolved_root or current_project != project:
+            raise ValueError("파일 소유권 확인 중 프로젝트 경로가 변경됐습니다. 다시 확인해주세요.")
+        if active_ids is not None:
+            for identity in dict.fromkeys(active_ids):
+                self.active_message(current_conversation, current_agent, identity)
+        for requested, value, canonical in files:
+            if relative(requested) != value or canonical_file(root, value) != canonical or (self.physical_path(root, canonical), file_identity(root, canonical)) != states[canonical]:
+                raise ValueError("파일 소유권 확인 중 파일 경로나 실제 파일이 변경됐습니다. 다시 확인해주세요.")
         return {"allowed": True}
 
     def claim(self, params):

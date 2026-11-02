@@ -9,6 +9,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from apps.domains.workspace_office_drafts import WorkspaceOfficeDrafts
+from apps.domains.workspace_office_styles import UNDERLINES, ALIGNMENTS
 
 
 class OfficeDraftsTests(unittest.TestCase):
@@ -21,6 +22,64 @@ class OfficeDraftsTests(unittest.TestCase):
 
     def tearDown(self):
         self.db.close()
+
+    def test_optional_direct_styles_round_trip_and_reject_non_boolean_values(self):
+        edit = {**self.params['edits'][0], 'bold': False, 'italic': None}
+        self.drafts.save({**self.params, 'edits': [edit]})
+        self.assertEqual(self.drafts.read(self.params)['draft']['edits'], [edit])
+        for value in (0, 1, 'true', [], {}):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.drafts.validate([{**edit, 'bold': value}], 0, True)
+
+    def test_font_size_draft_values_preserve_half_points_and_inheritance(self):
+        for value in (1, 12.5, 400, None):
+            edit = {**self.params['edits'][0], 'fontSize': value}
+            self.drafts.validate([edit], 0, True)
+        edit = {**self.params['edits'][0], 'fontSize': 12.5}
+        self.drafts.save({**self.params, 'edits': [edit]})
+        self.assertEqual(self.drafts.read(self.params)['draft']['edits'], [edit])
+        for value in (True, False, 0, 400.5, 12.25, '12', float('nan'), float('inf')):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.drafts.validate([{**edit, 'fontSize': value}], 0, True)
+
+    def test_underline_drafts_keep_none_distinct_from_inheritance(self):
+        for kind in (*UNDERLINES, None):
+            self.drafts.validate([{**self.params['edits'][0], 'underline': kind}], 0, True)
+        edit = {**self.params['edits'][0], 'underline': 'none'}
+        self.drafts.save({**self.params, 'edits': [edit]})
+        self.assertEqual(self.drafts.read(self.params)['draft']['edits'], [edit])
+        for value in (True, 0, '', 'unknown', [], {}):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.drafts.validate([{**edit, 'underline': value}], 0, True)
+
+    def test_color_drafts_preserve_rgb_auto_and_inheritance_contract(self):
+        for color in ('000000', 'FFFFFF', 'aAbBcC', 'auto', None):
+            self.drafts.validate([{**self.params['edits'][0], 'color': color}], 0, True)
+        edit = {**self.params['edits'][0], 'color': 'aAbBcC'}
+        self.drafts.save({**self.params, 'edits': [edit]})
+        self.assertEqual(self.drafts.read(self.params)['draft']['edits'], [edit])
+        for color in (True, 0, '', '#AABBCC', 'ABC', 'AABBCCDD', 'zzzzzz', [], {}):
+            with self.subTest(color=color), self.assertRaises(ValueError):
+                self.drafts.validate([{**edit, 'color': color}], 0, True)
+
+    def test_font_family_drafts_validate_names_and_preserve_unicode(self):
+        edit = {**self.params['edits'][0], 'fontFamily': '한글 글꼴 & Name'}
+        self.drafts.save({**self.params, 'edits': [edit]})
+        self.assertEqual(self.drafts.read(self.params)['draft']['edits'], [edit])
+        self.drafts.validate([{**edit, 'fontFamily': None}], 0, True)
+        for name in ('', ' leading', 'trailing ', 'x' * 129, 'bad\tname', '\ud800', True, 1, []):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                self.drafts.validate([{**edit, 'fontFamily': name}], 0, True)
+
+    def test_paragraph_alignment_drafts_validate_and_preserve_inheritance(self):
+        edit = {**self.params['edits'][0], 'alignment': None}
+        self.drafts.save({**self.params, 'edits': [edit]})
+        self.assertEqual(self.drafts.read(self.params)['draft']['edits'], [edit])
+        for value in ALIGNMENTS:
+            self.drafts.validate([{**edit, 'alignment': value}], 0, True)
+        for value in ('', 'unknown', True, 0, [], {}):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.drafts.validate([{**edit, 'alignment': value}], 0, True)
 
     def test_restore_uses_attachment_and_source_revision_after_a_new_instance(self):
         self.assertEqual(self.drafts.save(self.params), {'draftRevision': 1})

@@ -94,6 +94,25 @@ class OfficeProposalsTests(unittest.TestCase):
             self.proposals.get({**scope, 'attachmentId': 'another'})
         self.assertEqual(self.proposals.resolve({**scope, 'approved': False}), {'status': 'rejected'})
 
+    def test_style_only_proposal_requires_exact_false_null_and_omitted_properties(self):
+        edit = {**self.params['edits'][0], 'text': '원문', 'bold': False, 'italic': None, 'fontSize': 12.5, 'underline': 'none', 'color': '123ABC', 'fontFamily': '글꼴', 'alignment': 'center'}
+        result = asyncio.run(self.proposals.create({**self.params, 'edits': [edit]}))
+        scope = {'attachmentId': 'attachment', 'revision': 'a' * 64, 'proposalId': result['id']}
+        drafts = WorkspaceOfficeDrafts(self.w)
+        variants = [{key: value for key, value in edit.items() if key != 'bold'}, {**edit, 'bold': None}, {key: value for key, value in edit.items() if key != 'italic'}, {**edit, 'italic': False}, {key: value for key, value in edit.items() if key != 'fontSize'}, {**edit, 'fontSize': None}]
+        variants.extend([{key: value for key, value in edit.items() if key != 'underline'}, {**edit, 'underline': None}])
+        variants.extend([{key: value for key, value in edit.items() if key != 'color'}, {**edit, 'color': None}, {**edit, 'color': 'auto'}])
+        variants.extend([{key: value for key, value in edit.items() if key != 'fontFamily'}, {**edit, 'fontFamily': None}])
+        variants.extend([{key: value for key, value in edit.items() if key != 'alignment'}, {**edit, 'alignment': None}])
+        for version, changed in enumerate(variants, 1):
+            drafts.save({**scope, 'expectedRevision': version - 1, 'requestId': format(version, '032x'), 'edits': [changed], 'offset': 0, 'unsaved': True})
+            with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, '보관되지'):
+                self.proposals.resolve({**scope, 'approved': True, 'expectedRevision': version})
+            self.assertEqual(self.proposals.get(scope)['status'], 'pending')
+        drafts.save({**scope, 'expectedRevision': len(variants), 'requestId': 'f' * 32, 'edits': [edit], 'offset': 0, 'unsaved': True})
+        self.assertEqual(self.proposals.resolve({**scope, 'approved': True, 'expectedRevision': len(variants) + 1}), {'status': 'accepted'})
+        self.assertEqual(drafts.read(scope)['draft']['edits'], [edit])
+
     def test_partial_accept_requires_only_selected_edits_and_replay_preserves_the_selection(self):
         first = self.params['edits'][0]
         second = {'index': 1, 'original': '다음 원문', 'text': '다음 변경'}

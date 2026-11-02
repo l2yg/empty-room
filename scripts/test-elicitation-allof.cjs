@@ -27,7 +27,8 @@ test('root allOf preserves the original object and optional fields stay omitted'
 });
 
 test('unsupported intersection siblings partial schemas and excessive branches fail closed',()=>{
-  for(const value of [{allOf:[]},{allOf:{}},{allOf:[null]},{allOf:[{minimum:1}]},{allOf:[{type:'string'}],type:'string',unsupported:true},{allOf:Array.from({length:11},()=>({type:'string'}))}])assert.throws(()=>form(value));
+  for(const value of [{allOf:[]},{allOf:{}},{allOf:[null]},{allOf:[{type:'string'}],type:'string',unsupported:true},{allOf:Array.from({length:11},()=>({type:'string'}))}])assert.throws(()=>form(value));
+  const untyped=form({allOf:[{minimum:1}]});assert.deepEqual(elicitationContent(untyped,{value:'text'}),{value:'text'});assert.throws(()=>elicitationContent(untyped,{value:0}));
   assert.throws(()=>form({allOf:[{type:'string'}]},{},'form'));
   assert.throws(()=>form({allOf:[{$ref:'#/$defs/cycle'}]},{$defs:{cycle:{$ref:'#/$defs/cycle'}}}));
 });

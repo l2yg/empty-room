@@ -31,7 +31,8 @@ test('optional omissions stay omitted and unsupported exclusions fail closed',()
   const schema=form({type:'boolean',not:{type:'boolean',const:true}},{required:[]});
   assert.deepEqual(elicitationContent(schema,{}),{});
   assert.deepEqual(elicitationContent(schema,{value:false}),{value:false});
-  for(const value of [{type:'string',not:null},{type:'string',not:[]},{type:'string',not:{minimum:1}},{type:'string',not:{$ref:'#/$defs/cycle'}}])assert.throws(()=>form(value,{$defs:{cycle:{$ref:'#/$defs/cycle'}}}));
+  for(const value of [{type:'string',not:null},{type:'string',not:[]},{type:'string',not:{$ref:'#/$defs/cycle'}}])assert.throws(()=>form(value,{$defs:{cycle:{$ref:'#/$defs/cycle'}}}));
+  const irrelevant=form({type:'string',not:{minimum:1}});assert.throws(()=>elicitationContent(irrelevant,{value:'text'}));
   assert.throws(()=>form({type:'string',not:{type:'string'}},{},'form'));
 });
 

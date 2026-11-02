@@ -8,14 +8,16 @@ import unittest
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 from xml.etree import ElementTree as ET
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from apps.domains.workspace_office_edits import WorkspaceOfficeEdits
+from apps.domains.workspace_office_edits import WorkspaceOfficeEdits, run_style
 from apps.domains.workspace_office_text import W
 from apps.domains.workspace_office_text import WorkspaceOfficeText, header_footer_parts
 from apps.domains.workspace_office_drafts import WorkspaceOfficeDrafts
+from apps.domains.workspace_office_styles import UNDERLINES, FONT_SCRIPTS, FONT_THEMES, ALIGNMENTS
 
 
 class OfficeEditsTests(unittest.TestCase):
@@ -45,6 +47,260 @@ class OfficeEditsTests(unittest.TestCase):
 
     def export(self, revision, edits):
         return WorkspaceOfficeEdits.process('export', {'path': str(self.path), 'revision': revision, 'edits': edits})
+
+    def test_direct_style_changes_preserve_fonts_and_complex_script_properties(self):
+        self.make('<w:p><w:r><w:rPr><w:rFonts w:ascii="Fixture"/><w:b/><w:bCs/><w:iCs/></w:rPr><w:t>원문</w:t></w:r></w:p>')
+        page = self.read()
+        self.assertEqual(page['fields'][0]['style'], {'bold': True, 'italic': None, 'fontSize': None, 'underline': None, 'color': None, 'colorTheme': {}, 'fontFamily': None, 'fonts': {}})
+        before = self.path.read_bytes()
+        for changes in ({'bold': False, 'italic': True}, {'bold': None}, {}):
+            result = self.export(page['revision'], [{'index': 0, 'original': '원문', 'text': '원문', **changes}])
+            with zipfile.ZipFile(io.BytesIO(base64.b64decode(result['data']))) as archive:
+                props = ET.fromstring(archive.read('word/document.xml')).find('.//{' + W + '}rPr')
+                self.assertEqual(props.find('{' + W + '}rFonts').get('{' + W + '}ascii'), 'Fixture')
+                self.assertIsNotNone(props.find('{' + W + '}bCs'))
+                self.assertIsNotNone(props.find('{' + W + '}iCs'))
+                bold = props.find('{' + W + '}b')
+                if changes.get('bold', True) is None:
+                    self.assertIsNone(bold)
+                elif 'bold' in changes:
+                    self.assertEqual(bold.get('{' + W + '}val'), '0')
+                else:
+                    self.assertIsNotNone(bold)
+                italic = props.find('{' + W + '}i')
+                if 'italic' in changes:
+                    self.assertEqual(italic.get('{' + W + '}val'), '1')
+                else:
+                    self.assertIsNone(italic)
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_shared_run_style_conflicts_are_rejected_before_export(self):
+        self.make('<w:p><w:r><w:t>첫째</w:t><w:t>둘째</w:t></w:r></w:p>')
+        page = self.read()
+        self.assertEqual([field['runFirstIndex'] for field in page['fields']], [0, 0])
+        self.assertEqual([field['runTextCount'] for field in page['fields']], [2, 2])
+        edits = [{'index': field['index'], 'original': field['text'], 'text': field['text'], 'bold': True} for field in page['fields']]
+        self.export(page['revision'], edits)
+        edits[1]['bold'] = False
+        with self.assertRaisesRegex(ValueError, '같은 DOCX run'):
+            self.export(page['revision'], edits)
+
+    def test_shared_run_metadata_is_computed_once_per_run_and_per_request(self):
+        self.make('<w:p><w:r><w:rPr><w:b/></w:rPr>' + ''.join('<w:t>구간' + str(index) + '</w:t>' for index in range(120)) + '</w:r><w:r><w:rPr><w:b/><w:b/></w:rPr><w:t>보호</w:t><w:t>구간</w:t></w:r></w:p>')
+        with patch('apps.domains.workspace_office_edits.run_style', wraps=run_style) as styles:
+            first = self.read()
+            self.assertEqual(styles.call_count, 2)
+            self.assertTrue(all(field['runFirstIndex'] == 0 and field['runTextCount'] == 120 for field in first['fields']))
+            second = self.read(revision=first['revision'], offset=100)
+            self.assertEqual(styles.call_count, 4)
+            self.assertEqual([field['runFirstIndex'] for field in second['fields'][-2:]], [120, 120])
+            self.assertFalse(any(field['styleEditable'] for field in second['fields'][-2:]))
+        self.make('<w:p><w:r><w:rPr><w:i/></w:rPr><w:t>교체</w:t></w:r></w:p>')
+        self.assertEqual(self.read()['fields'][0]['style']['italic'], True)
+
+    def test_field_and_character_limits_reject_before_excess_run_metadata(self):
+        self.make('<w:p><w:r>' + '<w:t>x</w:t>' * 10000 + '</w:r><w:r><w:t>초과</w:t></w:r></w:p>')
+        with patch('apps.domains.workspace_office_edits.run_style', wraps=run_style) as styles:
+            with self.assertRaisesRegex(ValueError, '10,000구간'):
+                self.read()
+            self.assertEqual(styles.call_count, 1)
+        self.make('<w:p><w:r><w:t>' + 'x' * 2000000 + '</w:t></w:r><w:r><w:t>초과</w:t></w:r></w:p>')
+        with patch('apps.domains.workspace_office_edits.run_style', wraps=run_style) as styles:
+            with self.assertRaisesRegex(ValueError, '2,000,000자'):
+                self.read()
+            self.assertEqual(styles.call_count, 1)
+
+    def test_font_size_uses_half_points_and_preserves_complex_script_size(self):
+        self.make('<w:p><w:r><w:rPr><w:color w:val="123456"/><w:sz w:val="23"/><w:szCs w:val="30"/></w:rPr><w:t>원문</w:t></w:r></w:p>')
+        page = self.read()
+        self.assertEqual(page['fields'][0]['style']['fontSize'], 11.5)
+        edit = {'index': 0, 'original': '원문', 'text': '원문'}
+        for value in (1, 12.5, 400, None):
+            result = self.export(page['revision'], [{**edit, 'fontSize': value}])
+            with zipfile.ZipFile(io.BytesIO(base64.b64decode(result['data']))) as archive:
+                props = ET.fromstring(archive.read('word/document.xml')).find('.//{' + W + '}rPr')
+                self.assertEqual(props.find('{' + W + '}szCs').get('{' + W + '}val'), '30')
+                self.assertEqual(props.find('{' + W + '}color').get('{' + W + '}val'), '123456')
+                size = props.find('{' + W + '}sz')
+                if value is None:
+                    self.assertIsNone(size)
+                else:
+                    self.assertEqual(size.get('{' + W + '}val'), str(int(value * 2)))
+        for value in (True, False, 0, 400.5, 12.25, '12', float('nan'), float('inf')):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.export(page['revision'], [{**edit, 'fontSize': value}])
+
+    def test_unsupported_direct_style_remains_text_editable(self):
+        self.make('<w:p><w:r><w:rPr><w:b/><w:b/></w:rPr><w:t>원문</w:t></w:r></w:p>')
+        page = self.read()
+        self.assertTrue(page['fields'][0]['editable'])
+        self.assertFalse(page['fields'][0]['styleEditable'])
+        edit = {'index': 0, 'original': '원문', 'text': '변경'}
+        self.export(page['revision'], [edit])
+        with self.assertRaises(ValueError):
+            self.export(page['revision'], [{**edit, 'italic': True}])
+
+    def test_underline_kinds_keep_existing_color_and_theme_except_on_inheritance(self):
+        self.make('<w:p><w:r><w:rPr><w:sz w:val="24"/><w:u w:val="double" w:color="123456" w:themeColor="accent1" w:themeTint="80"/></w:rPr><w:t>원문</w:t></w:r></w:p>')
+        page = self.read()
+        self.assertEqual(page['fields'][0]['style']['underline'], 'double')
+        edit = {'index': 0, 'original': '원문', 'text': '변경\n새 줄'}
+        original = self.path.read_bytes()
+        for kind in (*UNDERLINES, None):
+            result = self.export(page['revision'], [{**edit, 'underline': kind}])
+            with zipfile.ZipFile(io.BytesIO(base64.b64decode(result['data']))) as archive:
+                root = ET.fromstring(archive.read('word/document.xml'))
+                underline = root.find('.//{' + W + '}u')
+                if kind is None:
+                    self.assertIsNone(underline)
+                else:
+                    self.assertEqual(underline.get('{' + W + '}val'), kind)
+                    self.assertEqual(underline.get('{' + W + '}color'), '123456')
+                    self.assertEqual(underline.get('{' + W + '}themeColor'), 'accent1')
+                    self.assertEqual(underline.get('{' + W + '}themeTint'), '80')
+                self.assertEqual(root.find('.//{' + W + '}sz').get('{' + W + '}val'), '24')
+                self.assertEqual(len(root.findall('.//{' + W + '}br')), 1)
+        self.assertEqual(self.path.read_bytes(), original)
+
+    def test_underline_defaults_conflicts_and_unknown_original_are_protected(self):
+        self.make('<w:p><w:r><w:rPr><w:u/></w:rPr><w:t>첫째</w:t><w:t>둘째</w:t></w:r></w:p>')
+        page = self.read()
+        self.assertEqual(page['fields'][0]['style']['underline'], 'single')
+        edits = [{'index': field['index'], 'original': field['text'], 'text': field['text'], 'underline': kind} for field, kind in zip(page['fields'], ('none', None))]
+        with self.assertRaisesRegex(ValueError, '같은 DOCX run'):
+            self.export(page['revision'], edits)
+        for value in (True, 0, '', 'unknown', [], {}):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.export(page['revision'], [{**edits[0], 'underline': value}])
+        self.make('<w:p><w:r><w:rPr><w:u w:val="unknown"/></w:rPr><w:t>원문</w:t></w:r></w:p>')
+        page = self.read()
+        self.assertFalse(page['fields'][0]['styleEditable'])
+        self.export(page['revision'], [{'index': 0, 'original': '원문', 'text': '수정'}])
+
+    def test_explicit_color_removes_only_color_theme_and_inheritance_removes_the_element(self):
+        self.make('<w:p><w:r><w:rPr><w:rFonts w:asciiTheme="minorHAnsi"/><w:color w:val="123456" w:themeColor="accent1" w:themeTint="80" w:themeShade="40"/><w:u w:val="single" w:color="654321"/></w:rPr><w:t>원문</w:t></w:r></w:p>')
+        page = self.read()
+        self.assertEqual(page['fields'][0]['style']['colorTheme'], {'themeColor': 'accent1', 'themeTint': '80', 'themeShade': '40'})
+        edit = {'index': 0, 'original': '원문', 'text': '원문'}
+        original = self.path.read_bytes()
+        for changes in ({}, {'color': 'a1B2c3'}, {'color': 'auto'}, {'color': None}):
+            result = self.export(page['revision'], [{**edit, **changes}])
+            with zipfile.ZipFile(io.BytesIO(base64.b64decode(result['data']))) as archive:
+                props = ET.fromstring(archive.read('word/document.xml')).find('.//{' + W + '}rPr')
+                color = props.find('{' + W + '}color')
+                if 'color' not in changes:
+                    self.assertEqual(color.get('{' + W + '}themeColor'), 'accent1')
+                    self.assertEqual(color.get('{' + W + '}val'), '123456')
+                elif changes['color'] is None:
+                    self.assertIsNone(color)
+                else:
+                    self.assertEqual(color.attrib, {'{' + W + '}val': 'auto' if changes['color'] == 'auto' else 'A1B2C3'})
+                self.assertEqual(props.find('{' + W + '}rFonts').get('{' + W + '}asciiTheme'), 'minorHAnsi')
+                self.assertEqual(props.find('{' + W + '}u').get('{' + W + '}color'), '654321')
+        self.assertEqual(self.path.read_bytes(), original)
+
+    def test_color_shared_run_normalization_and_unsupported_original(self):
+        self.make('<w:p><w:r><w:rPr><w:color w:themeColor="accent2"/></w:rPr><w:t>첫째</w:t><w:t>둘째</w:t></w:r></w:p>')
+        page = self.read()
+        self.assertIsNone(page['fields'][0]['style']['color'])
+        self.assertEqual(page['fields'][0]['style']['colorTheme'], {'themeColor': 'accent2'})
+        edits = [{'index': field['index'], 'original': field['text'], 'text': field['text'], 'color': color} for field, color in zip(page['fields'], ('aAbBcC', 'AABBCC'))]
+        self.export(page['revision'], edits)
+        with self.assertRaisesRegex(ValueError, '같은 DOCX run'):
+            self.export(page['revision'], [edits[0], {**edits[1], 'color': 'auto'}])
+        for value in (True, 0, '', '#AABBCC', 'ABC', 'AABBCCDD', 'zzzzzz', [], {}):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.export(page['revision'], [{**edits[0], 'color': value}])
+        for markup in ('<w:color w:val="invalid"/>', '<w:color/><w:color/>', '<w:color w:themeColor="' + 'x' * 101 + '"/>'):
+            self.make('<w:p><w:r><w:rPr>' + markup + '</w:rPr><w:t>원문</w:t></w:r></w:p>')
+            page = self.read()
+            self.assertFalse(page['fields'][0]['styleEditable'])
+            self.export(page['revision'], [{'index': 0, 'original': '원문', 'text': '수정'}])
+
+    def test_font_family_sets_all_scripts_and_removes_only_font_themes(self):
+        self.make('<w:p><w:r><w:rPr><w:rFonts w:ascii="Latin" w:eastAsia="한글" w:cs="Arabic" w:asciiTheme="minorHAnsi" w:hAnsiTheme="majorHAnsi" w:eastAsiaTheme="minorEastAsia" w:cstheme="majorBidi" w:hint="eastAsia"/><w:color w:val="123456" w:themeColor="accent1"/></w:rPr><w:t>원문</w:t></w:r></w:p>')
+        page = self.read()
+        self.assertIsNone(page['fields'][0]['style']['fontFamily'])
+        self.assertEqual(page['fields'][0]['style']['fonts']['eastAsia'], '한글')
+        original = self.path.read_bytes()
+        edit = {'index': 0, 'original': '원문', 'text': '수정\n추가'}
+        for changes in ({}, {'fontFamily': '새 글꼴 & "이름"'}, {'fontFamily': None}):
+            result = self.export(page['revision'], [{**edit, **changes}])
+            with zipfile.ZipFile(io.BytesIO(base64.b64decode(result['data']))) as archive:
+                props = ET.fromstring(archive.read('word/document.xml')).find('.//{' + W + '}rPr')
+                fonts = props.find('{' + W + '}rFonts')
+                if 'fontFamily' not in changes:
+                    self.assertEqual(fonts.get('{' + W + '}asciiTheme'), 'minorHAnsi')
+                    self.assertEqual(fonts.get('{' + W + '}eastAsia'), '한글')
+                elif changes['fontFamily'] is None:
+                    self.assertIsNone(fonts)
+                else:
+                    self.assertEqual([fonts.get('{' + W + '}' + name) for name in FONT_SCRIPTS], [changes['fontFamily']] * 4)
+                    self.assertTrue(all(fonts.get('{' + W + '}' + name) is None for name in FONT_THEMES))
+                    self.assertEqual(fonts.get('{' + W + '}hint'), 'eastAsia')
+                self.assertEqual(props.find('{' + W + '}color').get('{' + W + '}themeColor'), 'accent1')
+        self.assertEqual(self.path.read_bytes(), original)
+
+    def test_font_family_conflicts_and_invalid_values_do_not_export(self):
+        self.make('<w:p><w:r><w:rPr><w:rFonts w:ascii="Same" w:hAnsi="Same" w:eastAsia="Same" w:cs="Same"/></w:rPr><w:t>첫째</w:t><w:t>둘째</w:t></w:r></w:p>')
+        page = self.read()
+        self.assertEqual(page['fields'][0]['style']['fontFamily'], 'Same')
+        edits = [{'index': field['index'], 'original': field['text'], 'text': field['text'], 'fontFamily': name} for field, name in zip(page['fields'], ('New', 'Different'))]
+        with self.assertRaisesRegex(ValueError, '같은 DOCX run'):
+            self.export(page['revision'], edits)
+        for name in ('', ' leading', 'trailing ', 'x' * 129, 'bad\tname', 'bad\x7fname', '\ud800', True, 1, []):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                self.export(page['revision'], [{**edits[0], 'fontFamily': name}])
+        self.make('<w:p><w:r><w:rPr><w:rFonts/><w:rFonts/></w:rPr><w:t>원문</w:t></w:r></w:p>')
+        page = self.read()
+        self.assertFalse(page['fields'][0]['styleEditable'])
+        self.export(page['revision'], [{'index': 0, 'original': '원문', 'text': '수정'}])
+
+    def test_paragraph_alignment_applies_across_runs_and_preserves_other_properties(self):
+        self.make('<w:p><w:pPr><w:pStyle w:val="Body"/><w:spacing w:after="120"/><w:ind w:left="240"/><w:jc w:val="right"/><w:rPr><w:b/></w:rPr></w:pPr><w:r><w:t>첫째</w:t></w:r><w:r><w:rPr><w:i/></w:rPr><w:t>둘째</w:t></w:r></w:p><w:p><w:r><w:t>다른 문단</w:t></w:r></w:p>')
+        page = self.read()
+        self.assertEqual([field['paragraphFirstIndex'] for field in page['fields']], [0, 0, 2])
+        self.assertEqual([field['paragraphTextCount'] for field in page['fields']], [2, 2, 1])
+        self.assertEqual(page['fields'][0]['paragraphStyle'], {'alignment': 'right'})
+        original = self.path.read_bytes()
+        for value in (*ALIGNMENTS, None):
+            result = self.export(page['revision'], [{'index': 1, 'original': '둘째', 'text': '수정\n줄', 'alignment': value, 'bold': True}])
+            with zipfile.ZipFile(io.BytesIO(base64.b64decode(result['data']))) as archive:
+                root = ET.fromstring(archive.read('word/document.xml'))
+                paragraphs = root.findall('.//{' + W + '}body/{' + W + '}p')
+                props = paragraphs[0].find('{' + W + '}pPr')
+                alignment = props.find('{' + W + '}jc')
+                if value is None:
+                    self.assertIsNone(alignment)
+                else:
+                    self.assertEqual(alignment.get('{' + W + '}val'), value)
+                self.assertEqual(props.find('{' + W + '}ind').get('{' + W + '}left'), '240')
+                self.assertEqual(props.find('{' + W + '}spacing').get('{' + W + '}after'), '120')
+                self.assertIsNotNone(props.find('{' + W + '}rPr/{' + W + '}b'))
+                self.assertIsNone(paragraphs[1].find('{' + W + '}pPr'))
+        self.assertEqual(self.path.read_bytes(), original)
+
+    def test_paragraph_alignment_conflicts_and_unsupported_properties_are_protected(self):
+        self.make('<w:p><w:r><w:t>첫째</w:t></w:r><w:r><w:t>둘째</w:t></w:r></w:p>')
+        page = self.read()
+        edits = [{'index': field['index'], 'original': field['text'], 'text': field['text'], 'alignment': value} for field, value in zip(page['fields'], ('center', 'right'))]
+        with self.assertRaisesRegex(ValueError, '같은 DOCX 문단'):
+            self.export(page['revision'], edits)
+        result = self.export(page['revision'], [edits[0], {**edits[1], 'alignment': 'center'}])
+        with zipfile.ZipFile(io.BytesIO(base64.b64decode(result['data']))) as archive:
+            paragraph = ET.fromstring(archive.read('word/document.xml')).find('.//{' + W + '}p')
+            self.assertEqual(list(paragraph)[0].tag, '{' + W + '}pPr')
+        for value in ('', 'unknown', True, 0, [], {}):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.export(page['revision'], [{**edits[0], 'alignment': value}])
+        for markup in ('<w:jc w:val="unknown"/>', '<w:jc w:val="left"/><w:jc w:val="right"/>'):
+            self.make('<w:p><w:pPr>' + markup + '</w:pPr><w:r><w:t>원문</w:t></w:r></w:p>')
+            page = self.read()
+            self.assertFalse(page['fields'][0]['paragraphStyleEditable'])
+            self.assertTrue(page['fields'][0]['styleEditable'])
+            self.export(page['revision'], [{'index': 0, 'original': '원문', 'text': '수정', 'bold': True}])
+            with self.assertRaises(ValueError):
+                self.export(page['revision'], [{'index': 0, 'original': '원문', 'text': '수정', 'alignment': 'center'}])
 
     def add_notes(self, footnotes=None, endnotes=None, comments=None):
         with zipfile.ZipFile(self.path) as archive:
