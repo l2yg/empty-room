@@ -1,6 +1,6 @@
 const { app, BrowserWindow, ipcMain, dialog, shell, Menu, clipboard, nativeImage, protocol, safeStorage } = require('electron');
 const { installMediaProtocol } = require('./workspace-media.cjs');
-const { AudioAnalysis,exportAudio } = require('./workspace-audio-trim.cjs');
+const { AudioAnalysis,writeAudioCopy } = require('./workspace-audio-trim.cjs');
 const { captureToolResult } = require('./workspace-tool-results.cjs');
 const { WorkspaceVault } = require('./workspace-vault.cjs');
 const { WorkspaceVaultAuditOutbox } = require('./workspace-vault-audit-outbox.cjs');
@@ -253,11 +253,12 @@ app.whenReady().then(async () => {
       await starting;if(startupError)throw new Error(startupError);trusted(event);
       if(!params?.draft||!Array.isArray(params.draft.attachments)||params.draft.attachments.length>16)throw new Error('작성 초안의 첨부 목록을 확인해주세요.');
       const current=await backend.request('workspace.composer.get',{conversationId:params.conversationId});
-      if(current.revision!==params.expectedRevision)throw new Error('다른 창에서 작성 초안이 변경됐습니다. 현재 입력과 기존 보관본은 유지합니다.');
+      const stale=current.revision!==params.expectedRevision;
       const budget={remaining:128*1024*1024,deadline:performance.now()+10000},attachments=[];
       for(const reference of params.draft.attachments){
         const previous=current.draft?.attachments.find(file=>file.id===reference?.id&&file.name===reference.name&&file.size===reference.size);let fingerprint=previous?.fingerprint;
-        if(!fingerprint){try{const file=chatAttachments.metadata(reference.id);if(file.name!==reference.name||file.size!==reference.size)throw new Error('첨부 정보 변경');fingerprint=await artifactOutbox.fingerprint(file,budget);}catch{fingerprint={unverified:true};}}
+        if(!fingerprint&&!stale){try{const file=chatAttachments.metadata(reference.id);if(file.name!==reference.name||file.size!==reference.size)throw new Error('첨부 정보 변경');fingerprint=await artifactOutbox.fingerprint(file,budget);}catch{fingerprint={unverified:true};}}
+        fingerprint||={unverified:true};
         attachments.push({id:reference?.id,name:reference?.name,size:reference?.size,fingerprint});
       }
       trusted(event);return backend.request(method,{...params,draft:{...params.draft,attachments}});
@@ -588,7 +589,7 @@ app.whenReady().then(async () => {
     if(method==='workspace.table.download')return exportTable({attachments:chatAttachments,showSaveDialog:options=>nativeDialog(event,parent=>dialog.showSaveDialog(parent,options)),writeFile:fs.promises.writeFile},params);
     if(method==='workspace.audio.inspect')return audioAnalysis.inspect(event.sender,chatAttachments,params);
     if(method==='workspace.audio.cancel'){if(Object.keys(params).some(key=>key!=='analysisId'))throw new Error('취소할 오디오 분석 식별자만 지정해주세요.');return audioAnalysis.cancel(event.sender,params.analysisId);}
-    if(method==='workspace.audio.download')return exportAudio({attachments:chatAttachments,showSaveDialog:options=>nativeDialog(event,parent=>dialog.showSaveDialog(parent,options)),writeFile:fs.promises.writeFile},params);
+    if(method==='workspace.audio.download')return audioAnalysis.download(event.sender,{attachments:chatAttachments,showSaveDialog:options=>nativeDialog(event,parent=>dialog.showSaveDialog(parent,options)),writeFile:writeAudioCopy},params);
     if(method==='workspace.provider.status')return workspaceRuntime.status();
     if(method==='workspace.provider.models')return workspaceRuntime.models();
     if(method==='workspace.mcp.list')return workspaceRuntime.mcpServers(params);

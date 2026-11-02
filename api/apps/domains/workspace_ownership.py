@@ -25,7 +25,8 @@ class WorkspaceOwnership:
 
     def list(self, params):
         _, _, _, project = self.scope(params)
-        return [item for item in self.workspace.all("file_owner") if item["project"] == project]
+        rows = self.workspace.db.execute("SELECT data FROM workspace_objects WHERE kind='file_owner' AND json_extract(data,'$.project')=? ORDER BY rowid", (project,)).fetchall()
+        return [json.loads(row[0]) for row in rows]
 
     @staticmethod
     def physical_path(root, value):
@@ -200,15 +201,22 @@ class WorkspaceOwnership:
     def release(self, params):
         w = self.workspace
         conversation_id, agent_id = params.get("conversationId"), params.get("agentId")
-        w.get("conversation", conversation_id)
-        w.get("agent", agent_id)
         identities = params.get("messageIds")
         if not isinstance(identities, list) or any(not isinstance(identity, str) for identity in identities):
             raise ValueError("종료한 작업 ID를 확인해주세요.")
         with w.db:
             if not w.db.in_transaction:
                 w.db.execute("BEGIN IMMEDIATE")
-            items = [item for item in w.all("file_owner") if item["conversationId"] == conversation_id and item["agentId"] == agent_id and item["messageId"] in identities]
+            w.get("conversation", conversation_id)
+            w.get("agent", agent_id)
+            items = []
+            identities = list(dict.fromkeys(identities))
+            for start in range(0, len(identities), 400):
+                batch = identities[start:start + 400]
+                placeholders = ",".join("?" for _ in batch)
+                rows = w.db.execute("SELECT data,rowid FROM workspace_objects WHERE kind='file_owner' AND json_extract(data,'$.conversationId')=? AND json_extract(data,'$.agentId')=? AND json_extract(data,'$.messageId') IN (" + placeholders + ") ORDER BY rowid", (conversation_id, agent_id, *batch)).fetchall()
+                items.extend((position, json.loads(data)) for data, position in rows)
+            items = [item for _, item in sorted(items, key=lambda entry: entry[0])]
             for item in items:
                 w.db.execute("DELETE FROM workspace_objects WHERE kind='file_owner' AND id=?", (item["id"],))
         for item in items:

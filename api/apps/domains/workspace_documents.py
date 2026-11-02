@@ -11,29 +11,58 @@ class WorkspaceDocuments:
         self.workspace = workspace
         self.proposals = WorkspaceDocumentProposals(self)
 
-    def search(self, query="", conversation_id=None, limit=50):
+    def search(self, query="", conversation_id=None, limit=50, *, offset=0, pinned_only=False, with_next=False):
         if not isinstance(query, str) or len(query) > 500:
             raise ValueError("문서 검색어는 500자 이내로 입력해주세요.")
         if type(limit) is not int or not 1 <= limit <= 50:
             raise ValueError("문서는 한 번에 1~50개 조회할 수 있습니다.")
+        if type(offset) is not int or not 0 <= offset <= 9007199254740941 or type(pinned_only) is not bool or type(with_next) is not bool:
+            raise ValueError("문서 조회 위치와 고정 필터를 확인해주세요.")
+        maximum = limit + int(with_next)
         if conversation_id:
             self.workspace.get("conversation", conversation_id)
         terms = query.casefold().split()
-        result = []
-        for item in self.ordered():
-            if conversation_id and not self.can_read(item, conversation_id):
-                continue
-            text = (item["title"] + "\n" + item["body"]).casefold()
-            if not all(term in text for term in terms):
-                continue
-            position = item["body"].casefold().find(terms[0]) if terms else 0
-            start = max(0, position - 70)
-            result.append({**{key: value for key, value in item.items() if key != "body"},
-                           "excerpt": item["body"][start:start + 300], "excerptOffset": start,
-                           "truncated": start > 0 or len(item["body"]) > start + 300})
-            if len(result) == limit:
-                break
+        conditions, values = ["d.kind='document'"], []
+        if pinned_only:
+            conditions.append("p.id IS NOT NULL")
+        if conversation_id:
+            conditions.append("(json_extract(d.data,'$.conversationId')=? OR (EXISTS (SELECT 1 FROM workspace_objects c WHERE c.kind='conversation' AND c.id=json_extract(d.data,'$.conversationId') AND json_extract(c.data,'$.archived')=0) AND EXISTS (SELECT 1 FROM workspace_objects s WHERE s.kind='document_share' AND s.id=d.id||':'||?)))")
+            values.extend((conversation_id, conversation_id))
+        if terms:
+            conditions.append("instr(workspace_casefold(json_extract(d.data,'$.title')||char(10)||json_extract(d.data,'$.body')),?)>0")
+            values.append(terms[0])
+        statement = "SELECT d.data,p.id,json_extract(p.data,'$.updatedAt') FROM workspace_objects d LEFT JOIN workspace_objects p ON p.kind='document_pin' AND p.id=d.id WHERE " + " AND ".join(conditions) + " ORDER BY (p.id IS NOT NULL) DESC,COALESCE(json_extract(p.data,'$.updatedAt'),0) DESC,json_extract(d.data,'$.updatedAt') DESC,d.rowid"
+        if len(terms) <= 1:
+            statement += " LIMIT ? OFFSET ?"
+            values.extend((maximum, offset))
+        rows = self.workspace.db.execute(statement, values)
+        result, skipped = [], 0
+        try:
+            for data, pin_id, pinned_at in rows:
+                item = json.loads(data)
+                text = (item["title"] + "\n" + item["body"]).casefold()
+                if not all(term in text for term in terms):
+                    continue
+                if len(terms) > 1 and skipped < offset:
+                    skipped += 1
+                    continue
+                position = item["body"].casefold().find(terms[0]) if terms else 0
+                start = max(0, position - 70)
+                result.append({**{key: value for key, value in item.items() if key != "body"}, "pinned": pin_id is not None, "pinnedAt": pinned_at,
+                               "excerpt": item["body"][start:start + 300], "excerptOffset": start,
+                               "truncated": start > 0 or len(item["body"]) > start + 300})
+                if len(result) == maximum:
+                    break
+        finally:
+            rows.close()
+        if with_next:
+            return {"items": result[:limit], "nextOffset": offset + limit if len(result) > limit else None}
         return result
+
+    def page(self, params):
+        if set(params) - {"query", "conversationId", "offset", "pinnedOnly"}:
+            raise ValueError("문서 검색어·대화·조회 위치·고정 필터만 지정해주세요.")
+        return self.search(params.get("query", ""), params.get("conversationId"), offset=params.get("offset", 0), pinned_only=params.get("pinnedOnly", False), with_next=True)
 
     def runtime(self, params):
         w = self.workspace
@@ -66,7 +95,18 @@ class WorkspaceDocuments:
     def list(self, conversation_id=None):
         if conversation_id:
             self.workspace.get("conversation", conversation_id)
-        return [{key: value for key, value in item.items() if key != "body"} for item in self.ordered() if not conversation_id or self.can_read(item, conversation_id)]
+        condition, values = "", []
+        if conversation_id:
+            condition = " AND (json_extract(d.data,'$.conversationId')=? OR (EXISTS (SELECT 1 FROM workspace_objects c WHERE c.kind='conversation' AND c.id=json_extract(d.data,'$.conversationId') AND json_extract(c.data,'$.archived')=0) AND EXISTS (SELECT 1 FROM workspace_objects s WHERE s.kind='document_share' AND s.id=d.id||':'||?)))"
+            values = [conversation_id, conversation_id]
+        rows = self.workspace.db.execute("SELECT json_remove(d.data,'$.body'),p.id,json_extract(p.data,'$.updatedAt') FROM workspace_objects d LEFT JOIN workspace_objects p ON p.kind='document_pin' AND p.id=d.id WHERE d.kind='document'" + condition + " ORDER BY (p.id IS NOT NULL) DESC,COALESCE(json_extract(p.data,'$.updatedAt'),0) DESC,json_extract(d.data,'$.updatedAt') DESC,d.rowid", values)
+        result = []
+        try:
+            for data, pin_id, pinned_at in rows:
+                result.append({**json.loads(data), "pinned": pin_id is not None, "pinnedAt": pinned_at})
+        finally:
+            rows.close()
+        return result
 
     def can_read(self, document, conversation_id):
         if document["conversationId"] == conversation_id:
@@ -87,34 +127,37 @@ class WorkspaceDocuments:
 
     def shares(self, identity):
         self.get(identity)
-        return [item for item in self.workspace.all("document_share") if item["documentId"] == identity]
+        rows = self.workspace.db.execute("SELECT data FROM workspace_objects WHERE kind='document_share' AND json_extract(data,'$.documentId')=? ORDER BY rowid", (identity,)).fetchall()
+        return [json.loads(row[0]) for row in rows]
 
     def share(self, params):
         w = self.workspace
-        document = self.get(params.get("id"))
-        target = w.get("conversation", params.get("targetConversationId"))
-        enabled = params.get("enabled")
-        if type(enabled) is not bool or target["id"] == document["conversationId"]:
-            raise ValueError("공유 대상 대화와 허용 여부를 확인해주세요.")
-        if enabled:
-            if target["archived"] or w.get("conversation", document["conversationId"])["archived"]:
-                raise ValueError("보관되지 않은 대화 사이에서만 새로 공유할 수 있습니다.")
-            if type(params.get("expectedRevision")) is not int or params["expectedRevision"] != document["revision"]:
-                raise ValueError("최신 저장 문서를 확인한 뒤 공유해주세요.")
-            if len(self.shares(document["id"])) >= 100 and not self.can_read(document, target["id"]):
-                raise ValueError("문서는 최대 100개 대화에 공유할 수 있습니다.")
-        item = {"id": document["id"] + ":" + target["id"], "documentId": document["id"], "sourceConversationId": document["conversationId"],
-                "targetConversationId": target["id"], "enabled": enabled, "revision": document["revision"], "updatedAt": time.time()}
-        exists = w.db.execute("SELECT 1 FROM workspace_objects WHERE kind='document_share' AND id=?", (item["id"],)).fetchone() is not None
-        if exists == enabled:
-            return item
         with w.db:
+            if not w.db.in_transaction:
+                w.db.execute("BEGIN IMMEDIATE")
+            document = self.get(params.get("id"))
+            target = w.get("conversation", params.get("targetConversationId"))
+            enabled = params.get("enabled")
+            if type(enabled) is not bool or target["id"] == document["conversationId"]:
+                raise ValueError("공유 대상 대화와 허용 여부를 확인해주세요.")
+            item = {"id": document["id"] + ":" + target["id"], "documentId": document["id"], "sourceConversationId": document["conversationId"],
+                    "targetConversationId": target["id"], "enabled": enabled, "revision": document["revision"], "updatedAt": time.time()}
+            exists = w.db.execute("SELECT 1 FROM workspace_objects WHERE kind='document_share' AND id=?", (item["id"],)).fetchone() is not None
+            if enabled:
+                if target["archived"] or w.get("conversation", document["conversationId"])["archived"]:
+                    raise ValueError("보관되지 않은 대화 사이에서만 새로 공유할 수 있습니다.")
+                if type(params.get("expectedRevision")) is not int or params["expectedRevision"] != document["revision"]:
+                    raise ValueError("최신 저장 문서를 확인한 뒤 공유해주세요.")
+                if not exists and w.db.execute("SELECT COUNT(*) FROM workspace_objects WHERE kind='document_share' AND json_extract(data,'$.documentId')=?", (document["id"],)).fetchone()[0] >= 100:
+                    raise ValueError("문서는 최대 100개 대화에 공유할 수 있습니다.")
+            if exists == enabled:
+                return item
             if enabled:
                 w.put("document_share", item)
             else:
                 w.db.execute("DELETE FROM workspace_objects WHERE kind='document_share' AND id=?", (item["id"],))
             w.put("document_share_audit", {**item, "id": document["id"] + ":" + uuid.uuid4().hex, "actor": "local-user"})
-            old = w.db.execute("SELECT id FROM workspace_objects WHERE kind='document_share_audit' AND id LIKE ? ORDER BY rowid DESC LIMIT -1 OFFSET 100", (document["id"] + ":%",)).fetchall()
+            old = w.db.execute("SELECT id FROM workspace_objects WHERE kind='document_share_audit' AND json_extract(data,'$.documentId')=? ORDER BY rowid DESC LIMIT -1 OFFSET 100", (document["id"],)).fetchall()
             for (identity,) in old:
                 w.db.execute("DELETE FROM workspace_objects WHERE kind='document_share_audit' AND id=?", (identity,))
         w.publish("document_share", item)
@@ -122,7 +165,7 @@ class WorkspaceDocuments:
 
     def share_history(self, identity):
         self.get(identity)
-        rows = self.workspace.db.execute("SELECT data FROM workspace_objects WHERE kind='document_share_audit' AND id LIKE ? ORDER BY rowid DESC LIMIT 50", (identity + ":%",)).fetchall()
+        rows = self.workspace.db.execute("SELECT data FROM workspace_objects WHERE kind='document_share_audit' AND json_extract(data,'$.documentId')=? ORDER BY rowid DESC LIMIT 50", (identity,)).fetchall()
         return [json.loads(row[0]) for row in rows]
 
     def ordered(self):
@@ -134,9 +177,11 @@ class WorkspaceDocuments:
         if type(pinned) is not bool:
             raise ValueError("문서 고정 여부는 참/거짓이어야 합니다.")
         w = self.workspace
-        document = self.get(identity)
-        item = {"id": identity, "conversationId": document["conversationId"], "pinned": pinned, "updatedAt": time.time()}
         with w.db:
+            if not w.db.in_transaction:
+                w.db.execute("BEGIN IMMEDIATE")
+            document = self.get(identity)
+            item = {"id": identity, "conversationId": document["conversationId"], "pinned": pinned, "updatedAt": time.time()}
             if pinned:
                 w.put("document_pin", item)
             else:
@@ -154,8 +199,8 @@ class WorkspaceDocuments:
 
     def history(self, identity):
         self.workspace.get("document", identity)
-        rows = self.workspace.db.execute("SELECT data FROM workspace_objects WHERE kind='document_revision' AND id LIKE ? ORDER BY rowid DESC", (identity + ":%",))
-        return [{key: item[key] for key in ("title", "revision", "updatedAt")} for item in (json.loads(row[0]) for row in rows)]
+        rows = self.workspace.db.execute("SELECT json_extract(data,'$.title'),json_extract(data,'$.revision'),json_extract(data,'$.updatedAt') FROM workspace_objects WHERE kind='document_revision' AND (json_extract(data,'$.documentId')=? OR (json_extract(data,'$.documentId') IS NULL AND id=?||':'||CAST(json_extract(data,'$.revision') AS TEXT))) ORDER BY rowid DESC", (identity, identity)).fetchall()
+        return [{"title": title, "revision": revision, "updatedAt": updated_at} for title, revision, updated_at in rows]
 
     def save(self, params, *, proposal=None, legacy_source=None, defer_events=False):
         w = self.workspace
@@ -198,7 +243,7 @@ class WorkspaceDocuments:
         with nullcontext() if defer_events else w.db:
             w.put("document", item)
             w.put("document_revision", {**item, "id": revision_id, "documentId": item["id"]})
-            old = w.db.execute("SELECT id FROM workspace_objects WHERE kind='document_revision' AND id LIKE ? ORDER BY rowid DESC LIMIT -1 OFFSET 20", (item["id"] + ":%",)).fetchall()
+            old = w.db.execute("SELECT id FROM workspace_objects WHERE kind='document_revision' AND (json_extract(data,'$.documentId')=? OR (json_extract(data,'$.documentId') IS NULL AND id=?||':'||CAST(json_extract(data,'$.revision') AS TEXT))) ORDER BY rowid DESC LIMIT -1 OFFSET 20", (item["id"], item["id"])).fetchall()
             for (identity,) in old:
                 w.db.execute("DELETE FROM workspace_objects WHERE kind='document_revision' AND id=?", (identity,))
             if proposal is not None:
@@ -227,14 +272,15 @@ class WorkspaceDocuments:
                 raise ValueError("문서가 변경됐습니다. 최신 버전을 확인한 뒤 삭제해주세요.")
             w.db.execute("DELETE FROM workspace_objects WHERE kind='document' AND id=?", (identity,))
             w.db.execute("DELETE FROM workspace_objects WHERE kind='document_pin' AND id=?", (identity,))
-            w.db.execute("DELETE FROM workspace_objects WHERE kind='document_revision' AND id LIKE ?", (identity + ":%",))
-            w.db.execute("DELETE FROM workspace_objects WHERE kind='document_share' AND id LIKE ?", (identity + ":%",))
-            w.db.execute("DELETE FROM workspace_objects WHERE kind='document_share_audit' AND id LIKE ?", (identity + ":%",))
-            for routine in w.all("routine"):
-                if (routine.get("trigger") or {}).get("documentId") == identity and routine["enabled"]:
-                    routine.update(enabled=False, updatedAt=time.time())
-                    w.put("routine", routine)
-                    paused.append(routine)
+            w.db.execute("DELETE FROM workspace_objects WHERE kind='document_revision' AND (json_extract(data,'$.documentId')=? OR (json_extract(data,'$.documentId') IS NULL AND id=?||':'||CAST(json_extract(data,'$.revision') AS TEXT)))", (identity, identity))
+            w.db.execute("DELETE FROM workspace_objects WHERE kind='document_share' AND json_extract(data,'$.documentId')=?", (identity,))
+            w.db.execute("DELETE FROM workspace_objects WHERE kind='document_share_audit' AND json_extract(data,'$.documentId')=?", (identity,))
+            rows = w.db.execute("SELECT data FROM workspace_objects WHERE kind='routine' AND json_extract(data,'$.enabled')=1 AND json_extract(data,'$.trigger.documentId')=? ORDER BY rowid", (identity,)).fetchall()
+            for (data,) in rows:
+                routine = json.loads(data)
+                routine.update(enabled=False, updatedAt=time.time())
+                w.put("routine", routine)
+                paused.append(routine)
         for routine in paused:
             w.publish("routine", routine)
         w.emit({"type": "workspace.document.deleted", "id": identity, "conversationId": item["conversationId"]})

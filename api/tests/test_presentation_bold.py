@@ -108,7 +108,7 @@ class PresentationBoldTests(unittest.TestCase):
             parents = {child: parent for parent in root.iter() for child in parent}
             self.assertGreaterEqual(len(fields), 2)
             for index in (0, 1):
-                self.assertTrue(all(fields[index][name + 'Editable'] for name in ('bold', 'italic', 'fontSize')))
+                self.assertTrue(all(fields[index][name + 'Editable'] for name in ('bold', 'italic', 'fontSize', 'strike', 'caps')))
                 self.assertEqual(nodes[index].text or '', '')
                 self.assertIn(nodes[index], parents)
                 set_run_bold(nodes[index], True, parents)
@@ -117,6 +117,60 @@ class PresentationBoldTests(unittest.TestCase):
                 self.assertTrue(run_bold(nodes[index], parents))
                 self.assertFalse(run_property(nodes[index], parents, 'i'))
                 self.assertEqual(run_property(nodes[index], parents, 'sz'), 2400)
+                set_run_property(nodes[index], 'dblStrike', parents, 'strike')
+                set_run_property(nodes[index], 'small', parents, 'cap')
+                self.assertEqual(run_property(nodes[index], parents, 'strike'), 'dblStrike')
+                self.assertEqual(run_property(nodes[index], parents, 'cap'), 'small')
+
+    def test_strike_and_caps_preserve_text_other_styles_and_multiline_xml(self):
+        paragraph, text, parents = self.fixture('<a:rPr b="1" i="0" u="wavy" sz="1850" lang="ko-KR"><a:latin typeface="Arial"/><a:hlinkClick tooltip="keep"/></a:rPr>')
+        base = {'slideIndex': 1, 'textIndex': 0, 'text': 'Mixed Case 원문'}
+        for name, attribute, values in (('strike', 'strike', ('noStrike', 'sngStrike', 'dblStrike')), ('caps', 'cap', ('none', 'small', 'all'))):
+            for value in (*values, None):
+                with self.subTest(name=name, value=value):
+                    set_run_property(text, value, parents, attribute)
+                    self.assertEqual(run_property(text, parents, attribute), value)
+                    self.assertEqual(text.text, '원문')
+                    properties = parents[text].find('{' + A + '}rPr')
+                    self.assertEqual(properties.get('u'), 'wavy')
+                    self.assertEqual(properties.get('sz'), '1850')
+                    self.assertEqual(properties.find('{' + A + '}latin').get('typeface'), 'Arial')
+                    self.assertEqual(properties.find('{' + A + '}hlinkClick').get('tooltip'), 'keep')
+                    if value is None:
+                        self.assertNotIn(attribute, properties.attrib)
+                    else:
+                        self.assertEqual(properties.get(attribute), value)
+                    for target in ('slide', 'notes'):
+                        WorkspacePresentationDrafts.validate([{**base, 'target': target, name: value}], 1)
+        set_run_property(text, 'dblStrike', parents, 'strike')
+        set_run_property(text, 'small', parents, 'cap')
+        replace_text(text, 'Mixed Case\r\n두 번째 줄', parents)
+        reopened = ET.fromstring(ET.tostring(paragraph))
+        self.assertEqual([item.text for item in reopened.iter('{' + A + '}t')], ['Mixed Case', '두 번째 줄'])
+        self.assertEqual(len(reopened.findall('{' + A + '}br')), 1)
+        for properties in reopened.iter('{' + A + '}rPr'):
+            self.assertEqual(properties.get('strike'), 'dblStrike')
+            self.assertEqual(properties.get('cap'), 'small')
+            self.assertEqual(properties.get('lang'), 'ko-KR')
+            self.assertEqual(properties.get('b'), '1')
+
+    def test_strike_and_caps_reject_bad_values_originals_and_paragraph_removal(self):
+        base = {'slideIndex': 1, 'textIndex': 0, 'target': 'notes', 'text': '원문'}
+        for name, attribute, valid in (('strike', 'strike', 'sngStrike'), ('caps', 'cap', 'all')):
+            paragraph, text, parents = self.fixture('<a:rPr b="1"/>')
+            original = ET.tostring(paragraph)
+            for value in ('unknown', '', True, 1, 1.5, [], {}):
+                with self.subTest(name=name, value=value):
+                    with self.assertRaises(ValueError):
+                        set_run_property(text, value, parents, attribute)
+                    self.assertEqual(ET.tostring(paragraph), original)
+                    with self.assertRaises(ValueError):
+                        WorkspacePresentationDrafts.validate([{**base, name: value}], 1)
+            with self.assertRaises(ValueError):
+                WorkspacePresentationDrafts.validate([{**base, 'text': '', 'removeParagraph': True, name: None}], 1)
+            _, invalid_text, invalid_parents = self.fixture('<a:rPr ' + attribute + '="unknown"/>')
+            with self.assertRaises(ValueError):
+                set_run_property(invalid_text, valid, invalid_parents, attribute)
 
     def test_all_underline_values_none_and_inheritance_preserve_other_properties(self):
         paragraph, text, parents = self.fixture('<a:rPr b="1" i="true" sz="1850" lang="ko-KR"/>')

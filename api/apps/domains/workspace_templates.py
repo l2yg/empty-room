@@ -1,4 +1,6 @@
+import hashlib
 import json
+import math
 import time
 import uuid
 
@@ -11,28 +13,38 @@ class WorkspaceTemplates:
 
     def save(self, params):
         w = self.workspace
-        if set(params) - {"id", "sourceAgentId", "name", "description"}:
+        if set(params) - {"id", "sourceAgentId", "name", "description", "expectedUpdatedAt"}:
             raise ValueError("템플릿 이름·설명과 원본 에이전트만 지정해주세요.")
-        existing = w.get("agent_template", params["id"]) if params.get("id") else None
-        if not existing and len(w.all("agent_template")) >= 100:
-            raise ValueError("에이전트 템플릿은 최대 100개입니다.")
-        item = existing or {"id": uuid.uuid4().hex, "createdAt": time.time()}
-        if params.get("sourceAgentId") or not existing:
-            source = w.active_agent(params.get("sourceAgentId"))
-            if source.get("legacy", {}).get("providerUnconfirmed"):
-                raise ValueError("원본 에이전트의 제공자를 확인하고 저장한 뒤 템플릿으로 만드세요.")
-            item["settings"] = {key: source[key] for key in ("name", "instructions", "provider", "model", "effort", "projectRoot", "canCommunicate", "requestPermissions", "shellTools") if key in source}
-        item.update(name=w.text(params.get("name", item.get("name")), "템플릿 이름", 80),
-                    description=w.text(params.get("description", item.get("description", "")), "설명", 500, False), updatedAt=time.time())
         with w.db:
+            if not w.db.in_transaction:
+                w.db.execute("BEGIN IMMEDIATE")
+            existing = w.get("agent_template", params["id"]) if params.get("id") else None
+            if "expectedUpdatedAt" in params:
+                expected = params["expectedUpdatedAt"]
+                if not existing or type(expected) not in {int, float} or not math.isfinite(expected) or expected != existing["updatedAt"]:
+                    raise ValueError("템플릿이 변경됐습니다. 현재 입력을 보존한 뒤 목록을 다시 확인해주세요.")
+            if not existing and w.db.execute("SELECT COUNT(*) FROM workspace_objects WHERE kind='agent_template'").fetchone()[0] >= 100:
+                raise ValueError("에이전트 템플릿은 최대 100개입니다.")
+            item = existing or {"id": uuid.uuid4().hex, "createdAt": time.time()}
+            if params.get("sourceAgentId") or not existing:
+                source = w.active_agent(params.get("sourceAgentId"))
+                if source.get("legacy", {}).get("providerUnconfirmed"):
+                    raise ValueError("원본 에이전트의 제공자를 확인하고 저장한 뒤 템플릿으로 만드세요.")
+                item["settings"] = {key: source[key] for key in ("name", "instructions", "provider", "model", "effort", "projectRoot", "canCommunicate", "requestPermissions", "shellTools") if key in source}
+            item.update(name=w.text(params.get("name", item.get("name")), "템플릿 이름", 80),
+                        description=w.text(params.get("description", item.get("description", "")), "설명", 500, False), updatedAt=time.time())
             w.put("agent_template", item)
         w.publish("agent_template", item)
         return item
 
-    def delete(self, identity):
+    def delete(self, identity, expected_updated_at=None):
         w = self.workspace
-        w.get("agent_template", identity)
         with w.db:
+            if not w.db.in_transaction:
+                w.db.execute("BEGIN IMMEDIATE")
+            current = w.get("agent_template", identity)
+            if expected_updated_at is not None and (type(expected_updated_at) not in {int, float} or not math.isfinite(expected_updated_at) or expected_updated_at != current["updatedAt"]):
+                raise ValueError("템플릿이 변경됐습니다. 목록을 다시 확인한 뒤 삭제해주세요.")
             w.db.execute("DELETE FROM workspace_objects WHERE kind='agent_template' AND id=?", (identity,))
         w.emit({"type": "workspace.template.deleted", "id": identity})
         return {}
@@ -79,16 +91,23 @@ class WorkspaceTemplates:
         if params.get("preview"):
             return normalized
         operation = w.text(params.get("operationId"), "가져오기 요청 ID", 100)
-        previous = w.db.execute("SELECT message_id FROM workspace_operations WHERE id=?", ("template-import:" + operation,)).fetchone()
-        if previous:
-            item = w.get("agent_template", previous[0])
-            if any(item[key] != value for key, value in normalized.items()):
-                raise ValueError("같은 가져오기 요청 ID에 다른 내용을 사용할 수 없습니다.")
-            return item
-        if len(w.all("agent_template")) >= 100:
-            raise ValueError("에이전트 템플릿은 최대 100개입니다.")
-        item = {"id": uuid.uuid4().hex, "createdAt": time.time(), "updatedAt": time.time(), **normalized}
+        try:
+            fingerprint = hashlib.sha256(json.dumps(normalized, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+        except UnicodeError:
+            raise ValueError("템플릿에 올바르지 않은 유니코드 문자가 있습니다.") from None
         with w.db:
+            if not w.db.in_transaction:
+                w.db.execute("BEGIN IMMEDIATE")
+            previous = w.db.execute("SELECT message_id FROM workspace_operations WHERE id=?", ("template-import:" + operation,)).fetchone()
+            if previous:
+                item = w.get("agent_template", previous[0])
+                same = item["importFingerprint"] == fingerprint if "importFingerprint" in item else all(item[key] == value for key, value in normalized.items())
+                if not same:
+                    raise ValueError("같은 가져오기 요청 ID에 다른 내용을 사용할 수 없습니다.")
+                return item
+            if w.db.execute("SELECT COUNT(*) FROM workspace_objects WHERE kind='agent_template'").fetchone()[0] >= 100:
+                raise ValueError("에이전트 템플릿은 최대 100개입니다.")
+            item = {"id": uuid.uuid4().hex, "createdAt": time.time(), "updatedAt": time.time(), "importFingerprint": fingerprint, **normalized}
             w.put("agent_template", item)
             w.db.execute("INSERT INTO workspace_operations (id, message_id) VALUES (?, ?)", ("template-import:" + operation, item["id"]))
         w.publish("agent_template", item)

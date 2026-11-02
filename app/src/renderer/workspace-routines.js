@@ -5,10 +5,18 @@
   const dialog=node('dialog','routine-dialog');dialog.id='routines-dialog';dialog.setAttribute('aria-labelledby','routines-title');
   const content=node('div','dialog-form'),heading=node('div','dialog-heading'),title=node('h2','','루틴 · 예약 작업');title.id='routines-title';
   heading.append(title,button('닫기',()=>dialog.close()));
-  const description=node('p','field-help','앱이 켜져 있을 때 실행합니다. 꺼진 동안 놓친 일정은 다시 켤 때 한 번만 처리하고, 담당자가 작업 중이면 해당 예약을 건너뜁니다.');
+  const description=node('p','field-help','앱이 켜져 있을 때 실행합니다. 꺼진 동안 놓친 일정은 다시 켤 때 한 번만 처리하고, 담당자가 작업 중이면 해당 예약을 건너뜁니다. 같은 실행의 재시도는 기존 요청 결과를 확인합니다. 재시도도 실패했다면 새 실패 기록에서 다시 시도하세요.');
   const toolbar=node('div','detail-actions'),list=node('div','routine-list'),error=node('p','form-error');error.setAttribute('role','alert');
   const webhooks=window.WorkspaceWebhooksPanel({dialog,refresh:()=>render()});
   const retryOperations=new Map(),retryPending=new Set(),retried=new Set();
+  async function retryOperation(routineId,runId){
+    const key=JSON.stringify([routineId,runId]);
+    if(!retryOperations.has(key)){
+      const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode('routine-retry:v1:'+key));
+      retryOperations.set(key,Array.from(new Uint8Array(bytes),value=>value.toString(16).padStart(2,'0')).join(''));
+    }
+    return retryOperations.get(key);
+  }
   const form=node('form','routine-editor');form.hidden=true;
   const fields={};
   function field(key,label,tag='input'){
@@ -58,6 +66,51 @@
   function date(value,timeZone){return new Date(value*1000).toLocaleString('ko-KR',{year:'numeric',month:'short',day:'numeric',hour:'2-digit',minute:'2-digit',...(timeZone?{timeZone,timeZoneName:'short'}:{})});}
   function localDate(value){const time=new Date(value*1000);return new Date(time-time.getTimezoneOffset()*60000).toISOString().slice(0,16);}
   const labels={queued:'전달 대기',accepted:'전달됨',running:'작업 중',completed:'완료',failed:'실패',interrupted:'중단',skipped:'건너뜀',waiting:'확인 대기',dispatching:'전달 중',unconfirmed:'전송 확인 필요'};
+  const historyDialog=node('dialog','routine-dialog'),historyContent=node('div','dialog-form'),historyTitle=node('h2','','보존 실행 이력'),historyRows=node('div'),historyError=node('p','form-error'),historyStatus=node('p','field-help'),historyActions=node('div','dialog-actions');
+  historyTitle.id='routine-history-title';historyDialog.setAttribute('aria-labelledby',historyTitle.id);historyError.setAttribute('role','alert');historyStatus.setAttribute('role','status');
+  let historyTarget=null,historyVersion=0,historyBusy=false,historyPositions=[null],historyIndex=0,historyNext=null;
+  const historyBack=button('이전',()=>loadHistory(historyPositions[historyIndex-1],historyIndex-1)),historyForward=button('다음',()=>loadHistory(historyNext,historyIndex+1)),historyRefresh=button('처음부터 새로고침',()=>loadHistory(null,0));
+  historyActions.append(historyBack,historyForward,historyRefresh,button('닫기',()=>historyDialog.close()));
+  historyContent.append(historyTitle,node('p','field-help','보존된 실행을 50개씩 조회합니다. 종료 이력은 최근 20개만 유지하며, 전달 중이거나 복구에 필요한 기록은 더 오래 남을 수 있습니다. 실패·중단 기록은 현재 설정과 기존 승인 조건으로 명시적으로 다시 시도할 수 있습니다.'),historyStatus,historyError,historyRows,historyActions);historyDialog.append(historyContent);document.body.append(historyDialog);
+  function syncHistory(){historyBack.disabled=historyBusy||historyIndex===0;historyForward.disabled=historyBusy||!historyNext;historyRefresh.disabled=historyBusy;}
+  async function loadHistory(cursor,index){
+    if(historyBusy||!historyTarget||index<0||index>historyIndex&&!cursor)return;
+    const target=historyTarget,current=++historyVersion;historyBusy=true;historyError.textContent='';historyStatus.textContent='실행 이력 조회 중…';syncHistory();
+    try{
+      const result=await api('workspace.routine.history',{id:target.id,cursor});
+      if(current!==historyVersion||!historyDialog.open||historyTarget!==target)return;
+      const rows=[];
+      for(const run of result.items){
+        const row=node('section','routine-row');row.append(node('strong','',labels[run.status]||run.status),node('p','field-help',date(run.createdAt)+(run.retryOf?' · 명시적 재시도':'')));
+        if(run.error)row.append(node('p','detail-path',run.error));
+        if(run.event?.type==='document.saved')row.append(node('p','field-help','문서 저장 버전 '+run.event.revision));
+        if(run.event?.type==='webhook')row.append(node('p','field-help','웹훅 이벤트'));
+        const timeRetry=!target.trigger&&!run.event,eventRetry=target.enabled&&run.event?.type===target.trigger?.type&&['webhook','document.saved'].includes(run.event?.type)&&(run.event.type!=='document.saved'||run.event.documentId===target.trigger.documentId);
+        if(['failed','interrupted'].includes(run.status)&&(timeRetry||eventRetry)){
+          const retryNote=node('p','field-help',retried.has(run.id)?'재시도 요청을 만들었습니다. 처음부터 새로고침해 새 실행을 확인하세요.':'');
+          const retry=button('이 실행 다시 시도',async()=>{
+            if(historyBusy||retryPending.has(run.id)||retried.has(run.id))return;
+            const detail=run.event?.type==='document.saved'?'기록된 문서 버전 '+run.event.revision+'을 사용하며 해당 버전이 없으면 거절합니다.':eventRetry?'기록된 외부 이벤트를 다시 사용합니다.':'자동 실행 설정과 다음 예약 시각은 바꾸지 않습니다.';
+            if(!confirm('이 실패/중단 기록을 현재 루틴 설정으로 다시 실행할까요? 외부 동작이 중복될 수 있으며 기존 승인 조건을 적용합니다. '+detail))return;
+            retryPending.add(run.id);retry.disabled=true;historyError.textContent='';
+            const requestVersion=historyVersion;
+            try{
+              await api('workspace.routine.retry',{id:target.id,runId:run.id,operationId:await retryOperation(target.id,run.id)});retried.add(run.id);
+              if(requestVersion===historyVersion&&historyDialog.open&&historyTarget===target)retryNote.textContent='재시도 요청을 만들었습니다. 처음부터 새로고침해 새 실행을 확인하세요.';
+            }catch(reason){if(requestVersion===historyVersion&&historyDialog.open&&historyTarget===target)historyError.textContent=reason.message;}
+            finally{retryPending.delete(run.id);retry.disabled=retried.has(run.id);}
+          });retry.disabled=retryPending.has(run.id)||retried.has(run.id);row.append(retryNote,retry);
+        }
+        if(run.messageId)row.append(button('대화 열기',()=>{historyDialog.close();dialog.close();window.dispatchEvent(new CustomEvent('workspace:open-conversation',{detail:run.conversationId||target.conversationId}));}));
+        rows.push(row);
+      }
+      if(index===0)historyPositions=[null];else historyPositions[index]=cursor;
+      historyIndex=index;historyNext=result.nextCursor;historyRows.replaceChildren(...rows);if(!rows.length)historyRows.append(node('p','field-help','보존된 실행 기록이 없습니다.'));historyStatus.textContent=(index+1)+'페이지 · '+rows.length+'개';
+    }catch(reason){if(current===historyVersion&&historyDialog.open){historyError.textContent=reason.message;historyStatus.textContent='이력을 불러오지 못했습니다. 기존 목록은 유지합니다.';}}
+    finally{if(current===historyVersion){historyBusy=false;syncHistory();}}
+  }
+  function showHistory(routine){historyTarget=routine;historyPositions=[null];historyIndex=0;historyNext=null;historyRows.replaceChildren();historyTitle.textContent=routine.title+' · 보존 실행 이력';historyDialog.showModal();loadHistory(null,0);}
+  historyDialog.addEventListener('close',()=>{historyVersion++;historyBusy=false;historyTarget=null;historyRows.replaceChildren();historyPositions=[null];historyIndex=0;historyNext=null;});
   async function load(){
     const current=++version;error.textContent='';
     try{const [items,data,library,pages,calendars]=await Promise.all([api('workspace.routine.list'),api('workspace.snapshot'),api('workspace.skill.list'),api('workspace.document.list'),api('workspace.routine.calendars')]);if(current!==version)return;routines=items;snapshot=data;skills=library;documents=pages;calendarInfo=calendars;render();}
@@ -94,15 +147,15 @@
         if(documentChanged)row.append(node('p','field-help','현재 대상 문서가 달라 이 기록을 다시 실행할 수 없습니다.'));
         if(!routine.trigger&&!run.event&&['failed','interrupted'].includes(run.status)){
           if(retried.has(run.id))row.append(node('p','field-help','재시도 요청을 만들었습니다. 새 실행 이력을 확인하세요.'));
-          else{const retry=button('이 예약 다시 시도',async()=>{if(retryPending.has(run.id)||!confirm('이 실패/중단 기록을 현재 루틴 설정으로 한 번 다시 실행할까요? 자동 실행 설정과 다음 예약 시각은 바꾸지 않습니다. 이전 외부 동작이 중복될 수 있으며 기존 승인 조건을 적용합니다.'))return;retryPending.add(run.id);retry.disabled=true;error.textContent='';try{if(!retryOperations.has(run.id))retryOperations.set(run.id,crypto.randomUUID());await api('workspace.routine.retry',{id:routine.id,runId:run.id,operationId:retryOperations.get(run.id)});retried.add(run.id);await load();}catch(reason){error.textContent=reason.message;}finally{retryPending.delete(run.id);retry.disabled=false;}});retry.disabled=retryPending.has(run.id);row.append(retry);}
+          else{const retry=button('이 예약 다시 시도',async()=>{if(retryPending.has(run.id)||!confirm('이 실패/중단 기록을 현재 루틴 설정으로 한 번 다시 실행할까요? 자동 실행 설정과 다음 예약 시각은 바꾸지 않습니다. 이전 외부 동작이 중복될 수 있으며 기존 승인 조건을 적용합니다.'))return;retryPending.add(run.id);retry.disabled=true;error.textContent='';try{await api('workspace.routine.retry',{id:routine.id,runId:run.id,operationId:await retryOperation(routine.id,run.id)});retried.add(run.id);await load();}catch(reason){error.textContent=reason.message;}finally{retryPending.delete(run.id);retry.disabled=false;}});retry.disabled=retryPending.has(run.id);row.append(retry);}
         }
         if(routine.enabled&&['webhook','document.saved'].includes(routine.trigger?.type)&&run.event?.type===routine.trigger.type&&!documentChanged&&['failed','interrupted'].includes(run.status)){
           if(retried.has(run.id))row.append(node('p','field-help','재시도 요청을 만들었습니다. 새 실행 이력을 확인하세요.'));
-          else{const documentRetry=run.event.type==='document.saved',retry=button(documentRetry?'이 문서 버전 다시 시도':'이 이벤트 다시 시도',async()=>{const source=documentRetry?'기록된 문서 저장 버전 '+run.event.revision+'을':'저장된 이벤트를';if(retryPending.has(run.id)||!confirm(source+' 현재 루틴 설정으로 다시 실행할까요? 외부 동작이 중복될 수 있습니다. 최소 간격·일일 한도와 기존 승인 조건을 적용합니다.'+(documentRetry?' 기록된 문서 버전이 없으면 최신 버전으로 대체하지 않고 거절합니다.':'')))return;retryPending.add(run.id);retry.disabled=true;error.textContent='';try{if(!retryOperations.has(run.id))retryOperations.set(run.id,crypto.randomUUID());await api('workspace.routine.retry',{id:routine.id,runId:run.id,operationId:retryOperations.get(run.id)});retried.add(run.id);await load();}catch(reason){error.textContent=reason.message;}finally{retryPending.delete(run.id);retry.disabled=false;}});retry.disabled=retryPending.has(run.id);row.append(retry);}
+          else{const documentRetry=run.event.type==='document.saved',retry=button(documentRetry?'이 문서 버전 다시 시도':'이 이벤트 다시 시도',async()=>{const source=documentRetry?'기록된 문서 저장 버전 '+run.event.revision+'을':'저장된 이벤트를';if(retryPending.has(run.id)||!confirm(source+' 현재 루틴 설정으로 다시 실행할까요? 외부 동작이 중복될 수 있습니다. 최소 간격·일일 한도와 기존 승인 조건을 적용합니다.'+(documentRetry?' 기록된 문서 버전이 없으면 최신 버전으로 대체하지 않고 거절합니다.':'')))return;retryPending.add(run.id);retry.disabled=true;error.textContent='';try{await api('workspace.routine.retry',{id:routine.id,runId:run.id,operationId:await retryOperation(routine.id,run.id)});retried.add(run.id);await load();}catch(reason){error.textContent=reason.message;}finally{retryPending.delete(run.id);retry.disabled=false;}});retry.disabled=retryPending.has(run.id);row.append(retry);}
         }
         history.append(row);
       }
-      if(!routine.history.length)history.append(node('p','muted','아직 실행한 기록이 없습니다.'));section.append(history);list.append(section);
+      if(!routine.history.length)history.append(node('p','muted','아직 실행한 기록이 없습니다.'));history.append(button('보존 실행 이력 조회',()=>showHistory(routine)));section.append(history);list.append(section);
     }
     if(!routines.length)list.append(node('p','detail-path','반복해서 맡길 일을 루틴으로 저장하세요. 먼저 지금 실행으로 결과를 확인한 뒤 예약을 켤 수 있습니다.'));
   }

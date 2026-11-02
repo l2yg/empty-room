@@ -7,14 +7,14 @@
   const deviceLabel=node('label','마이크'),device=node('select'),preview=node('audio');deviceLabel.append(device);preview.controls=true;preview.hidden=true;preview.className='file-media';preview.setAttribute('aria-label','녹음한 음성 메모 미리 듣기');
   let previewUrl=null,deviceVersion=0,sourceFile=null,fileCheck=null,pickerVersion=-1,wavSource=null;
   function releaseWave(){const source=wavSource;wavSource=null;if(source)window.room.request('workspace.speech.wav.release',{token:source.token}).catch(()=>{});}
-  function clearPreview(){preview.pause();preview.removeAttribute('src');preview.load();preview.hidden=true;if(previewUrl)URL.revokeObjectURL(previewUrl);previewUrl=null;}
+  function clearPreview(resetReview=true){if(resetReview)reviewRecord=null;wavePlaying=null;preview.pause();preview.removeAttribute('src');preview.load();preview.hidden=true;if(previewUrl)URL.revokeObjectURL(previewUrl);previewUrl=null;}
   async function loadDevices(){const current=++deviceVersion,previous=device.value;try{const devices=await navigator.mediaDevices?.enumerateDevices();if(current!==deviceVersion||!dialog.open)return;const initial=node('option','기본 마이크');initial.value='';device.replaceChildren(initial);for(const [index,item]of (devices||[]).filter(item=>item.kind==='audioinput'&&item.deviceId).entries()){const option=node('option',item.label||'마이크 '+(index+1));option.value=item.deviceId;device.append(option);}if([...device.options].some(option=>option.value===previous))device.value=previous;else if(previous){const missing=node('option','선택한 마이크 · 연결 끊김');missing.value=previous;device.append(missing);device.value=previous;}}catch{if(current===deviceVersion&&dialog.open)error.textContent='마이크 목록을 읽지 못했습니다. 기본 마이크를 사용하거나 권한을 확인하세요.';}}
   let stream=null,recorder=null,chunks=[],size=0,timer=null,started=0,version=0,conversationId=null,pending=false,saving=false,discard=false,recorded=null;
   let audioContext=null,destination=null,inputNode=null,switching=false,switchVersion=0,activeDevice='';
   const tools=node('div');tools.className='dialog-actions';const start=button('녹음 시작',record),stop=button('녹음 중지',stopRecording),attach=button('첨부하기',save),close=button('취소',cancel);tools.append(start,stop,attach,close);form.append(title,help,status,error,tools);dialog.append(form);document.body.append(dialog);
   form.insertBefore(deviceLabel,status);form.insertBefore(preview,tools);
   const speech=node('fieldset'),languageLabel=node('label','전사 언어'),language=node('select'),reviewLabel=node('label','전사문 확인'),review=node('textarea'),speechHint=node('p','언어 확인을 누르면 이 PC에 설치된 Windows 음성 인식 언어를 조회합니다. 앱은 외부 전사 API를 호출하지 않습니다. 인식 엔진과 언어 설치 여부에 따라 사용할 수 없거나 정확도가 다를 수 있습니다.');speechHint.className='field-help';review.rows=6;review.maxLength=20000;languageLabel.append(language);reviewLabel.append(review);
-  let speechJob=null,speechVersion=0,speechBusy=false,inserted=false,speechProgress=null,speechConversion=null,speechTask=null;
+  let speechJob=null,speechVersion=0,speechBusy=false,inserted=false,speechProgress=null,speechConversion=null,speechTask=null,reviewRecord=null,reviewSaving=false;
   async function convertAudio(operation){
     if(speechConversion)throw new Error('이전 음성 변환이 끝날 때까지 기다려주세요.');
     const job={version:speechVersion};speechConversion=job;
@@ -22,20 +22,85 @@
     finally{if(speechConversion===job){speechConversion=null;if(job.version!==speechVersion&&!speechJob&&!speechTask){speechBusy=false;if(dialog.open)status.textContent='음성 변환 중단 정리가 끝났습니다. 기존 음성과 전사문은 유지합니다.';sync();}}}
   }
   const partial=node('details'),partialTitle=node('summary'),partialLabel=node('label','완료한 구간의 원문'),partialText=node('textarea'),usePartial=button('완료한 구간을 전사문에 반영',()=>{
-    if(speechBusy||saving||!currentProgress()?.parts.length)return;if(review.value&&!confirm('현재 전사문을 완료한 구간의 결과로 바꿀까요?'))return;review.value=speechProgress.parts.join('\n');inserted=false;status.textContent=speechProgress.parts.length===speechProgress.total?'전체 전사문을 다시 반영했습니다. 내용을 확인하세요.':'부분 전사문 반영 · 아직 전체 전사가 아닙니다. 내용을 확인하세요.';sync();
+    if(speechBusy||saving||!currentProgress()?.parts.length)return;if(review.value&&!confirm('현재 전사문을 완료한 구간의 결과로 바꿀까요?'))return;review.value=speechProgress.parts.join('\n');reviewRecord=null;inserted=false;status.textContent=speechProgress.parts.length===speechProgress.total?'전체 전사문을 다시 반영했습니다. 내용을 확인하세요.':'부분 전사문 반영 · 아직 전체 전사가 아닙니다. 내용을 확인하세요.';sync();
   });partialText.rows=4;partialText.readOnly=true;partialLabel.append(partialText);partial.append(partialTitle,node('p','완료한 구간은 이 PC에 보관합니다. 같은 원본 파일·언어·대화에서 다시 전사하면 보관한 다음 구간부터 이어갑니다. 원본 오디오는 새로 복사하지 않습니다.'),partialLabel,usePartial);
   function currentProgress(){return speechProgress?.input===(wavSource||sourceFile||chunks)&&speechProgress.culture===language.value?speechProgress:null;}
-  function syncProgress(){const progress=currentProgress(),incomplete=!!progress?.parts.length&&progress.parts.length<progress.total;partial.hidden=!progress?.parts.length;partialTitle.textContent='완료한 구간 '+(progress?.parts.length||0)+' / '+(progress?.total||0);const text=progress?.parts.join('\n')||'';if(partialText.value!==text)partialText.value=text;usePartial.disabled=speechBusy||saving||!progress?.parts.length;transcribe.textContent=incomplete?'이어서 로컬 전사':'로컬 전사';restartSpeech.hidden=!incomplete;restartSpeech.disabled=speechBusy||saving||pending||!!recorder;}
+  function syncProgress(){syncReview();const progress=currentProgress(),incomplete=!!progress?.parts.length&&progress.parts.length<progress.total;partial.hidden=!progress?.parts.length;partialTitle.textContent='완료한 구간 '+(progress?.parts.length||0)+' / '+(progress?.total||0);const text=progress?.parts.join('\n')||'';if(partialText.value!==text)partialText.value=text;usePartial.disabled=speechBusy||saving||!progress?.parts.length;transcribe.textContent=incomplete?'이어서 로컬 전사':'로컬 전사';restartSpeech.hidden=!incomplete;restartSpeech.disabled=speechBusy||saving||pending||!!recorder;}
   language.onchange=()=>syncProgress();
   const restartSpeech=button('처음부터 다시 전사',()=>transcribeRecording(true));
   const fileInput=node('input');fileInput.type='file';fileInput.accept='audio/*,.weba';fileInput.hidden=true;form.append(fileInput);const chooseFile=button('음성 파일 선택',()=>{pickerVersion=version;fileInput.click();});fileInput.onchange=()=>{const file=fileInput.files?.[0];fileInput.value='';if(file&&dialog.open&&pickerVersion===version)loadAudioFile(file);};
   const speechActions=node('div');speechActions.className='dialog-actions';const languages=button('전사 언어 확인',loadLanguages),transcribe=button('로컬 전사',transcribeRecording),speechStop=button('음성 처리 중단',cancelSpeech),insert=button('작성창에 넣기',insertText);speechActions.append(chooseFile,languages,transcribe,speechStop,insert);speech.append(node('legend','로컬 전사'),speechHint,node('p','파일은 최대 10분·16MB까지 선택할 수 있습니다. 구간 경계의 단어는 결과를 확인하세요. 전체 처리가 끝난 뒤 전사문을 교체하며 실패/중단 시 이전 전사문을 유지합니다. 선택 원본은 변경하거나 자동 첨부하지 않습니다.'),languageLabel,speechActions,reviewLabel);form.insertBefore(speech,tools);review.oninput=()=>{inserted=false;sync();};
   speechActions.insertBefore(restartSpeech,speechStop);speech.append(partial);
-  const chooseWave=button('긴 PCM WAV 선택',async()=>{if(speechBusy||pending||saving||recorder)return;if((wavSource||sourceFile||chunks.length||review.value)&&!confirm('현재 음성과 전사문을 선택한 WAV로 바꿀까요? 읽기 실패 시 기존 내용을 유지합니다.'))return;const current=++speechVersion;speechBusy=true;error.textContent='';status.textContent='긴 WAV 선택 확인 중…';sync();try{const source=await window.room.request('workspace.speech.wav.select',{});if(current!==speechVersion||!dialog.open){if(source.selected)window.room.request('workspace.speech.wav.release',{token:source.token}).catch(()=>{});return;}if(source.selected){releaseWave();clearPreview();wavSource=source;sourceFile=null;chunks=[];recorded=null;review.value='';speechProgress=null;inserted=false;status.textContent='긴 WAV · '+source.name+' · '+Math.ceil(source.duration)+'초 · 선택 시점의 오디오를 사용합니다.';}}catch(reason){if(current===speechVersion&&dialog.open)error.textContent=reason.message;}finally{if(current===speechVersion){speechBusy=false;sync();}}});speechActions.insertBefore(chooseWave,languages);speech.append(node('p','긴 WAV는 16kHz 모노 16비트 PCM, 최대 64MiB(약 35분)를 지원합니다. 선택 시점의 오디오를 메모리에 보관해 2분씩 전사하며 브라우저 전체 디코딩이나 디스크 복사를 하지 않습니다. 원본을 바꾸면 다시 선택하세요.'));
+  const chooseWave=button('긴 PCM WAV 선택',async()=>{if(speechBusy||pending||saving||recorder)return;if((wavSource||sourceFile||chunks.length||review.value)&&!confirm('현재 음성과 전사문을 선택한 WAV로 바꿀까요? 읽기 실패 시 기존 내용을 유지합니다.'))return;const current=++speechVersion;speechBusy=true;error.textContent='';status.textContent='긴 WAV 선택 확인 중…';sync();try{const source=await window.room.request('workspace.speech.wav.select',{});if(current!==speechVersion||!dialog.open){if(source.selected)window.room.request('workspace.speech.wav.release',{token:source.token}).catch(()=>{});return;}if(source.selected){releaseWave();clearPreview();wavSource=source;sourceFile=null;chunks=[];recorded=null;review.value='';speechProgress=null;inserted=false;status.textContent='긴 WAV · '+source.name+' · '+Math.ceil(source.duration)+'초 · 선택 시점의 오디오를 사용합니다.';}}catch(reason){if(current===speechVersion&&dialog.open)error.textContent=reason.message;}finally{if(current===speechVersion){speechBusy=false;sync();}}});speechActions.insertBefore(chooseWave,languages);speech.append(node('p','긴 WAV는 기본/확장 정수 PCM, 최대 64MiB·1시간을 지원합니다. 선택 시점의 오디오를 메모리에 보관해 2분씩 16kHz 모노로 변환·전사합니다. 전체 파일을 브라우저에서 디코딩하거나 디스크에 복사하지 않습니다. 실제 최대 길이는 파일 형식과 용량에 따라 다릅니다. 원본을 바꾸면 다시 선택하세요.'));
   const storedResults=node('details'),storedSummary=node('summary','이 PC에 보관한 전사 결과'),storedRows=node('div'),storedOpen=button('보관 결과 불러오기',loadStored);let storedBusy=false,storedVersion=0;storedResults.append(storedSummary,storedOpen,storedRows);speech.append(storedResults);
+  const saveReview=button('편집본 보관',async()=>{
+    if(!reviewRecord||speechBusy||saving||reviewSaving)return;
+    const record=reviewRecord,text=review.value,target=conversationId;reviewSaving=true;saving=true;error.textContent='';sync();
+    try{
+      const item=await window.room.request('workspace.speech.draft.review',{conversationId:target,fingerprint:record.fingerprint,culture:record.culture,expectedRevision:record.revision,text});
+      if(!dialog.open||target!==conversationId||reviewRecord!==record)return;
+      reviewRecord=item;status.textContent='편집본을 이 PC에 보관했습니다. 인식 원문은 유지합니다.';
+    }catch(reason){if(dialog.open&&target===conversationId&&reviewRecord===record)error.textContent=reason.message;}
+    finally{reviewSaving=false;saving=false;sync();}
+  });speechActions.append(saveReview);
+  speech.append(node('p','보관한 결과를 전사문으로 불러오거나 전사를 마친 뒤 편집본 보관을 누르세요. 최신 편집본 하나를 저장하며, 인식 원문과 별도로 유지합니다. 입력만으로는 자동 저장되지 않습니다.'));
+  const wavePreview=node('div'),waveLabel=node('label','긴 WAV 미리 듣기 구간'),waveSegment=node('select'),waveListen=button('선택 구간 준비',previewWave),waveContinue=node('input'),waveContinueLabel=node('label');let waveChoiceToken=null,wavePlaying=null;waveContinue.type='checkbox';waveContinueLabel.className='check-row';waveContinueLabel.append(waveContinue,document.createTextNode('구간 이어 듣기'));waveLabel.append(waveSegment);wavePreview.append(waveLabel,waveListen,waveContinueLabel,node('p','한 번에 최대 2분만 준비합니다. 이어 듣기를 켜면 재생을 마친 뒤 다음 구간을 준비해 재생합니다. 구간 전환에 잠시 간격이 생길 수 있습니다. 전사문과 완료 구간은 바꾸지 않습니다.'));wavePreview.hidden=true;speech.append(wavePreview);
+  waveSegment.onchange=()=>{wavePlaying=null;preview.pause();};
+  preview.addEventListener('ended',()=>{
+    if(!waveContinue.checked||!wavePlaying||wavePlaying.token!==wavSource?.token||speechBusy||saving||pending||recorder||!dialog.open)return;
+    const next=wavePlaying.index+1;if(next>=waveSegment.options.length){status.textContent='긴 WAV 이어 듣기를 마쳤습니다.';return;}
+    waveSegment.value=String(next);previewWave(true);
+  });
+  function syncWavePreview(){
+    wavePreview.hidden=!wavSource;waveContinue.disabled=waveSegment.disabled=waveListen.disabled=!wavSource||speechBusy||saving||pending||!!recorder;
+    if(waveChoiceToken!==wavSource?.token){waveChoiceToken=wavSource?.token;waveContinue.checked=false;waveSegment.replaceChildren();if(wavSource)for(const [index,segment]of window.WorkspaceSpeechAudio.segments(wavSource.duration,3600).entries()){const option=node('option',(index+1)+'구간 · '+segment.offset+'~'+Math.ceil(segment.offset+segment.duration)+'초');option.value=String(index);waveSegment.append(option);}}
+  }
+  async function previewWave(continuePlayback=false){
+    if(!wavSource||speechBusy||saving||pending||recorder)return;
+    const source=wavSource,index=Number(waveSegment.value),current=++speechVersion,task={version:current};speechTask=task;speechBusy=true;error.textContent='';status.textContent='WAV 미리 듣기 구간 준비 중…';preview.pause();sync();
+    try{
+      const value=await window.room.request('workspace.speech.wav.segment',{token:source.token,index});
+      if(current!==speechVersion||!dialog.open||wavSource!==source)return;
+      if(value.fingerprint!==source.fingerprint)throw new Error('WAV 원본 선택을 확인하지 못했습니다. 다시 선택해주세요.');
+      let blob;
+      if(value.bytes instanceof Uint8Array)blob=window.WorkspaceSpeechAudio.pcmWave(value.bytes);
+      else if(value.wave instanceof Uint8Array&&value.wave.byteLength>0&&value.wave.byteLength<=64*1024*1024)blob=new Blob([value.wave],{type:'audio/wav'});
+      else throw new Error('미리 들을 WAV 구간을 읽지 못했습니다.');
+      clearPreview(false);previewUrl=URL.createObjectURL(blob);preview.src=previewUrl;preview.hidden=false;status.textContent='WAV '+(index+1)+'구간 준비 완료 · 재생 버튼을 누르세요.';
+      wavePlaying={token:source.token,index};
+      if(continuePlayback===true){await preview.play();if(current!==speechVersion||!dialog.open||wavSource!==source)preview.pause();else status.textContent='WAV '+(index+1)+'구간 이어 듣기 중';}
+    }catch(reason){if(current===speechVersion&&dialog.open)error.textContent=reason.message;}
+    finally{if(speechTask===task)speechTask=null;if(!speechTask&&!speechConversion){speechBusy=false;sync();}}
+  }
+  function syncReview(){syncWavePreview();saveReview.disabled=!reviewRecord||reviewSaving||speechBusy||saving||pending||!!recorder;}
+  review.addEventListener('input',syncReview);
   async function loadStored(){
     if(speechBusy||saving||pending||recorder)return;const current=++storedVersion,target=conversationId;storedBusy=true;error.textContent='';sync();
-    try{const items=await window.room.request('workspace.speech.draft.list',{conversationId:target});if(current!==storedVersion||!dialog.open||target!==conversationId)return;storedRows.replaceChildren();for(const item of items){const row=node('section'),heading=node('strong',item.name+' · '+item.culture+' · '+item.parts.length+'/'+Math.ceil(item.duration/120)+'구간'),text=node('textarea');row.className='routine-row';text.rows=4;text.readOnly=true;text.value=item.parts.join('\n');text.setAttribute('aria-label',item.name+' 보관 전사문');const use=button('전사문으로 가져오기',()=>{if(speechBusy||storedBusy||saving)return;if(review.value&&!confirm('현재 전사문을 이 보관 결과로 바꿀까요? 원본 음성과 완료 구간은 유지합니다.'))return;review.value=text.value;inserted=false;status.textContent='보관한 전사문을 불러왔습니다. 내용을 확인한 뒤 작성창에 넣으세요.';sync();}),remove=button('보관 결과 지우기',async()=>{if(speechBusy||storedBusy||saving||!confirm('이 보관 결과를 지울까요? 현재 전사문과 원본 파일은 유지합니다.'))return;const token=++storedVersion;storedBusy=true;sync();try{await window.room.request('workspace.speech.draft.discard',{conversationId:target,fingerprint:item.fingerprint,culture:item.culture,expectedRevision:item.revision});if(token!==storedVersion||!dialog.open)return;await loadStored();}catch(reason){if(token===storedVersion&&dialog.open)error.textContent=reason.message;}finally{if(token===storedVersion){storedBusy=false;sync();}}});row.append(heading,node('p',new Date(item.updatedAt*1000).toLocaleString('ko-KR')),text,use,remove);storedRows.append(row);}if(!items.length)storedRows.append(node('p','이 대화에 보관한 전사 결과가 없습니다.'));storedResults.open=true;}catch(reason){if(current===storedVersion&&dialog.open)error.textContent=reason.message;}finally{if(current===storedVersion){storedBusy=false;sync();}}
+    try{
+      const items=await window.room.request('workspace.speech.draft.list',{conversationId:target});
+      if(current!==storedVersion||!dialog.open||target!==conversationId)return;
+      storedRows.replaceChildren();
+      for(const item of items){
+        const row=node('section'),heading=node('strong',item.name+' · '+item.culture+' · '+item.parts.length+'/'+Math.ceil(item.duration/120)+'구간'),text=node('textarea');
+        row.className='routine-row';text.rows=4;text.readOnly=true;text.value=item.parts.join('\n');text.setAttribute('aria-label',item.name+' 인식 원문');
+        const bring=edited=>{if(speechBusy||storedBusy||saving||reviewSaving)return;if(review.value&&!confirm('현재 전사문을 이 보관 결과로 바꿀까요? 원본 음성과 완료 구간은 유지합니다.'))return;review.value=edited?item.reviewText:text.value;reviewRecord=item;inserted=false;status.textContent=edited?'보관한 편집본을 불러왔습니다.':'인식 원문을 불러왔습니다.';sync();syncReview();};
+        const use=button('원문으로 가져오기',()=>bring(false)),remove=button('보관 결과 지우기',async()=>{
+          if(speechBusy||storedBusy||saving||reviewSaving||!confirm('인식 원문과 편집본을 함께 지울까요? 현재 전사문과 원본 파일은 유지합니다.'))return;
+          const token=++storedVersion;storedBusy=true;sync();
+          try{await window.room.request('workspace.speech.draft.discard',{conversationId:target,fingerprint:item.fingerprint,culture:item.culture,expectedRevision:item.revision});if(token!==storedVersion||!dialog.open)return;if(reviewRecord?.id===item.id){reviewRecord=null;syncReview();}await loadStored();}
+          catch(reason){if(token===storedVersion&&dialog.open)error.textContent=reason.message;}
+          finally{if(token===storedVersion){storedBusy=false;sync();}}
+        });
+        row.append(heading,node('p',new Date(item.updatedAt*1000).toLocaleString('ko-KR')),text,use);
+        if(typeof item.reviewText==='string'){
+          const edited=node('textarea');edited.rows=4;edited.readOnly=true;edited.value=item.reviewText;edited.setAttribute('aria-label',item.name+' 편집본');
+          row.append(node('p','최신 편집본 · '+new Date(item.reviewUpdatedAt*1000).toLocaleString('ko-KR')),edited,button('편집본으로 가져오기',()=>bring(true)));
+        }
+        row.append(remove);storedRows.append(row);
+      }
+      if(!items.length)storedRows.append(node('p','이 대화에 보관한 전사 결과가 없습니다.'));storedResults.open=true;
+    }catch(reason){if(current===storedVersion&&dialog.open)error.textContent=reason.message;}
+    finally{if(current===storedVersion){storedBusy=false;sync();}}
   }
   function sync(){syncProgress();start.disabled=pending||saving||!!recorder||speechBusy;device.disabled=pending||saving||switching||!!recorder&&recorder.state!=='recording';stop.disabled=!recorder||recorder.state!=='recording';attach.disabled=saving||pending||!!recorder||!chunks.length||speechBusy||!!sourceFile||!!wavSource;close.disabled=saving;languages.disabled=speechBusy||pending||saving||!!recorder;chooseFile.disabled=chooseWave.disabled=speechBusy||pending||saving||!!recorder;fileInput.disabled=chooseFile.disabled;language.disabled=speechBusy||!language.options.length;transcribe.disabled=speechBusy||pending||saving||!!recorder||!chunks.length&&!sourceFile&&!wavSource||!language.value;speechStop.disabled=!speechBusy;review.disabled=speechBusy;insert.disabled=speechBusy||saving||inserted||!review.value.trim();storedOpen.disabled=speechBusy||pending||saving||!!recorder||storedBusy;for(const button of storedRows.querySelectorAll('button'))button.disabled=speechBusy||saving||storedBusy;}
   function cancelSpeech(){speechVersion++;fileCheck?.();const id=speechJob;speechJob=null;speechBusy=!!speechConversion||!!speechTask;if(id)window.room.request('workspace.speech.cancel',{jobId:id}).catch(()=>{});if(dialog.open)status.textContent=speechBusy?'음성 처리 중단 요청 · 진행 중인 작업의 종료를 기다립니다.':'음성 처리 중단 요청 · 기존 음성과 전사문은 유지합니다.';sync();}
@@ -72,13 +137,31 @@
       for(let index=progress.parts.length;index<segments.length;index++){
         const segment=segments[index];
         if(current!==speechVersion||!dialog.open)return;status.textContent='음성 변환 중 · '+(index+1)+' / '+segments.length+'구간';
-        let bytes;if(nativeInput){const value=await window.room.request('workspace.speech.wav.segment',{token:nativeInput.token,index});if(value.fingerprint!==fingerprint)throw new Error('선택한 WAV 원본이 달라졌습니다. 다시 선택해주세요.');bytes=value.bytes;}else{const rendered=await convertAudio(async()=>{const offline=new OfflineAudioContext(1,segment.frames,16000),source=offline.createBufferSource();try{source.buffer=decoded;source.connect(offline.destination);source.start(0,segment.offset,segment.duration);return await offline.startRendering();}finally{source.disconnect();}});bytes=window.WorkspaceSpeechAudio.pcm16(rendered.getChannelData(0));}if(current!==speechVersion||!dialog.open)return;
+        let bytes;
+        if(nativeInput){
+          const value=await window.room.request('workspace.speech.wav.segment',{token:nativeInput.token,index});
+          if(current!==speechVersion||!dialog.open)return;
+          if(value.fingerprint!==fingerprint)throw new Error('선택한 WAV 원본이 달라졌습니다. 다시 선택해주세요.');
+          if(value.bytes instanceof Uint8Array)bytes=value.bytes;
+          else{
+            if(!(value.wave instanceof Uint8Array)||value.wave.byteLength>64*1024*1024)throw new Error('WAV 구간 응답을 읽지 못했습니다. 원본을 다시 선택해주세요.');
+            bytes=await convertAudio(async()=>{
+              const packet=value.wave,buffer=packet.byteOffset===0&&packet.byteLength===packet.buffer.byteLength?packet.buffer:packet.buffer.slice(packet.byteOffset,packet.byteOffset+packet.byteLength),decoder=new AudioContext({sampleRate:16000});
+              let block;
+              try{block=await decoder.decodeAudioData(buffer);}finally{await decoder.close();}
+              if(current!==speechVersion||!dialog.open)return null;
+              if(block.sampleRate!==16000||block.numberOfChannels<1||block.numberOfChannels>8||Math.abs(block.length-segment.frames)>1)throw new Error('WAV 구간의 변환 길이나 채널을 확인하지 못했습니다. 다른 PCM 형식으로 저장한 원본을 선택하세요.');
+              const offline=new OfflineAudioContext(1,segment.frames,16000),source=offline.createBufferSource();
+              try{source.buffer=block;source.connect(offline.destination);source.start();const rendered=await offline.startRendering();return window.WorkspaceSpeechAudio.pcm16(rendered.getChannelData(0));}finally{source.disconnect();}
+            });
+          }
+        }else{const rendered=await convertAudio(async()=>{const offline=new OfflineAudioContext(1,segment.frames,16000),source=offline.createBufferSource();try{source.buffer=decoded;source.connect(offline.destination);source.start(0,segment.offset,segment.duration);return await offline.startRendering();}finally{source.disconnect();}});bytes=window.WorkspaceSpeechAudio.pcm16(rendered.getChannelData(0));}if(current!==speechVersion||!dialog.open)return;
         const jobId=crypto.randomUUID();speechJob=jobId;status.textContent='로컬 전사 중 · '+(index+1)+' / '+segments.length+'구간';
         const result=await window.room.request('workspace.speech.transcribe',{jobId,culture,bytes});if(current!==speechVersion||!dialog.open)return;speechJob=null;
         progress=window.WorkspaceSpeechAudio.addPart(progress,index,result.text);speechProgress=progress;syncProgress();
         stored=await window.room.request('workspace.speech.draft.save',{...key,expectedRevision:stored.revision,duration,name:inputName,parts:progress.parts});if(current!==speechVersion||!dialog.open)return;
       }
-      const text=progress.parts.join('\n');review.value=text;inserted=false;status.textContent=text.trim()?'전체 '+segments.length+'구간 전사 완료 · 내용을 확인하고 작성창에 넣으세요.':'인식된 문장이 없습니다. 언어와 녹음 내용을 확인하세요.';
+      const text=progress.parts.join('\n');review.value=text;reviewRecord=stored;inserted=false;status.textContent=text.trim()?'전체 '+segments.length+'구간 전사 완료 · 내용을 확인하고 작성창에 넣으세요.':'인식된 문장이 없습니다. 언어와 녹음 내용을 확인하세요.';
     }catch(reason){if(current===speechVersion&&dialog.open)error.textContent=reason.message;}
     finally{if(speechTask===task)speechTask=null;if(current===speechVersion)speechJob=null;if(!speechTask&&!speechConversion){speechBusy=false;sync();}}
   }
@@ -132,6 +215,6 @@
   dialog.addEventListener('close',releaseWave);window.addEventListener('pagehide',releaseWave);
   dialog.addEventListener('close',()=>{storedVersion++;storedBusy=false;storedRows.replaceChildren();storedResults.open=false;});
   window.addEventListener('beforeunload',event=>{if(pending||recorder||chunks.length||sourceFile||wavSource||saving||speechBusy||review.value&&!inserted){event.preventDefault();event.returnValue='';}});
-  navigator.mediaDevices?.addEventListener('devicechange',()=>{if(dialog.open)loadDevices();});preview.addEventListener('error',()=>{if(previewUrl)error.textContent='녹음을 재생하지 못했습니다. 다시 녹음하거나 첨부 후 파일을 확인하세요.';});
+  navigator.mediaDevices?.addEventListener('devicechange',()=>{if(dialog.open)loadDevices();});preview.addEventListener('error',()=>{if(previewUrl)error.textContent='선택한 음성을 재생하지 못했습니다. 다른 구간이나 지원되는 음성 형식으로 다시 선택하세요. 전사문은 유지합니다.';});
   const open=button('음성 메모',()=>{conversationId=document.querySelector('#composer').dataset.conversationId;if(!conversationId)return;error.textContent='';status.textContent='녹음 준비';dialog.showModal();sync();loadDevices();});document.querySelector('.composer-tools').append(open);sync();
 })();

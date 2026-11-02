@@ -13,7 +13,8 @@
   const create = button('새 문서', () => { if (canLeave()) show(null); }); create.id = 'document-create';
   const query = node('input'); query.id = 'document-search'; query.type = 'search'; query.maxLength = 500; query.placeholder = '이름·본문 검색';
   const pending = node('nav', 'documents-list'); pending.setAttribute('aria-label', '검토할 문서 초안');
-  const pinnedOnly=node('input');pinnedOnly.type='checkbox';pinnedOnly.id='documents-pinned-only';const pinnedLabel=label('고정한 문서만',pinnedOnly);pinnedLabel.className='check-row';sidebar.append(create, label('문서 검색', query),pinnedLabel, pending, list);pinnedOnly.onchange=()=>refreshList();
+  const pageNavigation=node('div','detail-actions'),pageStatus=node('p','field-help'),previousPage=button('이전 50개',()=>refreshList(Math.max(0,listOffset-50))),nextPage=button('다음 50개',()=>{if(listNext!==null)refreshList(listNext);}),firstPage=button('처음부터 새로고침',()=>refreshList());pageStatus.setAttribute('role','status');pageNavigation.append(previousPage,nextPage,firstPage);
+  const pinnedOnly=node('input');pinnedOnly.type='checkbox';pinnedOnly.id='documents-pinned-only';const pinnedLabel=label('고정한 문서만',pinnedOnly);pinnedLabel.className='check-row';sidebar.append(create, label('문서 검색', query),pinnedLabel, pending, list,pageNavigation,pageStatus);pinnedOnly.onchange=()=>refreshList();
   const editor = node('form', 'document-editor'); editor.hidden = true;
   const name = node('input'); name.id = 'document-name'; name.required = true; name.maxLength = 200;
   const body = node('textarea'); body.id = 'document-body'; body.maxLength = 200000; body.rows = 14; body.spellcheck = false;
@@ -43,11 +44,13 @@
   const main = node('div'); main.append(empty, editor); layout.append(sidebar, main); content.append(heading, label('대화', scope), layout, error); dialog.append(content); document.body.append(dialog);
   const markdown = window.markdownit({ html: false, linkify: true, breaks: true });
   let conversations = [], conversationId = '', record = null, baseline = null, proposal = null, busy = false, epoch = 0, listing = 0, historyEpoch = 0, chosenVersion = null, deleted = false;
+  let listOffset=0,listNext=null,listBusy=false,listSignature=null;
   function dirty() { return baseline && (name.value !== baseline.title || body.value !== baseline.body); }
   function archived() { return conversations.find(item => item.id === conversationId)?.archived === true; }
   function canLeave() { return !busy && (!dirty() || confirm('저장하지 않은 변경을 버릴까요?')); }
   function requestClose() { if (canLeave()) dialog.close(); }
   function update() {
+    pageNavigation.hidden=!conversationId;previousPage.disabled=busy||listBusy||listOffset===0;nextPage.disabled=firstPage.disabled=busy||listBusy;nextPage.hidden=listNext===null;
     const readonly = archived() || deleted || record?.readOnlyShared===true;
     name.readOnly = body.readOnly = readonly; name.disabled = body.disabled = busy;
     save.disabled = busy || readonly || (!dirty() && !proposal) || !name.value.trim();
@@ -83,16 +86,20 @@
   }
   function reset() { epoch++; historyEpoch++; record = baseline = chosenVersion = proposal = null; editor.hidden = true; empty.hidden = false; conflict.hidden = history.hidden = true; error.textContent = ''; update(); }
   function renderSelection() { for (const row of list.querySelectorAll('button[data-id]')) row.setAttribute('aria-pressed', String(row.dataset.id === record?.id)); }
-  async function refreshList() {
-    const token = ++listing, id = conversationId;
-    if (!id) { pending.replaceChildren(); list.replaceChildren(node('p', 'detail-path', '에이전트와 대화를 만든 뒤 문서를 작성하세요.')); return; }
+  async function refreshList(offset=0) {
+    if(offset!==0&&listBusy)return;
+    const token = ++listing, id = conversationId,searchText=query.value,pinned=pinnedOnly.checked,signature=JSON.stringify([id,searchText,pinned]);
+    if(listSignature!==signature){listOffset=0;listNext=null;pending.replaceChildren();list.replaceChildren();}
+    if (!id) { listBusy=false;update();pageStatus.textContent='';pending.replaceChildren(); list.replaceChildren(node('p', 'detail-path', '에이전트와 대화를 만든 뒤 문서를 작성하세요.')); return; }
+    listBusy=true;pageStatus.textContent='문서 목록 조회 중…';update();
     try {
-      const [items, proposals] = await Promise.all([api('search', { conversationId: id, query: query.value }), api('proposals', { conversationId: id })]); if (token !== listing || id !== conversationId || !dialog.open) return;
-      const visible=items.filter(item=>!pinnedOnly.checked||item.pinned);
+      const [page, proposals] = await Promise.all([api('page', { conversationId: id, query: searchText,offset,pinnedOnly:pinned }), api('proposals', { conversationId: id })]); if (token !== listing || id !== conversationId || !dialog.open||searchText!==query.value||pinned!==pinnedOnly.checked) return;
+      const visible=page.items;listOffset=offset;listNext=page.nextOffset;listSignature=signature;pageStatus.textContent=(Math.floor(offset/50)+1)+'페이지 · '+visible.length+'개 문서';
       list.replaceChildren(...visible.map(item => { const row = button('', () => { if (canLeave()) loadDocument(item.id); }, 'document-row'); row.dataset.id = item.id; row.append(node('strong', '', item.title), node('small', '', '버전 ' + item.revision + ' · ' + new Date(item.updatedAt * 1000).toLocaleString('ko-KR'))); if (query.value) row.append(node('small', '', item.excerpt));const pin=button(item.pinned?'고정 해제':'고정',async()=>{pin.disabled=true;try{await api('pin',{id:item.id,pinned:!item.pinned});await refreshList();}catch(reason){error.textContent=reason.message;}finally{pin.disabled=false;}});pin.setAttribute('aria-label',item.title+' '+(item.pinned?'고정 해제':'고정'));pin.setAttribute('aria-pressed',String(!!item.pinned));const wrapper=node('div','document-list-item');wrapper.append(row,pin);return wrapper; }));
       pending.replaceChildren(...(proposals.length ? [node('h3', '', '검토할 문서 초안')] : []), ...proposals.map(item => button(item.title + ' · ' + (item.targetId ? '수정 제안' : '새 문서'), () => { if (canLeave()) reviewProposal(item.id); }, 'document-row')));
       if (!visible.length) list.append(node('p', 'detail-path',pinnedOnly.checked?'이 범위에 고정한 문서가 없습니다.':query.value ? '검색 조건에 맞는 문서가 없습니다.' : '아직 문서가 없습니다. 새 문서로 내용을 정리하세요.')); renderSelection();
-    } catch (reason) { if (token === listing) error.textContent = reason.message; }
+    } catch (reason) { if (token === listing){error.textContent = reason.message;pageStatus.textContent='목록을 불러오지 못했습니다. 같은 범위의 이전 목록과 페이지는 유지합니다.';} }
+    finally{if(token===listing){listBusy=false;update();}}
   }
   async function loadDocument(id) {
     const token = ++epoch; error.textContent = ''; busy = true; update();
@@ -191,7 +198,7 @@
   });
   versionSelect.onchange = readVersion;
   dialog.addEventListener('cancel', event => { event.preventDefault(); requestClose(); });
-  dialog.addEventListener('close', () => { epoch++; listing++; historyEpoch++; launch.focus(); });
+  dialog.addEventListener('close', () => { epoch++; listing++; historyEpoch++;listBusy=false;clearTimeout(searchTimer); launch.focus(); });
   window.addEventListener('beforeunload', event => { if (dialog.open && (dirty() || busy)) { event.preventDefault(); event.returnValue = ''; } });
   dialog.addEventListener('keydown', event => { if ((event.ctrlKey || event.metaKey) && ['s', 'k', 'n'].includes(event.key.toLowerCase())) { event.preventDefault(); event.stopPropagation(); if (event.key.toLowerCase() === 's') saveDocument(); } });
   preview.addEventListener('click', event => { const link = event.target.closest('a'); if (link) { event.preventDefault(); window.room.request('workspace.link.open', { url: link.href }).catch(reason => { error.textContent = reason.message; }); } });

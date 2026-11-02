@@ -37,12 +37,18 @@ from apps.domains.workspace_teams import WorkspaceTeams
 class AgentWorkspace:
     def __init__(self, db, emit):
         self.db = db
+        self.db.create_function("workspace_casefold", 1, lambda value: value.casefold() if isinstance(value, str) else "")
         self.emit = emit
         self.memory = ProjectMemory(db)
         self.db.execute("CREATE TABLE IF NOT EXISTS workspace_objects (kind TEXT NOT NULL, id TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(kind,id))")
         self.db.execute("CREATE TABLE IF NOT EXISTS workspace_operations (id TEXT PRIMARY KEY, message_id TEXT NOT NULL)")
         self.db.execute("CREATE INDEX IF NOT EXISTS workspace_message_conversation ON workspace_objects(json_extract(data,'$.conversationId'),json_extract(data,'$.createdAt')) WHERE kind='message'")
         self.db.execute("CREATE INDEX IF NOT EXISTS workspace_file_share_target ON workspace_objects(json_extract(data,'$.targetId'),json_extract(data,'$.fileId')) WHERE kind='file_share'")
+        self.db.execute("CREATE INDEX IF NOT EXISTS workspace_document_share_source ON workspace_objects(json_extract(data,'$.documentId')) WHERE kind='document_share'")
+        self.db.execute("CREATE INDEX IF NOT EXISTS workspace_document_share_history ON workspace_objects(json_extract(data,'$.documentId')) WHERE kind='document_share_audit'")
+        self.db.execute("CREATE INDEX IF NOT EXISTS workspace_document_history_source ON workspace_objects(json_extract(data,'$.documentId')) WHERE kind='document_revision'")
+        self.db.execute("CREATE INDEX IF NOT EXISTS workspace_file_owner_project ON workspace_objects(json_extract(data,'$.project')) WHERE kind='file_owner'")
+        self.db.execute("CREATE INDEX IF NOT EXISTS workspace_file_owner_release ON workspace_objects(json_extract(data,'$.conversationId'),json_extract(data,'$.agentId'),json_extract(data,'$.messageId')) WHERE kind='file_owner'")
         self.db.execute("CREATE INDEX IF NOT EXISTS workspace_routine_run_history ON workspace_objects(json_extract(data,'$.routineId'),json_extract(data,'$.createdAt') DESC) WHERE kind='routine_run'")
         self.db.execute("CREATE INDEX IF NOT EXISTS workspace_proposal_status ON workspace_objects(json_extract(data,'$.status')) WHERE kind='proposal'")
         self.db.execute("CREATE INDEX IF NOT EXISTS workspace_proposal_history ON workspace_objects(COALESCE(json_extract(data,'$.resolvedAt'),json_extract(data,'$.createdAt')) DESC) WHERE kind='proposal' AND json_extract(data,'$.status') IN ('accepted','rejected')")
@@ -125,6 +131,8 @@ class AgentWorkspace:
             return self.speech_drafts.read(params)
         if method == "workspace.speech.draft.save":
             return self.speech_drafts.save(params)
+        if method == "workspace.speech.draft.review":
+            return self.speech_drafts.review(params)
         if method == "workspace.speech.draft.list":
             return self.speech_drafts.list(params.get("conversationId"))
         if method == "workspace.speech.draft.discard":
@@ -326,6 +334,8 @@ class AgentWorkspace:
             return self.skills.delete(params.get("id"))
         if method == "workspace.routine.list":
             return self.routines.list()
+        if method == "workspace.routine.history":
+            return self.routines.history_page(params)
         if method == "workspace.routine.calendars":
             return holiday_calendars()
         if method == "workspace.routine.retry":
@@ -340,6 +350,8 @@ class AgentWorkspace:
             return self.templates.import_template(params)
         if method == "workspace.document.list":
             return self.documents.list(params.get("conversationId"))
+        if method == "workspace.document.page":
+            return self.documents.page(params)
         if method == "workspace.document.search":
             return self.documents.search(params.get("query", ""), params.get("conversationId"), params.get("limit", 50))
         if method == "workspace.document.proposals":
@@ -371,7 +383,7 @@ class AgentWorkspace:
         if method == "workspace.template.save":
             return self.templates.save(params)
         if method == "workspace.template.delete":
-            return self.templates.delete(params.get("id"))
+            return self.templates.delete(params.get("id"), params.get("expectedUpdatedAt"))
         if method == "workspace.routine.save":
             return self.routines.save(params)
         if method == "workspace.routine.run":
@@ -488,9 +500,11 @@ class AgentWorkspace:
             return self.message_react(params)
         if method == "workspace.search":
             query = self.text(params.get("query"), "검색어", 200).casefold()
-            return {"agents": [item for item in self.all("agent") if not item.get("deletedAt") and query in (item["name"] + " " + item["instructions"]).casefold()],
+            agents = self.db.execute("SELECT data FROM workspace_objects WHERE kind='agent' AND instr(workspace_casefold(json_extract(data,'$.name')||' '||json_extract(data,'$.instructions')),?)>0 ORDER BY rowid", (query,)).fetchall()
+            files = self.db.execute("SELECT data FROM workspace_objects WHERE kind='artifact' AND instr(workspace_casefold(json_extract(data,'$.attachment.name')),?)>0 ORDER BY json_extract(data,'$.createdAt') DESC,rowid LIMIT 100", (query,)).fetchall()
+            return {"agents": [item for item in (json.loads(row[0]) for row in agents) if not item.get("deletedAt")],
                     "messages": self.search_messages(query),
-                      "files": sorted([item for item in self.all("artifact") if query in item["attachment"]["name"].casefold()], key=lambda item: item["createdAt"], reverse=True)[:100],
+                      "files": [json.loads(row[0]) for row in files],
                       "documents": self.documents.search(query, limit=20)}
         if method == "workspace.library":
             return self.library(params.get("conversationId"))
@@ -565,14 +579,8 @@ class AgentWorkspace:
         return {**conversation, "messages": list(reversed(messages)), "previousCursor": messages[-1]["id"] if len(rows) > 100 else None, "anchorId": anchor}
 
     def search_messages(self, query):
-        rows = self.db.execute("SELECT id,json_extract(data,'$.body'),json_extract(data,'$.attachments') FROM workspace_objects WHERE kind='message' ORDER BY json_extract(data,'$.createdAt') DESC,rowid")
-        result = []
-        for identity, body, attachments in rows:
-            if query in body.casefold() or any(query in attachment["name"].casefold() for attachment in json.loads(attachments or "[]")):
-                result.append(self.get("message", identity))
-                if len(result) == 100:
-                    break
-        return result
+        rows = self.db.execute("SELECT m.data FROM workspace_objects m WHERE m.kind='message' AND (instr(workspace_casefold(json_extract(m.data,'$.body')),?)>0 OR EXISTS (SELECT 1 FROM json_each(m.data,'$.attachments') a WHERE instr(workspace_casefold(json_extract(a.value,'$.name')),?)>0)) ORDER BY json_extract(m.data,'$.createdAt') DESC,m.rowid LIMIT 100", (query, query)).fetchall()
+        return [json.loads(row[0]) for row in rows]
 
     def library_item(self, identity):
         if not isinstance(identity, str) or not identity or len(identity) > 600:

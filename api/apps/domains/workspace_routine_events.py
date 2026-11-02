@@ -49,9 +49,7 @@ class WorkspaceRoutineEvents:
             if w.db.execute("SELECT 1 FROM workspace_objects WHERE kind='routine_run' AND id=?", (run_id,)).fetchone():
                 continue
             w.put("routine_run", {"id": run_id, "routineId": routine["id"], "createdAt": document["updatedAt"], "scheduled": True, "status": "interrupted", "error": "문서는 저장됐지만 이벤트 전달이 아직 확인되지 않았습니다. 자동 재실행하지 않습니다.", "event": {"type": "document.saved", "documentId": document["id"], "revision": document["revision"]}, "preparedForDispatch": True, "preparedOwner": self.dispatch_owner, "preparedRoutineRevision": routine["updatedAt"]})
-            old = w.db.execute("SELECT id FROM workspace_objects WHERE kind='routine_run' AND json_extract(data,'$.routineId')=? ORDER BY json_extract(data,'$.createdAt') DESC,rowid DESC LIMIT -1 OFFSET 20", (routine["id"],)).fetchall()
-            for (identity,) in old:
-                w.db.execute("DELETE FROM workspace_objects WHERE kind='routine_run' AND id=?", (identity,))
+            self.routines.trim_history(routine["id"])
 
     def rotate_webhook_key(self, identity):
         w = self.workspace
@@ -164,9 +162,7 @@ class WorkspaceRoutineEvents:
                 if not run and message and previous.get("payloadDigest") == payload_digest:
                     run = {"id": run_id, "routineId": identity, "createdAt": previous["createdAt"], "status": message["status"], "scheduled": True, "messageId": message["id"], "event": {"type": "webhook", "eventId": event_id, "text": text}, "recoveredAt": now}
                     w.put("routine_run", run)
-                    old = w.db.execute("SELECT id FROM workspace_objects WHERE kind='routine_run' AND json_extract(data,'$.routineId')=? ORDER BY json_extract(data,'$.createdAt') DESC,rowid LIMIT -1 OFFSET 20", (identity,)).fetchall()
-                    for (old_id,) in old:
-                        w.db.execute("DELETE FROM workspace_objects WHERE kind='routine_run' AND id=?", (old_id,))
+                    self.routines.trim_history(identity)
                     recovered = run
                 elif run and message and run.get("status") == "dispatching" and not run.get("messageId"):
                     run.update(status=message["status"], messageId=message["id"], recoveredAt=now)
@@ -203,9 +199,7 @@ class WorkspaceRoutineEvents:
         if w.db.execute("SELECT 1 FROM workspace_objects WHERE kind='routine_run' AND id=?", (run["id"],)).fetchone():
             raise ValueError("수신 영수증 없이 같은 웹훅 실행 기록이 있습니다. 기존 실행은 유지합니다.")
         w.put("routine_run", run)
-        old = w.db.execute("SELECT id FROM workspace_objects WHERE kind='routine_run' AND json_extract(data,'$.routineId')=? ORDER BY json_extract(data,'$.createdAt') DESC,rowid DESC LIMIT -1 OFFSET 20", (identity,)).fetchall()
-        for (old_id,) in old:
-            w.db.execute("DELETE FROM workspace_objects WHERE kind='routine_run' AND id=?", (old_id,))
+        self.routines.trim_history(identity)
         return {"routineId": identity, "receipt": receipt, "digest": digest, "event": event, "skipReason": reason}
 
     def receipts(self, identity):
@@ -261,16 +255,16 @@ class WorkspaceRoutineEvents:
         routine = w.get("routine", params.get("id"))
         trigger = routine.get("trigger") or {}
         kind = trigger.get("type")
-        if kind not in {"webhook", "document.saved"} or not routine["enabled"] or w.get("conversation", routine["conversationId"])["archived"]:
-            raise ValueError("사용 중인 이벤트 루틴을 선택해주세요.")
         operation = w.text(params.get("operationId"), "재시도 ID", 64)
         retry_id = routine["id"] + ":retry:" + operation
         row = w.db.execute("SELECT data FROM workspace_objects WHERE kind='routine_run' AND id=?", (retry_id,)).fetchone()
         previous = json.loads(row[0]) if row else None
         if previous:
-            if previous.get("retryOf") != params.get("runId"):
-                raise ValueError("다른 실행에 사용한 재시도 ID입니다.")
-            return {"existing": previous}
+            return {"existing": self.routines.retry_result(routine, previous, params.get("runId"))}
+        if w.db.execute("SELECT 1 FROM workspace_operations WHERE id=?", ("routine:" + retry_id,)).fetchone():
+            raise ValueError("이 재시도의 전송 영수증은 남아 있지만 실행 이력이 정리됐습니다. 대화 기록을 확인해주세요. 새 실행은 만들지 않았습니다.")
+        if kind not in {"webhook", "document.saved"} or not routine["enabled"] or w.get("conversation", routine["conversationId"])["archived"]:
+            raise ValueError("사용 중인 이벤트 루틴을 선택해주세요.")
         source = w.get("routine_run", params.get("runId"))
         event = source.get("event") or {}
         if source["routineId"] != routine["id"] or event.get("type") != kind:
@@ -306,9 +300,7 @@ class WorkspaceRoutineEvents:
         state.update(lastAt=now, count=state["count"] + 1)
         w.put("routine_event_state", state)
         w.put("routine_run", {"id": retry_id, "routineId": routine["id"], "createdAt": now, "status": "interrupted", "scheduled": False, "event": source["event"], "retryOf": source["id"], "error": "이벤트 재시도는 예약됐지만 전달이 확인되지 않았습니다. 자동 재실행하지 않습니다.", "preparedForDispatch": True, "preparedOwner": self.dispatch_owner, "preparedRoutineRevision": routine["updatedAt"]})
-        old = w.db.execute("SELECT id FROM workspace_objects WHERE kind='routine_run' AND json_extract(data,'$.routineId')=? ORDER BY json_extract(data,'$.createdAt') DESC,rowid DESC LIMIT -1 OFFSET 20", (routine["id"],)).fetchall()
-        for (identity,) in old:
-            w.db.execute("DELETE FROM workspace_objects WHERE kind='routine_run' AND id=?", (identity,))
+        self.routines.trim_history(routine["id"])
         return {"routine": routine, "operation": "retry:" + operation, "id": retry_id, "event": source["event"], "retryOf": source["id"]}
 
     def document_saved(self, document, now=None):
@@ -355,9 +347,7 @@ class WorkspaceRoutineEvents:
             else:
                 run.update(status="failed", error="이벤트 전달 기록을 완료하지 못했습니다. 메시지 전송 영수증이 없어 명시적 재시도가 필요합니다.")
             w.put("routine_run", run)
-            old = w.db.execute("SELECT id FROM workspace_objects WHERE kind='routine_run' AND json_extract(data,'$.routineId')=? ORDER BY json_extract(data,'$.createdAt') DESC,rowid DESC LIMIT -1 OFFSET 20", (routine["id"],)).fetchall()
-            for (identity,) in old:
-                w.db.execute("DELETE FROM workspace_objects WHERE kind='routine_run' AND id=?", (identity,))
+            self.routines.trim_history(routine["id"])
         w.publish("routine_run", run)
         return run
 

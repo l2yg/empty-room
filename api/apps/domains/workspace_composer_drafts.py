@@ -99,10 +99,10 @@ class WorkspaceComposerDrafts:
             if not w.db.in_transaction:
                 w.db.execute("BEGIN IMMEDIATE")
             current = self.read(params)
-            if current["revision"] != params["expectedRevision"]:
-                raise ValueError("다른 창에서 작성 초안이 변경됐습니다. 현재 입력과 기존 보관본은 유지합니다.")
             if current["draft"] == params["draft"]:
                 return current
+            if current["revision"] != params["expectedRevision"]:
+                raise ValueError("다른 창에서 작성 초안이 변경됐습니다. 현재 입력과 기존 보관본은 유지합니다.")
             item = {"id": current["id"], "revision": current["revision"] + 1, "draft": params["draft"], "updatedAt": time.time()}
             w.put("composer_draft", item)
         return item

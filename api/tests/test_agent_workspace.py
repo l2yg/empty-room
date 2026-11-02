@@ -87,6 +87,39 @@ class AgentWorkspaceTests(unittest.TestCase):
             empty = asyncio.run(restarted.call("workspace.search", {"query": "없는 파일"}))
             self.assertEqual(empty, {"agents": [], "messages": [], "files": [], "documents": []})
 
+    def test_search_preserves_unicode_fold_and_individual_attachment_boundaries(self):
+        agent = self.agent(name="Straße 조사", instructions="혼합 대소문자 확인")
+        deleted = self.agent(name="STRASSE 삭제됨")
+        with self.db:
+            self.workspace.put("agent", {**deleted, "deletedAt": 1})
+            self.workspace.put("message", {"id": "unicode-body", "body": "Straße 원문", "attachments": [], "createdAt": 5})
+            self.workspace.put("message", {"id": "unicode-file", "body": "", "attachments": [{"name": "보고_STRASSE.txt"}], "createdAt": 4})
+            self.workspace.put("message", {"id": "separate-files", "body": "", "attachments": [{"name": "foo"}, {"name": "bar"}], "createdAt": 3})
+            self.workspace.put("artifact", {"id": "unicode-artifact", "attachment": {"name": "Straße.txt"}, "createdAt": 2})
+        original = self.workspace.all
+
+        def guarded(kind):
+            if kind in {"agent", "message", "artifact"}:
+                raise AssertionError("검색에 전체 객체 목록을 사용했습니다.")
+            return original(kind)
+
+        self.workspace.all = guarded
+        result = asyncio.run(self.workspace.call("workspace.search", {"query": "STRASSE"}))
+        self.assertEqual([item["id"] for item in result["agents"]], [agent["id"]])
+        self.assertEqual([item["id"] for item in result["messages"]], ["unicode-body", "unicode-file"])
+        self.assertEqual([item["id"] for item in result["files"]], ["unicode-artifact"])
+        separated = asyncio.run(self.workspace.call("workspace.search", {"query": "foo bar"}))
+        self.assertEqual(separated["messages"], [])
+
+    def test_search_limits_and_equal_timestamp_order_match_original_contract(self):
+        with self.db:
+            for index in range(102):
+                self.workspace.put("message", {"id": "message-" + str(index), "body": "검색 대상", "attachments": [], "createdAt": 7})
+                self.workspace.put("artifact", {"id": "artifact-" + str(index), "attachment": {"name": "검색 대상.txt"}, "createdAt": 7})
+        result = asyncio.run(self.workspace.call("workspace.search", {"query": "검색 대상"}))
+        self.assertEqual([item["id"] for item in result["messages"]], ["message-" + str(index) for index in range(100)])
+        self.assertEqual([item["id"] for item in result["files"]], ["artifact-" + str(index) for index in range(100)])
+
     def test_durable_agents_and_direct_conversation_reuse(self):
         agent = self.agent(projectRoot="C:/work/project")
         direct = self.workspace.conversation_create({"members": [agent["id"]]})

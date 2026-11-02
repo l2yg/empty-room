@@ -7,7 +7,7 @@
   const dialog=node('dialog','routine-dialog');dialog.id='proposals-dialog';dialog.setAttribute('aria-labelledby','proposals-title');
   const content=node('div','dialog-form'),heading=node('div','dialog-heading'),title=node('h2','','초안 검토');title.id='proposals-title';heading.append(title,button('닫기',()=>dialog.close()));
   const list=node('div','routine-list'),form=node('form','routine-editor'),error=node('p','form-error');error.setAttribute('role','alert');form.hidden=true;
-  const views=node('div','detail-actions'),pendingView=button('검토 대기',showList),historyView=button('처리 이력',showHistory),history=node('section'),historyRows=node('div','routine-list'),historyStatus=node('p','field-help'),historyMore=button('이전 이력 50개 더 보기',()=>loadHistory(true)),historyRefresh=button('이력 새로고침',()=>loadHistory(false));history.hidden=true;historyMore.hidden=true;historyStatus.setAttribute('role','status');views.append(pendingView,historyView);history.append(historyRefresh,historyStatus,historyRows,historyMore);
+  const views=node('div','detail-actions'),pendingView=button('검토 대기',showList),historyView=button('처리 이력',showHistory),history=node('section'),historyRows=node('div','routine-list'),historyStatus=node('p','field-help'),historyMore=button('다음 50개',()=>loadHistory(true)),historyBack=button('이전 50개',()=>loadHistory(false,true)),historyRefresh=button('처음부터 새로고침',()=>loadHistory(false));history.hidden=true;historyMore.hidden=true;historyStatus.setAttribute('role','status');views.append(pendingView,historyView);const historyNavigation=node('div','dialog-actions');historyNavigation.append(historyBack,historyMore,historyRefresh);history.append(historyStatus,historyRows,historyNavigation);
   const scope=node('p','detail-path'),before=node('details','proposal-before'),beforeTitle=node('summary','','변경 전 내용'),beforeBody=node('pre','file-text');before.append(beforeTitle,beforeBody);before.hidden=true;form.append(scope,before);
   function field(label,tag='input'){const wrapper=node('label','',label),input=node(tag);wrapper.append(input);form.append(wrapper);return input;}
   const name=field('이름'),description=field('설명'),instructions=field('작업 절차 · 검증 · 승인 경계','textarea');name.required=true;instructions.required=true;instructions.rows=7;instructions.maxLength=12000;description.maxLength=500;
@@ -37,17 +37,25 @@
   const note=node('p','field-help','저장은 초안을 라이브러리에 반영합니다. 사용 설정을 켜지 않으면 자동 실행하지 않습니다.');form.append(note);
   const actions=node('div','dialog-actions'),reject=button('저장하지 않기',()=>resolve(false)),save=node('button','primary-button','저장');save.type='submit';actions.append(button('목록',showList),reject,save);form.append(actions);
   let proposals=[],agents=[],conversations=[],documents=[],editing=null,version=0;
-  let historyMode=false,historyItems=[],historyCursor=null,historyBusy=false,historyVersion=0;
+  let historyMode=false,historyItems=[],historyCursor=null,historyBusy=false,historyVersion=0,historyStarts=[null],historyIndex=0;
+  function syncHistoryNavigation(){historyMore.hidden=!historyCursor;historyMore.disabled=historyBusy;historyBack.disabled=historyBusy||historyIndex===0;historyRefresh.disabled=historyBusy;}
   function renderHistory(){
     const opened=new Set([...historyRows.querySelectorAll('details[open]')].map(item=>item.dataset.proposalId));
     historyRows.replaceChildren(...historyItems.map(item=>{const row=node('section','routine-row'),outcome=item.status==='accepted'?(item.action==='delete'?'삭제됨':'저장됨'):'저장하지 않음';row.append(node('h3','',label(item)),node('p','field-help',outcome+' · '+new Date((item.resolvedAt||item.createdAt)*1000).toLocaleString('ko-KR')),node('p','detail-path',(agents.find(agent=>agent.id===item.agentId)?.name||'에이전트')+' · '+(conversations.find(chat=>chat.id===item.conversationId)?.title||'대화')));const details=node('details'),payload=item.appliedPayload||item.payload;details.dataset.proposalId=item.id;details.open=opened.has(item.id);details.append(node('summary','',item.appliedPayload?'적용한 설정 보기':'제안 원문 보기'));if(payload.description)details.append(node('p','field-help',payload.description));if(payload.instructions)details.append(node('pre','file-text',payload.instructions));if(payload.inputVariables?.length)details.append(node('p','field-help','입력 변수: '+payload.inputVariables.join(', ')));if(item.kind==='routine')details.append(node('p','field-help',payload.trigger?eventLabel(payload.trigger):payload.weekly?weeklyLabel(payload.weekly):payload.monthly?monthlyLabel(payload.monthly):payload.intervalSeconds?'매 '+payload.intervalSeconds/60+'분':payload.nextAt?new Date(payload.nextAt*1000).toLocaleString('ko-KR'):'한 번 실행'));if(typeof item.enabled==='boolean')details.append(node('p','field-help',(item.kind==='routine'?'자동 실행':'에이전트 사용')+': '+(item.enabled?'켜짐':'꺼짐')));row.append(details);return row;}));
     if(!historyItems.length)historyRows.append(node('p','field-help','처리한 스킬·루틴 초안이 없습니다.'));
-    historyMore.hidden=!historyCursor;historyMore.disabled=historyBusy;historyRefresh.disabled=historyBusy;
+    syncHistoryNavigation();
   }
-  async function loadHistory(append){
-    if(append&&(historyBusy||!historyCursor))return;
-    const current=++historyVersion;historyBusy=true;historyMore.disabled=historyRefresh.disabled=true;historyStatus.textContent='처리 이력 불러오는 중…';error.textContent='';
-    try{const page=await api('workspace.proposal.page',append?{cursor:historyCursor}:{});if(current!==historyVersion||!dialog.open||!historyMode)return;historyItems=append?[...historyItems,...page.items.filter(item=>!historyItems.some(previous=>previous.id===item.id))]:page.items;historyCursor=page.nextCursor;renderHistory();historyStatus.textContent=historyItems.length+'개 이력'+(historyCursor?' · 이전 이력을 더 불러올 수 있습니다.':' · 마지막 이력입니다.');}catch(reason){if(current===historyVersion&&dialog.open&&historyMode){error.textContent=reason.message;historyStatus.textContent='불러오지 못했습니다. 표시된 이력은 유지합니다.';}}finally{if(current===historyVersion){historyBusy=false;historyMore.disabled=historyRefresh.disabled=false;}}
+  async function loadHistory(append,back=false){
+    if(historyBusy||append&&!historyCursor||back&&historyIndex===0)return;
+    const index=back?historyIndex-1:append?historyIndex+1:0,cursor=back?historyStarts[index]:append?historyCursor:null,current=++historyVersion;
+    historyBusy=true;syncHistoryNavigation();historyStatus.textContent='처리 이력 불러오는 중…';error.textContent='';
+    try{
+      const page=await api('workspace.proposal.page',cursor?{cursor}:{});
+      if(current!==historyVersion||!dialog.open||!historyMode)return;
+      if(!append&&!back)historyStarts=[null];else historyStarts[index]=cursor;
+      historyIndex=index;historyItems=page.items;historyCursor=page.nextCursor;renderHistory();historyStatus.textContent=(index+1)+'페이지 · '+historyItems.length+'개 이력'+(historyCursor?'':' · 마지막 이력입니다.');
+    }catch(reason){if(current===historyVersion&&dialog.open&&historyMode){error.textContent=reason.message;historyStatus.textContent='불러오지 못했습니다. 표시된 이력과 페이지 위치는 유지합니다.';}}
+    finally{if(current===historyVersion){historyBusy=false;syncHistoryNavigation();}}
   }
   function showHistory(){editing=null;evidenceVersion++;form.hidden=list.hidden=true;history.hidden=false;views.hidden=false;historyMode=true;title.textContent='초안 처리 이력';pendingView.setAttribute('aria-pressed','false');historyView.setAttribute('aria-pressed','true');loadHistory(false);}
   function localDate(value){const date=new Date(value*1000);return new Date(date-date.getTimezoneOffset()*60000).toISOString().slice(0,16);}

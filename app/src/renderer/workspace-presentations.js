@@ -15,7 +15,7 @@
         const shown=[...notes.fields],start=notes.appendIndex;
         if(Number.isInteger(start)){const edits=[...patches.values()].filter(item=>item.target==='notes'&&item.slideIndex===loaded.slideIndex&&item.textIndex>=start),end=Math.min(200,Math.max(start,paragraphCounts.get(loaded.slideIndex)||start,...edits.map(item=>item.textIndex+1)));for(let index=start;index<end;index++)shown.push({index,text:'',label:'추가 노트 문단',readOnly:false,newParagraph:true,boldEditable:true,italicEditable:true,fontSizeEditable:true});addParagraph=node('button','secondary-button','노트 문단 추가');addParagraph.type='button';addParagraph.disabled=end>=200;addParagraph.onclick=()=>{if(busy||!draftReady||loaded.readOnlyReason||end>=200)return;paragraphCounts.set(loaded.slideIndex,end+1);renderNotes();sync();noteFields.at(-1)?.input.focus();};notesBody.append(node('p','field-help','텍스트 또는 문자 서식을 지정한 추가 문단을 초안과 사본에 포함합니다. 기존 구간 번호를 유지하며 마지막 노트 본문에 추가합니다.'),addParagraph);}
         for(const field of shown){
-          if(field.newParagraph)for(const name of ['underline','fontFamily','color'])if(field[name+'Editable']===undefined)field[name+'Editable']=true;
+          if(field.newParagraph)for(const name of ['underline','strike','caps','fontFamily','color'])if(field[name+'Editable']===undefined)field[name+'Editable']=true;
           if(field.newParagraph&&field.alignmentStart===undefined){field.alignmentStart=field.index;field.alignmentEditable=true;}
           if(field.newParagraph)for(const name of ['lineSpacing','spaceBefore','spaceAfter'])if(field[name+'Editable']===undefined)field[name+'Editable']=true;
           if(field.newParagraph)for(const name of ['leftMargin','rightMargin','indent','level'])if(field[name+'Editable']===undefined)field[name+'Editable']=true;
@@ -75,12 +75,14 @@
     const tabNames={l:'왼쪽',ctr:'가운데',r:'오른쪽',dec:'소수점'};
     const marginKeys=['leftMargin','rightMargin','indent'],paragraphKeys=['alignment','lineSpacing','spaceBefore','spaceAfter',...marginKeys,'level','bullet','tabs','defaultTabSize','rightToLeft'],pointKeys=['fontSize','lineSpacing','spaceBefore','spaceAfter'];
     const styleEqual=(left,right)=>left===right||Array.isArray(left)&&Array.isArray(right)&&left.length===right.length&&left.every((tab,index)=>tab.position===right[index].position&&tab.alignment===right[index].alignment)||left?.unit==='percent'&&right?.unit==='percent'&&left.value===right.value||left?.kind===right?.kind&&left?.kind!==undefined&&(left.kind==='none'||left.kind==='char'&&left.char===right.char||left.kind==='auto'&&left.scheme===right.scheme&&Object.hasOwn(left,'startAt')===Object.hasOwn(right,'startAt')&&left.startAt===right.startAt);
-    const styleKeys=['bold','italic','fontSize','underline','fontFamily','color',...paragraphKeys],styleEdits=edit=>Object.fromEntries(styleKeys.filter(name=>Object.hasOwn(edit||{},name)).map(name=>[name,Array.isArray(edit[name])?edit[name].map(tab=>({position:tab.position,alignment:tab.alignment})):edit[name]?.unit==='percent'?{unit:'percent',value:edit[name].value}:edit[name]])),hasStyle=edit=>styleKeys.some(name=>Object.hasOwn(edit||{},name));
+    const styleKeys=['bold','italic','fontSize','underline','strike','caps','fontFamily','color',...paragraphKeys],styleEdits=edit=>Object.fromEntries(styleKeys.filter(name=>Object.hasOwn(edit||{},name)).map(name=>[name,Array.isArray(edit[name])?edit[name].map(tab=>({position:tab.position,alignment:tab.alignment})):edit[name]?.unit==='percent'?{unit:'percent',value:edit[name].value}:edit[name]])),hasStyle=edit=>styleKeys.some(name=>Object.hasOwn(edit||{},name));
     const styleNames={bold:'굵기',italic:'기울임',fontSize:'크기',underline:'밑줄',fontFamily:'글꼴',color:'문자 색상',alignment:'문단 정렬',lineSpacing:'줄 간격',spaceBefore:'문단 앞 간격',spaceAfter:'문단 뒤 간격',leftMargin:'왼쪽 여백',rightMargin:'오른쪽 여백',indent:'첫 줄 들여쓰기',level:'문단 수준',bullet:'글머리표',tabs:'문단 탭'};
     const numberSchemeLabel=scheme=>{const prefixes=[['alphaLc','영문 소문자'],['alphaUc','영문 대문자'],['romanLc','로마 소문자'],['romanUc','로마 대문자'],['circleNumDb','전각 원문자'],['circleNumWdBlack','검은 원문자'],['circleNumWdWhite','흰 원문자'],['arabicDb','전각 숫자'],['ea1Chs','중국어 간체'],['ea1Cht','중국어 번체'],['ea1JpnChsDb','일본어 전각'],['ea1JpnKor','일본어·한국어'],['arabic1','아랍식 1'],['arabic2','아랍식 2'],['hebrew2','히브리어'],['thaiAlpha','태국 문자'],['thaiNum','태국 숫자'],['hindiAlpha1','힌디어 문자 1'],['hindiAlpha','힌디어 문자'],['hindiNum','힌디어 숫자'],['arabic','숫자']];const prefix=prefixes.find(([value])=>scheme.startsWith(value));return (prefix?.[1]||'번호')+' · '+(scheme.endsWith('ParenBoth')?'양쪽 괄호':scheme.endsWith('ParenR')?'오른쪽 괄호':scheme.endsWith('Period')?'마침표':scheme.endsWith('Minus')?'하이픈':'구분자 없음');};
     const styleDisplay=(name,value)=>value===null?'상속':name==='bullet'?(value.kind==='picture'?'그림 글머리표':value.kind==='none'?'없음':value.kind==='char'?value.char:numberSchemeLabel(value.scheme)+(Object.hasOwn(value,'startAt')?' · 시작 '+value.startAt:' · 시작 값 생략')):marginKeys.includes(name)?value/12700+'pt':name==='level'?(value+1)+'단계':name==='alignment'?alignmentNames[value]||value:pointKeys.includes(name)?(typeof value==='object'?value.value/1000+'%':value/100+'pt'):name==='color'?(typeof value==='object'?(value.type||value.kind)+(value.value?' · '+value.value:'')+(value.modified?' · 투명도/색상 변환 있음':''):value):name==='fontFamily'?(typeof value==='object'?Object.entries(value).map(([kind,font])=>kind+': '+(font||'테마/상속')).join(' / '):value):name==='underline'?underlineNames[value]||value:name==='bold'?boldLabel(value):value?'켜기':'끄기';
-    Object.assign(styleNames,{defaultTabSize:'기본 탭 간격',rightToLeft:'문단 방향'});
-    const displayStyle=(name,value)=>value!==null&&name==='defaultTabSize'?value/12700+'pt':value!==null&&name==='rightToLeft'?(value?'오른쪽→왼쪽':'왼쪽→오른쪽'):name==='tabs'&&value!==null?(value.length?value.map(tab=>tab.position/12700+'pt '+tabNames[tab.alignment]).join(', '):'직접 탭 없음'):styleDisplay(name,value);
+    const strikeNames={noStrike:'없음',sngStrike:'한 줄',dblStrike:'두 줄'};
+    const capsNames={none:'대문자 효과 없음',small:'작은 대문자',all:'모두 대문자 표시'};
+    Object.assign(styleNames,{defaultTabSize:'기본 탭 간격',rightToLeft:'문단 방향',strike:'취소선',caps:'대문자 표시'});
+    const displayStyle=(name,value)=>value!==null&&name==='caps'?capsNames[value]||value:value!==null&&name==='strike'?strikeNames[value]||value:value!==null&&name==='defaultTabSize'?value/12700+'pt':value!==null&&name==='rightToLeft'?(value?'오른쪽→왼쪽':'왼쪽→오른쪽'):name==='tabs'&&value!==null?(value.length?value.map(tab=>tab.position/12700+'pt '+tabNames[tab.alignment]).join(', '):'직접 탭 없음'):styleDisplay(name,value);
     const editLabel=edit=>(edit.removeParagraph?'노트 문단 삭제 · 시작 구간 ':edit.target==='notes'?'노트 텍스트 ':'텍스트 ')+(edit.textIndex+1)+styleKeys.filter(name=>Object.hasOwn(edit,name)).map(name=>{const before='before'+name[0].toUpperCase()+name.slice(1);return ' · '+styleNames[name]+' '+(Object.hasOwn(edit,before)?displayStyle(name,edit[before])+' → ':'')+displayStyle(name,edit[name]);}).join('');
     const copyEdit=edit=>({slideIndex:edit.slideIndex,textIndex:edit.textIndex,text:edit.text,...(edit.target?{target:edit.target}:{}),...(edit.removeParagraph?{removeParagraph:true}:{}),...styleEdits(edit)});
     async function checkNoteConflicts(updated){
@@ -93,7 +95,7 @@
       if(updated.size>1000||[...updated.values()].reduce((sum,item)=>sum+item.text.length,0)>200000){input.value=previous;error.textContent='본문과 노트의 누적 편집은 최대 1,000구간·200,000자입니다.';return;}
       patches=updated;if(target==='slide')for(const run of layoutRuns.get(field.index)||[])run.textContent=input.value;error.textContent='';sync();scheduleDraft();
     }
-    const styleValue=(edit,property)=>!Object.hasOwn(edit||{},property)?'original':edit[property]===null?'inherit':property==='tabs'?edit.tabs.map(tab=>tab.position/12700+' '+tabNames[tab.alignment]).join('\n'):property==='bullet'?JSON.stringify(edit.bullet):property==='defaultTabSize'||marginKeys.includes(property)?String(edit[property]/12700):property==='level'?String(edit[property]+1):['underline','fontFamily','color','alignment'].includes(property)?edit[property]:pointKeys.includes(property)?typeof edit[property]==='object'?String(edit[property].value/1000)+'%':String(edit[property]/100):edit[property]?'on':'off';
+    const styleValue=(edit,property)=>!Object.hasOwn(edit||{},property)?'original':edit[property]===null?'inherit':property==='tabs'?edit.tabs.map(tab=>tab.position/12700+' '+tabNames[tab.alignment]).join('\n'):property==='bullet'?JSON.stringify(edit.bullet):property==='defaultTabSize'||marginKeys.includes(property)?String(edit[property]/12700):property==='level'?String(edit[property]+1):['underline','strike','caps','fontFamily','color','alignment'].includes(property)?edit[property]:pointKeys.includes(property)?typeof edit[property]==='object'?String(edit[property].value/1000)+'%':String(edit[property]/100):edit[property]?'on':'off';
     function parseStyleInput(input,property){
       const raw=input.trim();if(['original','원본'].includes(raw))return undefined;if(['inherit','상속'].includes(raw))return null;
       if(property==='defaultTabSize'){
@@ -102,6 +104,8 @@
       }
       if(property==='alignment'){if(!Object.hasOwn(alignmentNames,raw))throw new Error('문단 정렬을 다시 선택하세요.');return raw;}
       if(property==='underline'){if(!Object.hasOwn(underlineNames,raw))throw new Error('밑줄 종류를 다시 선택하세요.');return raw;}
+      if(property==='strike'){if(!Object.hasOwn(strikeNames,raw))throw new Error('취소선 종류를 다시 선택하세요.');return raw;}
+      if(property==='caps'){if(!Object.hasOwn(capsNames,raw))throw new Error('대문자 표시 종류를 다시 선택하세요.');return raw;}
       if(property==='color'){if(!/^#[0-9a-f]{6}$/i.test(raw))throw new Error('문자 색상은 #RRGGBB 또는 original/inherit로 입력하세요.');return raw.toUpperCase();}
       if(property==='fontFamily'){if(!raw||raw.length>200||raw.startsWith('+')||/[\u0000-\u001f\uD800-\uDFFF\uFFFE\uFFFF]/u.test(raw))throw new Error('직접 글꼴 이름을 200자 이내로 입력하세요. 테마 토큰 대신 inherit로 상속할 수 있습니다.');return raw;}
       if(property==='level'){if(!/^[1-9]$/.test(raw))throw new Error('문단 수준은 1~9 또는 original/inherit로 입력하세요.');return Number(raw)-1;}
@@ -140,6 +144,13 @@
       const {field}=entry,patch=patches.get(key(loaded.slideIndex,field.index,target));entry.styleControls=[];
       for(const property of styleKeys){
         if(paragraphKeys.includes(property)&&field.alignmentStart!==field.index)continue;
+        if(property==='strike'||property==='caps'){
+          const label=node('label','',field.label+' · '+styleNames[property]),control=node('select');
+          for(const [value,text]of [['original','원본 유지'],...Object.entries(property==='strike'?strikeNames:capsNames),['inherit','상위 서식 상속']]){const option=node('option','',text);option.value=value;control.append(option);}
+          if(property==='caps')label.append(node('span','field-help',' · 원래 문자는 바꾸지 않습니다. 표시 결과는 저장한 사본에서 확인하세요.'));
+          if(field[property]!==undefined)label.append(document.createTextNode(' · 원본 '+displayStyle(property,field[property])));
+          control.value=styleValue(patch,property);control.onchange=()=>editBold(control,field,property,target);label.append(control);container.append(label);entry.styleControls.push([property,control]);continue;
+        }
         if(property==='defaultTabSize'||property==='rightToLeft'){
           const label=node('label','',field.label+' · '+styleNames[property]),control=node(property==='defaultTabSize'?'input':'select');
           if(property==='defaultTabSize'){control.type='text';control.maxLength=32;label.append(node('span','field-help',' · pt / original: 원본 / inherit: 상속. 직접 탭 목록은 유지하며 0·음수의 Office 표시는 미검증입니다.'));}

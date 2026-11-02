@@ -5,7 +5,9 @@ from apps.domains.workspace_xlsx_archive import XML
 
 A = "http://schemas.openxmlformats.org/drawingml/2006/main"
 UNDERLINE_VALUES = ("none", "words", "sng", "dbl", "heavy", "dotted", "dottedHeavy", "dash", "dashHeavy", "dashLong", "dashLongHeavy", "dotDash", "dotDashHeavy", "dotDotDash", "dotDotDashHeavy", "wavy", "wavyHeavy", "wavyDbl")
-STYLE_ATTRIBUTES = {"bold": "b", "italic": "i", "fontSize": "sz", "underline": "u", "fontFamily": "fontFamily", "color": "color"}
+STRIKE_VALUES = ("noStrike", "sngStrike", "dblStrike")
+CAPS_VALUES = ("none", "small", "all")
+STYLE_ATTRIBUTES = {"bold": "b", "italic": "i", "fontSize": "sz", "underline": "u", "strike": "strike", "caps": "cap", "fontFamily": "fontFamily", "color": "color"}
 FILL_TAGS = {"{" + A + "}" + kind for kind in ("noFill", "solidFill", "gradFill", "blipFill", "pattFill", "grpFill")}
 
 
@@ -59,6 +61,14 @@ def run_property(node, parents, attribute="b"):
         values = list(fonts.values())
         return values[0] if all(value == values[0] for value in values) and values[0] else fonts
     value = properties.get(attribute) if properties is not None else None
+    if attribute == "cap":
+        if value is not None and value not in CAPS_VALUES:
+            raise ValueError("원본 대문자 표시 속성을 확인할 수 없습니다.")
+        return value
+    if attribute == "strike":
+        if value is not None and value not in STRIKE_VALUES:
+            raise ValueError("원본 취소선 속성을 확인할 수 없습니다.")
+        return value
     if attribute == "u":
         if value is not None and value not in UNDERLINE_VALUES:
             raise ValueError("원본 밑줄 속성을 확인할 수 없습니다.")
@@ -79,7 +89,7 @@ def run_bold(node, parents):
 
 
 def set_run_property(node, value, parents, attribute):
-    if value is not None and (attribute == "color" and not rgb_color(value) or attribute == "fontFamily" and not font_family_name(value) or attribute == "u" and value not in UNDERLINE_VALUES or attribute == "sz" and (type(value) is not int or not 100 <= value <= 400000) or attribute not in ("sz", "u", "fontFamily", "color") and type(value) is not bool):
+    if value is not None and (attribute == "color" and not rgb_color(value) or attribute == "fontFamily" and not font_family_name(value) or attribute == "u" and value not in UNDERLINE_VALUES or attribute == "strike" and value not in STRIKE_VALUES or attribute == "cap" and value not in CAPS_VALUES or attribute == "sz" and (type(value) is not int or not 100 <= value <= 400000) or attribute not in ("sz", "u", "strike", "cap", "fontFamily", "color") and type(value) is not bool):
         raise ValueError("문자 속성의 타입과 크기 범위를 확인해주세요.")
     run_property(node, parents, attribute)
     run = parents[node]
@@ -120,7 +130,7 @@ def set_run_property(node, value, parents, attribute):
         if properties is None:
             properties = ET.Element("{" + A + "}rPr")
             run.insert(0, properties)
-        properties.set(attribute, str(value) if attribute in ("sz", "u") else "1" if value else "0")
+        properties.set(attribute, str(value) if attribute in ("sz", "u", "strike", "cap") else "1" if value else "0")
 
 
 def set_run_bold(node, value, parents):

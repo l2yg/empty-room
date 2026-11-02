@@ -68,17 +68,42 @@ async function inspectAudio(attachments,params,active=()=>true){
   }
   return {revision:value.revision,channels,sampleRate,bitsPerSample,validBitsPerSample,channelMask,extended,frames,duration,peaks};
 }
-async function exportAudio({attachments,showSaveDialog,writeFile},params){
+async function audioTargetState(filename){
+  try{const value=await fs.promises.lstat(filename);if(!value.isFile()||value.isSymbolicLink())throw new Error('일반 파일이거나 비어 있는 저장 경로를 선택해주세요.');return [value.dev,value.ino,value.size,value.mtimeMs,value.ctimeMs];}
+  catch(error){if(error.code==='ENOENT')return null;throw error;}
+}
+async function writeAudioCopy(filename,bytes,{active=()=>true,sourcePath,expectedTarget}={}){
+  const temporary=path.join(path.dirname(filename),'.'+path.basename(filename)+'.'+crypto.randomUUID()+'.tmp');
+  let handle=null,created=false,installed=false,cleanupPending=false;
+  const check=()=>{if(!active())throw new Error('오디오 사본 저장 준비가 취소됐습니다.');};
+  try{
+    check();handle=await fs.promises.open(temporary,'wx',0o600);created=true;
+    for(let offset=0;offset<bytes.length;){check();const result=await handle.write(bytes,offset,Math.min(256*1024,bytes.length-offset),offset);if(!result.bytesWritten)throw new Error('오디오 임시 파일 쓰기를 완료하지 못했습니다.');offset+=result.bytesWritten;}
+    await handle.sync();await handle.close();handle=null;check();
+    if(sourcePath&&sameFile(sourcePath,filename))throw new Error('원본과 다른 저장 위치를 선택해주세요.');
+    const current=await audioTargetState(filename);check();
+    if(JSON.stringify(current)!==JSON.stringify(expectedTarget))throw new Error('저장 준비 중 대상 파일이 변경됐습니다. 기존 파일은 교체하지 않았습니다.');
+    if(expectedTarget===null)await fs.promises.link(temporary,filename);else await fs.promises.rename(temporary,filename);
+    installed=true;
+  }finally{
+    try{if(handle)await handle.close();}finally{if(created)try{await fs.promises.unlink(temporary);}catch(error){if(error.code!=='ENOENT'){if(installed)cleanupPending=true;else throw new Error('오디오 임시 파일 정리를 완료하지 못했습니다. 저장 폴더를 확인해주세요.');}}}
+  }
+  return {cleanupPending};
+}
+async function exportAudio({attachments,showSaveDialog,writeFile},params,active=()=>true){
   if(!params||Object.keys(params).some(key=>!['id','revision','startFrame','endFrame','gain','fadeInFrames','fadeOutFrames'].includes(key))||typeof params.revision!=='string'||!/^[a-f0-9]{64}$/.test(params.revision)||!Number.isSafeInteger(params.startFrame)||!Number.isSafeInteger(params.endFrame)||params.startFrame<0||params.endFrame<=params.startFrame)throw new Error('오디오 원본 버전과 시작·끝 샘플을 확인해주세요.');
   const frames=params.endFrame-params.startFrame,gain=params.gain===undefined?1:params.gain,fadeInFrames=params.fadeInFrames===undefined?0:params.fadeInFrames,fadeOutFrames=params.fadeOutFrames===undefined?0:params.fadeOutFrames;
   if(typeof gain!=='number'||!Number.isFinite(gain)||gain<0||gain>1||!Number.isSafeInteger(fadeInFrames)||!Number.isSafeInteger(fadeOutFrames)||fadeInFrames<0||fadeOutFrames<0||fadeInFrames+fadeOutFrames>frames)throw new Error('볼륨은 0~100%, 페이드 합계는 선택 구간 길이 이내로 지정해주세요.');
-  let value=await readWave(attachments,params.id);
+  const check=()=>{if(!active())throw new Error('오디오 사본 저장 준비가 취소됐습니다.');};check();
+  let value=await readWave(attachments,params.id,active);check();
   if(value.revision!==params.revision||params.endFrame>value.info.frames)throw new Error('원본 오디오나 선택 구간이 바뀌었습니다. 미리보기를 다시 열어주세요.');
   const name=path.parse(path.basename(value.item.name)).name.replace(/[<>:"/\\|?*\x00-\x1f]/g,'_').slice(0,100)||'audio';
   value=null;
   const destination=await showSaveDialog({title:'오디오 선택 구간 사본 저장',defaultPath:name+'-구간.wav',filters:[{name:'PCM WAV 오디오',extensions:['wav']}]});
+  check();
   if(destination.canceled||!destination.filePath)return {saved:false};
-  value=await readWave(attachments,params.id);
+  const expectedTarget=await audioTargetState(destination.filePath);check();
+  value=await readWave(attachments,params.id,active);check();
   if(value.revision!==params.revision||params.endFrame>value.info.frames)throw new Error('저장 위치 선택 중 원본 오디오가 바뀌었습니다. 기존 파일은 저장하지 않습니다.');
   if(sameFile(value.item.path,destination.filePath))throw new Error('원본과 다른 저장 위치를 선택해주세요.');
   const {info,bytes}=value,length=(params.endFrame-params.startFrame)*info.blockAlign,dataHeader=20+info.formatSize,output=Buffer.alloc(dataHeader+8+length+(length%2));
@@ -93,15 +118,40 @@ async function exportAudio({attachments,showSaveDialog,writeFile},params){
         const adjusted=Math.max(-scale,Math.min(scale-quantum,Math.round(sample*factor/quantum)*quantum));
         if(stride===1)output[offset]=adjusted+128;else output.writeIntLE(adjusted,offset,stride);
       }
-      if(frame%32768===0)await new Promise(resolve=>setImmediate(resolve));
+      if(frame%32768===0){await new Promise(resolve=>setImmediate(resolve));check();}
     }
   }
-  await writeFile(destination.filePath,output);
-  return {saved:true,startFrame:params.startFrame,endFrame:params.endFrame,sampleRate:info.sampleRate};
+  check();const written=await writeFile(destination.filePath,output,{active,sourcePath:value.item.path,expectedTarget});
+  return {saved:true,cleanupPending:written?.cleanupPending===true,startFrame:params.startFrame,endFrame:params.endFrame,sampleRate:info.sampleRate};
 }
 class AudioAnalysis{
-  constructor(){this.jobs=new Map();this.tail=Promise.resolve();this.closed=false;}
+  constructor(){this.jobs=new Map();this.receipts=new Map();this.tail=Promise.resolve();this.closed=false;}
+  remember(owner,id,fingerprint,result,error){
+    if(this.closed||owner.isDestroyed())return;
+    let cache=this.receipts.get(owner.id);
+    if(!cache){cache={owner,items:new Map()};cache.cleanup=()=>{if(this.receipts.get(owner.id)===cache)this.receipts.delete(owner.id);};this.receipts.set(owner.id,cache);owner.once('destroyed',cache.cleanup);}
+    cache.items.set(id,{fingerprint,...(error===undefined?{result:{...result}}:{error:String(error?.message||'오디오 저장 결과를 확인하지 못했습니다.')})});
+    while(cache.items.size>64)cache.items.delete(cache.items.keys().next().value);
+  }
+  download(owner,services,params){
+    if(this.closed||owner.isDestroyed())return Promise.reject(new Error('오디오 저장 창이 닫혔습니다.'));
+    const id=params?.analysisId;
+    if(typeof id!=='string'||!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(id))return Promise.reject(new Error('오디오 저장 요청의 식별자를 확인해주세요.'));
+    const payload={...params};delete payload.analysisId;
+    const fingerprint=JSON.stringify(Object.keys(payload).sort().map(key=>[key,payload[key]])),previous=this.jobs.get(owner.id);
+    const receipt=this.receipts.get(owner.id)?.items.get(id);
+    if(receipt){if(receipt.fingerprint!==fingerprint)return Promise.reject(new Error('완료한 오디오 저장 요청의 내용을 바꿀 수 없습니다.'));return receipt.error!==undefined?Promise.reject(new Error(receipt.error)):Promise.resolve({...receipt.result});}
+    if(previous?.id===id){if(previous.kind!=='download'||previous.fingerprint!==fingerprint)return Promise.reject(new Error('같은 오디오 요청의 작업이나 내용을 바꿀 수 없습니다.'));return previous.promise;}
+    if(previous?.kind==='download')return Promise.reject(new Error('이전 오디오 저장 작업의 종료를 기다려주세요.'));
+    if(previous){previous.cancelled=true;previous.owner.removeListener('destroyed',previous.cancel);}
+    const job={owner,id,kind:'download',fingerprint,cancelled:false};job.cancel=()=>{job.cancelled=true;};this.jobs.set(owner.id,job);owner.once('destroyed',job.cancel);
+    const active=()=>!this.closed&&!job.cancelled&&!owner.isDestroyed()&&this.jobs.get(owner.id)===job;
+    const result=this.tail.catch(()=>{}).then(()=>{if(!active())throw new Error('오디오 저장 요청이 취소됐습니다.');return exportAudio(services,payload,active);}).then(value=>{this.remember(owner,id,fingerprint,value);return value;},error=>{this.remember(owner,id,fingerprint,undefined,error);throw error;}).finally(()=>{owner.removeListener('destroyed',job.cancel);if(this.jobs.get(owner.id)===job)this.jobs.delete(owner.id);});
+    job.promise=result;this.tail=result.then(()=>{},()=>{});return result;
+  }
   inspect(owner,attachments,params){
+    if(this.receipts.get(owner.id)?.items.has(params?.analysisId))return Promise.reject(new Error('저장에 사용한 오디오 요청 식별자를 분석에 재사용할 수 없습니다.'));
+    if(this.jobs.get(owner.id)?.kind==='download')return Promise.reject(new Error('이전 오디오 저장 작업의 종료를 기다려주세요.'));
     if(this.closed||owner.isDestroyed())return Promise.reject(new Error('오디오 분석 창이 닫혔습니다.'));
     if(!params||Object.keys(params).some(key=>!['id','analysisId'].includes(key))||typeof params.id!=='string'||!params.id||params.id.length>512||typeof params.analysisId!=='string'||!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(params.analysisId))return Promise.reject(new Error('오디오 분석 요청의 식별자를 확인해주세요.'));
     const previous=this.jobs.get(owner.id);if(previous?.id===params.analysisId){if(previous.sourceId!==params.id)return Promise.reject(new Error('같은 오디오 분석 식별자의 원본을 변경할 수 없습니다.'));return previous.promise;}if(previous){previous.cancelled=true;previous.owner.removeListener('destroyed',previous.cancel);}
@@ -111,6 +161,6 @@ class AudioAnalysis{
     job.promise=result;this.tail=result.then(()=>{},()=>{});return result;
   }
   cancel(owner,id){if(typeof id!=='string'||!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(id))throw new Error('취소할 오디오 분석 식별자를 확인해주세요.');const job=this.jobs.get(owner.id),matched=!!job&&job.id===id;if(matched)job.cancelled=true;return {cancelRequested:matched};}
-  close(){this.closed=true;for(const job of this.jobs.values())job.cancelled=true;}
+  close(){this.closed=true;for(const job of this.jobs.values())job.cancelled=true;for(const cache of this.receipts.values())cache.owner.removeListener('destroyed',cache.cleanup);this.receipts.clear();}
 }
-module.exports={AudioAnalysis,inspectAudio,exportAudio,readWave};
+module.exports={AudioAnalysis,inspectAudio,exportAudio,readWave,writeAudioCopy};

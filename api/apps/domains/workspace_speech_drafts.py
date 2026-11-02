@@ -36,7 +36,7 @@ class WorkspaceSpeechDrafts:
             if conversation["archived"]:
                 raise ValueError("보관된 대화에는 전사 결과를 저장할 수 없습니다.")
             current = self.read(params)
-            same = current.get("duration") == duration and current.get("name") == name and current["parts"] == parts
+            same = current.get("duration") == duration and current.get("name") == name and current["parts"] == parts and (parts or "reviewText" not in current)
             if same:
                 return current
             if current["revision"] != expected:
@@ -46,6 +46,33 @@ class WorkspaceSpeechDrafts:
             if not current["revision"] and w.db.execute("SELECT COUNT(*) FROM workspace_objects WHERE kind='speech_draft'").fetchone()[0] >= 1000:
                 raise ValueError("전사 복구 기록의 전체 1,000개 한도에 도달했습니다. 기존 결과는 유지합니다.")
             item = {**current, "revision": current["revision"] + 1, "duration": duration, "name": name, "parts": parts, "updatedAt": time.time()}
+            if not parts:
+                item.pop("reviewText", None)
+                item.pop("reviewUpdatedAt", None)
+            w.put("speech_draft", item)
+        return item
+
+    def review(self, params):
+        if set(params) != {"conversationId", "fingerprint", "culture", "expectedRevision", "text"}:
+            raise ValueError("전사 편집본과 보관 버전만 지정해주세요.")
+        text, expected = params["text"], params["expectedRevision"]
+        if not isinstance(text, str) or len(text) > 20000 or type(expected) is not int or not 0 <= expected < 9007199254740991:
+            raise ValueError("전사 편집본은 최대 20,000자이며 올바른 보관 버전이 필요합니다.")
+        w = self.workspace
+        with w.db:
+            if not w.db.in_transaction:
+                w.db.execute("BEGIN IMMEDIATE")
+            conversation, _ = self.key(params)
+            if conversation["archived"]:
+                raise ValueError("보관된 대화에는 전사 편집본을 저장할 수 없습니다.")
+            current = self.read(params)
+            if not current["parts"]:
+                raise ValueError("완료 구간이 보관된 전사 결과를 먼저 불러와주세요.")
+            if current.get("reviewText") == text:
+                return current
+            if current["revision"] != expected:
+                raise ValueError("보관 전사 결과가 다른 창에서 변경됐습니다. 현재 편집 내용은 유지합니다.")
+            item = {**current, "revision": current["revision"] + 1, "reviewText": text, "reviewUpdatedAt": time.time(), "updatedAt": time.time()}
             w.put("speech_draft", item)
         return item
 

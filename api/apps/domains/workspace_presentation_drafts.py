@@ -2,7 +2,7 @@ import hashlib
 import json
 import re
 import time
-from apps.domains.workspace_presentation_text import STYLE_ATTRIBUTES, UNDERLINE_VALUES, font_family_name, rgb_color
+from apps.domains.workspace_presentation_text import STYLE_ATTRIBUTES, UNDERLINE_VALUES, STRIKE_VALUES, CAPS_VALUES, font_family_name, rgb_color
 from apps.domains.workspace_presentation_paragraph import EDIT_STYLE_KEYS, ALIGNMENT_VALUES, SPACING_TAGS, valid_spacing, PARAGRAPH_INTS, valid_paragraph_integer, valid_bullet, valid_tabs, PARAGRAPH_BOOLS
 
 
@@ -44,6 +44,10 @@ class WorkspacePresentationDrafts:
                     raise ValueError("본문 기울임·글자 크기의 타입과 범위를 확인해주세요.")
             if "underline" in item and item["underline"] is not None and item["underline"] not in UNDERLINE_VALUES:
                 raise ValueError("지원하는 밑줄 종류 또는 상속 null을 지정해주세요.")
+            if "strike" in item and item["strike"] is not None and item["strike"] not in STRIKE_VALUES:
+                raise ValueError("취소선은 noStrike/sngStrike/dblStrike 또는 상속 null을 지정해주세요.")
+            if "caps" in item and item["caps"] is not None and item["caps"] not in CAPS_VALUES:
+                raise ValueError("대문자 표시는 none/small/all 또는 상속 null을 지정해주세요.")
             if "fontFamily" in item and item["fontFamily"] is not None and not font_family_name(item["fontFamily"]):
                 raise ValueError("직접 지정할 글꼴 이름 또는 상속 null을 확인해주세요.")
             if "color" in item and item["color"] is not None and not rgb_color(item["color"]):
